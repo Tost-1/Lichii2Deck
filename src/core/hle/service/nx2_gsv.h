@@ -335,12 +335,14 @@ private:
 
     /// Returns true if the request was still pending.
     bool Cancel(SlotRequest& request) {
-        if (request.pending.exchange(false)) {
+        const bool was_pending = request.pending.exchange(false);
+        // The callback clears pending before signalling. Join it before reusing the slot.
+        if (request.handle != 0) {
             system.Host1x().GetSyncpointManager().DeregisterGuestAction(request.syncpoint,
                                                                         request.handle);
-            return true;
+            request.handle = {};
         }
-        return false;
+        return was_pending;
     }
 
     static constexpr u32 HostSyncpoints = 192; // Tegra::Host1x::SyncpointManager
@@ -2127,9 +2129,11 @@ private:
         constexpr u64 DonkeyKongBananzaProgramId = 0x040074A01BF12000ULL;
         // Ocarina waited ~12 ms a frame on its previous frame's fence here (#161).
         constexpr u64 OcarinaOfTimeProgramId = 0x0400486024DEC000ULL;
+        constexpr u64 SplatoonRaidersProgramId = 0x0400380020056000ULL;
         int frames_ahead = frames_ahead_setting;
         const u64 app_program_id = system.GetApplicationProcessProgramID();
-        if (frames_ahead == -1 && app_program_id == DonkeyKongBananzaProgramId) {
+        if (frames_ahead == -1 &&
+            (app_program_id == DonkeyKongBananzaProgramId || app_program_id == SplatoonRaidersProgramId)) {
             frames_ahead = 0;
         } else if (frames_ahead == -1 && app_program_id == OcarinaOfTimeProgramId) {
             frames_ahead = 1;
@@ -2226,7 +2230,7 @@ private:
                          m_presents, w[12], w[12] >> 16, w[12] & 0xffff,
                          m_present.frame_trace.interval, m_present.frame_trace.refresh,
                          m_present.frame_trace.forced,
-                         Settings::values.use_speed_limit.GetValue(), Settings::SpeedLimit(),
+                         Settings::SpeedLimitEnabled(), Settings::SpeedLimit(),
                          m_present.frame_trace.switches, m_present.frame_trace.switch_from,
                          m_present.frame_trace.switch_to,
                          m_present.frame_trace.last_present ==
@@ -2413,7 +2417,7 @@ private:
             return;
         }
         m_frame_interval_locked = false;
-        const u32 speed = Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
+        const u32 speed = Settings::SpeedLimitEnabled() ? Settings::SpeedLimit() : 100;
         const Nx2FrameInterval::Controller::Duration nominal{1000.0 / 60.0 * 100.0 /
                                                              (speed == 0 ? 100 : speed)};
         const u32 previous = m_frame_interval.Interval();
@@ -3171,18 +3175,23 @@ private:
     void StartVsyncTimer() {
         if (!m_vsync_timer) {
             // The game starts frames on this event, so its rate is the frame rate limit.
-            const u32 vsync_hz = Nx2VsyncRateHz();
+            const u32 vsync_hz = Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
             const std::chrono::nanoseconds VblankInterval{1'000'000'000LL / vsync_hz};
             LOG_INFO(Service, "nx2:vi2 vsync rate: {} Hz", vsync_hz);
             m_vsync_timer = Core::Timing::CreateEvent(
                 "nx2:vi2 vsync",
-                [vsync_state = m_vsync, &kernel = system.Kernel(), VblankInterval](
+                [vsync_state = m_vsync, &kernel = system.Kernel(), previous_interval = VblankInterval](
                     s64 scheduled,
-                    std::chrono::nanoseconds late) -> std::optional<std::chrono::nanoseconds> {
+                    std::chrono::nanoseconds late) mutable -> std::optional<std::chrono::nanoseconds> {
+                    const std::chrono::nanoseconds interval{
+                        1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked())};
+                    if (interval != std::exchange(previous_interval, interval)) {
+                        return interval + late;
+                    }
                     // While the display starts frames (HostVsync), this timer only steps in when
                     // it stops doing so. HostVsync decides and signals under its own lock, which
                     // it takes before this session's, as StartFrame does.
-                    VideoCore::HostVsync::TimerTick(vsync_state.get(), VblankInterval, [&] {
+                    VideoCore::HostVsync::TimerTick(vsync_state.get(), interval, [&] {
                         std::scoped_lock lk{vsync_state->mutex};
                         for (auto* vsync : vsync_state->events) {
                             vsync->Signal(kernel);
@@ -3193,7 +3202,7 @@ private:
                         const s64 observed = scheduled + late.count();
                         ++vsync_state->trace_callbacks;
                         vsync_state->trace_late_callbacks +=
-                            VblankInterval.count() > 0 && late >= VblankInterval;
+                            late >= interval;
                         vsync_state->trace_max_late =
                             (std::max)(vsync_state->trace_max_late, late.count());
                         if (vsync_state->trace_last_callback) {
@@ -3209,7 +3218,7 @@ private:
                                      "observed_global_ns={} guest_ticks={}",
                                      vsync_state->trace_present.load(std::memory_order_relaxed),
                                      vsync_state->trace_callbacks, vsync_state->events.size(),
-                                     VblankInterval.count(), vsync_state->trace_late_callbacks,
+                                     interval.count(), vsync_state->trace_late_callbacks,
                                      vsync_state->trace_max_late,
                                      vsync_state->trace_min_gap.value_or(-1), observed,
                                      kernel.System().CoreTiming().GetClockTicks());
@@ -3219,7 +3228,7 @@ private:
                             vsync_state->trace_min_gap.reset();
                         }
                     }
-                    return std::nullopt;
+                    return interval;
                 });
             system.CoreTiming().ScheduleLoopingEvent(VblankInterval, VblankInterval, m_vsync_timer);
             // The host's display can start this session's frames (PresentInterval says when):

@@ -56,6 +56,9 @@ struct HostTranslateInfo {
     /// sampler and image pools as descriptor arrays indexed by texture and sampler ID)
     bool support_pool_textures{};
     bool needs_lrz_disable{}; ///< True when fragment shaders must write depth to turn off LRZ
+    /// True when typeless image reads must declare a format (no formatless storage image reads)
+    bool needs_typeless_read_formats{};
+    bool support_storage_image_extended_formats{};
 
     /// The properties that change which values translation reads from the environment, a bit
     /// each: those deciding a pass that reads values, or a pass that changes the program before
