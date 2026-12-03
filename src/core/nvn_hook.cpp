@@ -948,9 +948,11 @@ void PresentDirect(Core::System& system, State& state) {
             LOG_INFO(Core, "NVN direct: first replay image acquired at guest present #{}", own);
             TraceStartup("first replay image");
         }
-        // The game's present waits for the previous frame's composite (as many images as the
-        // window has are in flight between the replay and Lichii's presenter).
-        system.GPU().WaitForComposite();
+    }
+    // The game's present waits for the previous frame's composite (as many images as the window
+    // has are in flight between the replay and Lichii's presenter). The wait fails once the GPU
+    // stopped (a sync request failed), and nothing is composited then, as in HardwareComposer.
+    if (acquired && system.GPU().WaitForComposite()) {
         u32 crop_width = frame.crop[2] > 0 ? static_cast<u32>(frame.crop[2]) : frame.width;
         u32 crop_height = frame.crop[3] > 0 ? static_cast<u32>(frame.crop[3]) : frame.height;
         if (frame.crop[2] <= 0 && !Settings::IsDockedMode()) {
