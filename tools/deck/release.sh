@@ -34,6 +34,9 @@ else
   git -C "$root" worktree add -q --detach "$wt" "$sha"
 fi
 git -C "$wt" submodule update -q --init --recursive 2>/dev/null || true
+# The worktree is detached, so the version line would read HEAD-<tag>; name the branch as CI does.
+printf 'nx2\n' > "$wt/GIT-REFSPEC"
+printf '%s\n' "$sha" > "$wt/GIT-COMMIT"
 
 echo "building $tag ($sha)"
 bash "$wt/tools/deck/build.sh" "$tag"
