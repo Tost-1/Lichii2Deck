@@ -14,13 +14,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libopus-dev libasound2-dev ccache llvm python3-zstandard \
       libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
       libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+      patch perl make unzip zip xz-utils wget libvulkan-dev \
       ca-certificates curl file python3-venv libfontconfig1 libfreetype6 libgl1 libegl1 \
       libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libdbus-1-3 \
     && rm -rf /var/lib/apt/lists/*
 
 # CMake 3.31: Ubuntu's 3.28 is below cmake_minimum_required (GitHub's runner image ships a newer one).
-RUN python3 -m venv /opt/cmake && /opt/cmake/bin/pip install --no-cache-dir 'cmake==3.31.*'
-ENV PATH=/opt/cmake/bin:$PATH
+# Only its programs go on PATH: the venv's python3 lacks the system's zstandard that fsr4-vk needs.
+RUN python3 -m venv /opt/cmake && /opt/cmake/bin/pip install --no-cache-dir 'cmake==3.31.*' \
+    && ln -s /opt/cmake/bin/cmake /opt/cmake/bin/ctest /opt/cmake/bin/cpack /usr/local/bin/
 
 # Qt 6.8.3 as CI installs it (jurplel/install-qt-action uses aqtinstall).
 RUN python3 -m venv /opt/aqt && /opt/aqt/bin/pip install --no-cache-dir aqtinstall \

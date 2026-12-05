@@ -24,7 +24,9 @@ Description=Build and publish a Lichii2Deck release for a new origin/nx2 commit
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/bash $root/tools/deck/release.sh --if-new
-Nice=10
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=idle
 EOF
 cat > "$units/lichii2deck-release.timer" <<EOF
 [Unit]

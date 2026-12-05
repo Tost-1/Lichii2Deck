@@ -20,7 +20,8 @@ mkdir -p "$cache/build" "$cache/ccache" "$cache/cpm" "$root/out/deck"
 
 # A worktree's .git points into the main repository's git dir: mount that at its own path.
 gitdir=$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd)
-"$engine" run --rm --userns=keep-id \
+# Lowest CPU and IO priority: viking also runs services (Hermes) that must stay responsive.
+nice -n 19 ionice -c 3 "$engine" run --rm --userns=keep-id \
   -v "$root:/src" -v "$gitdir:$gitdir" -v "$cache/build:/build" \
   -v "$cache/ccache:/ccache" -v "$cache/cpm:/cpm" \
   -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=20G -e CPM_SOURCE_CACHE=/cpm \

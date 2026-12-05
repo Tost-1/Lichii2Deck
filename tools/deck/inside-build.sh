@@ -9,6 +9,8 @@ out=$2
 cd /src
 build=/build/deck
 
+# OpenSSL is forced bundled: on a reconfigure CPMUtil finds the copy the first run built as a
+# "system" package and httplib then fails to find its libraries.
 cmake -S . -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING=OFF -DLICHII_TESTS=OFF \
@@ -19,7 +21,8 @@ cmake -S . -B "$build" -G Ninja \
   -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
   -DENABLE_UPDATE_CHECKER=ON \
   "-DLICHII_BUILD_TAG=$tag" -DLICHII_BUILD_PLATFORM=linux-x86_64 \
-  -DUSE_DISCORD_PRESENCE=OFF -DUSE_CCACHE=ON
+  -DUSE_DISCORD_PRESENCE=OFF -DUSE_CCACHE=ON \
+  -DOpenSSL_FORCE_BUNDLED=ON
 
 ccache --zero-stats > /dev/null
 cmake --build "$build" --target lichii lichii-cmd --parallel "${JOBS:-$(nproc)}"
