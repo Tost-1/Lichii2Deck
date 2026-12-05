@@ -1,18 +1,48 @@
 #!/usr/bin/env bash
 # Runs inside the tools/deck/Containerfile image with the checkout at /src.
 # Usage: inside-build.sh <build-tag or ""> <out dir>
-# Configures and builds like the linux-x86_64 job of release-binaries.yml, fsr4-vk included, then
-# packages lichii-linux-x86_64.AppImage, the asset name the in-app updater looks for.
+# Configures and builds like the linux-x86_64-pgo job of release-binaries.yml (clang, lld, GCC 14's
+# libstdc++, eglantine.profdata), fsr4-vk included, then packages lichii-linux-x86_64.AppImage, the
+# asset name the in-app updater looks for.
+#
+# The build also targets Zen 2 (LICHII_BUILD_PRESET=zen2: -march=znver2 -mtune=znver2), the CPU of
+# the Steam Deck. The binary needs that instruction set and does not run on older x86-64 CPUs, such
+# as Zen 1 or Intel before Ice Lake: this AppImage is for the Deck only.
 set -euo pipefail
 tag=$1
 out=$2
 cd /src
-build=/build/deck
+# Its own tree: the compiler differs from the earlier GCC build's, whose CMake cache must not be reused.
+build=/build/deck-pgo
+
+profile=eglantine.profdata
+test -s "$profile"
+# A profile names a file-local function by its file's path: the job drops the directories down to
+# the source root, so a profile trained with the same option in another checkout matches.
+strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
+gcc_dir="/usr/lib/gcc/$(gcc -dumpmachine)/$PGO_GCC_MAJOR"
+pgo="-fprofile-use=$PWD/$profile -mllvm -static-func-strip-dirname-prefix=$strip_n \
+  -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false \
+  -Wbackend-plugin -Wno-error=backend-plugin \
+  -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date \
+  --gcc-install-dir=$gcc_dir"
+# The profile's hashes cover the libstdc++ headers, so clang must pick the pinned GCC's.
+selected=$("clang++-$PGO_LLVM_VERSION" -v --gcc-install-dir="$gcc_dir" \
+  -x c++ -E /dev/null -o /dev/null 2>&1 | grep -E 'clang version|Selected GCC' || true)
+printf '%s\n' "$selected"
+if ! printf '%s\n' "$selected" | grep -qxF "Selected GCC installation: $gcc_dir"; then
+  echo "error: clang did not select $gcc_dir" >&2
+  exit 1
+fi
 
 # OpenSSL is forced bundled: on a reconfigure CPMUtil finds the copy the first run built as a
 # "system" package and httplib then fails to find its libraries.
 cmake -S . -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_C_COMPILER=clang-$PGO_LLVM_VERSION" "-DCMAKE_CXX_COMPILER=clang++-$PGO_LLVM_VERSION" \
+  "-DCMAKE_EXE_LINKER_FLAGS=-B/usr/lib/llvm-$PGO_LLVM_VERSION/bin -fuse-ld=lld" \
+  "-DCMAKE_C_FLAGS=$pgo" "-DCMAKE_CXX_FLAGS=$pgo" \
+  -DLICHII_BUILD_PRESET=zen2 \
   -DBUILD_TESTING=OFF -DLICHII_TESTS=OFF \
   -DLICHII_CMD=ON -DLICHII_ROOM=OFF -DLICHII_ROOM_STANDALONE=OFF \
   -DLICHII_USE_BUNDLED_QT=OFF -DENABLE_QT_TRANSLATION=ON \
@@ -25,8 +55,22 @@ cmake -S . -B "$build" -G Ninja \
   -DOpenSSL_FORCE_BUNDLED=ON
 
 ccache --zero-stats > /dev/null
-cmake --build "$build" --target lichii lichii-cmd --parallel "${JOBS:-$(nproc)}"
+build_log=$build-build.log
+cmake --build "$build" --target lichii lichii-cmd --parallel "${JOBS:-$(nproc)}" 2>&1 | tee "$build_log"
 ccache --show-stats | grep -E 'Hits|Misses' || true
+# How much of the profile matched: functions that lost it to a code change (with counts), and
+# functions and translation units it has no entry for. The workflow's summary counts the same.
+awk '
+  /function control flow change detected \(hash mismatch\).* up to [1-9][0-9]* count discarded/ {
+    if (match($0, /\(hash mismatch\) [^ ]+/)) lost[substr($0, RSTART + 16, RLENGTH - 16)] = 1
+  }
+  /no profile data available for function/ { missing++ }
+  END {
+    for (f in lost) n++
+    printf "PGO profile: %d functions lost their profile data with counts (hash mismatch)\n", n
+    printf "PGO profile: %d missing-profile warnings (one per function and translation unit)\n", missing
+  }
+' "$build_log"
 
 # fsr4-vk, cached by the hash of the script that pins its inputs, as CI caches it.
 fsr4=amd_fidelityfx_upscaler_vk.so

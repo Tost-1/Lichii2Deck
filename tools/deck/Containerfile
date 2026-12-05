@@ -19,6 +19,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libdbus-1-3 \
     && rm -rf /var/lib/apt/lists/*
 
+# clang, lld and the GCC 14 libstdc++ of the linux-x86_64-pgo job (PGO_LLVM_VERSION, PGO_GCC_MAJOR
+# in release-binaries.yml): clang from apt.llvm.org as the job takes it, because Ubuntu's clang 18
+# cannot read the profile. Keep the two versions in step with the workflow.
+ARG PGO_LLVM_VERSION=23
+ARG PGO_GCC_MAJOR=14
+ENV PGO_LLVM_VERSION=$PGO_LLVM_VERSION PGO_GCC_MAJOR=$PGO_GCC_MAJOR
+RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key > /etc/apt/trusted.gpg.d/apt.llvm.org.asc \
+    && echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$PGO_LLVM_VERSION main" > /etc/apt/sources.list.d/llvm.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      "clang-$PGO_LLVM_VERSION" "lld-$PGO_LLVM_VERSION" "g++-$PGO_GCC_MAJOR" \
+    && rm -rf /var/lib/apt/lists/*
+
 # CMake 3.31: Ubuntu's 3.28 is below cmake_minimum_required (GitHub's runner image ships a newer one).
 # Only its programs go on PATH: the venv's python3 lacks the system's zstandard that fsr4-vk needs.
 RUN python3 -m venv /opt/cmake && /opt/cmake/bin/pip install --no-cache-dir 'cmake==3.31.*' \
@@ -37,3 +49,7 @@ RUN mkdir -p /opt/linuxdeploy && cd /opt/linuxdeploy \
     && curl -fsSLO https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage \
     && chmod +x *.AppImage
 ENV APPIMAGE_EXTRACT_AND_RUN=1 PATH=/opt/linuxdeploy:$PATH
+
+# The bundled OpenSSL's linux-x86_64-clang target calls a compiler named plain "clang"; the GitHub
+# runner image has one, this image only has the versioned one.
+RUN ln -s "/usr/bin/clang-$PGO_LLVM_VERSION" /usr/local/bin/clang
