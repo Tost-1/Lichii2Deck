@@ -52,6 +52,11 @@ class OwedWords {
         return count.load(std::memory_order_relaxed) == 0;
     }
 
+    /// Changes whenever a word is noted or removed: what an answer from the words is good for.
+    [[nodiscard]] u64 Version() const {
+        return version.load(std::memory_order_relaxed);
+    }
+
     /// Any thread.
     [[nodiscard]] bool Overlaps(DAddr address, u64 size) const {
         if (Empty()) {
@@ -93,6 +98,7 @@ class OwedWords {
             std::scoped_lock lock{mutex};
             words.insert_or_assign(address, Entry{value, tick});
             count.store(words.size(), std::memory_order_relaxed);
+            version.fetch_add(1, std::memory_order_relaxed);
         }
         order.push_back({address, value, tick});
     }
@@ -112,6 +118,7 @@ class OwedWords {
             it = words.erase(it);
         }
         count.store(words.size(), std::memory_order_relaxed);
+        version.fetch_add(1, std::memory_order_relaxed);
     }
 
     /// The back: moves the words whose tick `done(tick)` says the host GPU ran to `taken`.
@@ -128,6 +135,7 @@ class OwedWords {
             std::scoped_lock lock{mutex};
             words.erase(it);
             count.store(words.size(), std::memory_order_relaxed);
+            version.fetch_add(1, std::memory_order_relaxed);
             taken.push_back(word);
         }
     }
@@ -149,6 +157,7 @@ class OwedWords {
             std::scoped_lock lock{mutex};
             it = words.erase(it);
             count.store(words.size(), std::memory_order_relaxed);
+            version.fetch_add(1, std::memory_order_relaxed);
             dropped.push_back(word);
         }
     }
@@ -167,6 +176,7 @@ class OwedWords {
     mutable std::mutex mutex; ///< Held by the back's changes and by other threads' reads
     std::map<DAddr, Entry> words;
     std::atomic<size_t> count{};
+    std::atomic<u64> version{}; ///< Changes with every word noted or removed
     std::deque<Word> order; ///< As noted (the back's): ticks never go down
 };
 

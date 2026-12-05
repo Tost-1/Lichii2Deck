@@ -2069,6 +2069,10 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
     // from are looked at.
     const auto constant_buffers_owe = [&] {
         const auto& slots = buffer_cache_runtime.Nx2Slots();
+        const u64 owed_version = slots.OwedVersion();
+        const auto owes = [&slots](DAddr device_addr, u64 size) {
+            return slots.Owes(device_addr, size);
+        };
         const auto& handle_cbufs = pipeline->HandleConstBuffers();
         for (size_t stage = 0; stage < handle_cbufs.size(); ++stage) {
             const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
@@ -2081,11 +2085,9 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
                 if (!cbuf.enabled || cbuf.address == 0 || cbuf.size == 0) {
                     continue;
                 }
-                for (const auto& [device_addr, size] :
-                     gpu_memory->GetSubmappedDeviceRange(cbuf.address, cbuf.size)) {
-                    if (slots.Owes(device_addr, size)) {
-                        return true;
-                    }
+                if (cbuf_owed_memo.Owed(stage * Maxwell::MaxConstBuffers + index, *gpu_memory,
+                                        cbuf.address, cbuf.size, owed_version, owes)) {
+                    return true;
                 }
             }
         }
@@ -3341,6 +3343,10 @@ bool RasterizerVulkan::TryUnlendDispatch() {
     // As for draws: the back reads handles and storage buffer descriptors from these constant
     // buffers itself, and an owed list word there would read its placeholder.
     if (slots.HasOwed()) {
+        const u64 owed_version = slots.OwedVersion();
+        const auto owes = [&slots](DAddr device_addr, u64 size) {
+            return slots.Owes(device_addr, size);
+        };
         const auto& cbufs = qmd.const_buffer_config;
         for (u32 bits = pipeline->HandleConstBuffers() & qmd.const_buffer_enable_mask; bits != 0;
              bits &= bits - 1) {
@@ -3353,11 +3359,8 @@ bool RasterizerVulkan::TryUnlendDispatch() {
             if (address == 0 || size == 0) {
                 continue;
             }
-            for (const auto& [device_addr, bytes] :
-                 gpu_memory->GetSubmappedDeviceRange(address, size)) {
-                if (slots.Owes(device_addr, bytes)) {
-                    return lend(Lent::ListOwed);
-                }
+            if (cbuf_owed_memo.Owed(100 + index, *gpu_memory, address, size, owed_version, owes)) {
+                return lend(Lent::ListOwed);
             }
         }
     }

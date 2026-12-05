@@ -22,6 +22,7 @@
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/nx2_xlate_memo.h"
 #include "video_core/ocarina_camera.h"
 #include "video_core/ocarina_upscale.h"
 #include "video_core/oot_network.h"
@@ -732,6 +733,9 @@ private:
     Tegra::Engines::Maxwell3D* render_engine{};
     /// Set in a lent gather that reached GPURender's caches (images, queries, shaders).
     bool unlend_gather_hit{};
+    /// The back's owed-word check of each handle constant buffer: graphics slots stage * 18 +
+    /// index, compute slots 100 + index (nx2_xlate_memo.h).
+    VideoCommon::Nx2Xlate::CbufOwedMemo cbuf_owed_memo;
     /// The back forced this lent draw to compare its view (EDEN_NX2_RENDER_VERIFY_EVERY).
     bool unlend_verify_draw{};
     u64 unlend_candidates{};
