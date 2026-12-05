@@ -57,6 +57,13 @@ public:
     bool IsJoycon2GuestMouseActive() const {
         return joycon2_guest_mouse_active.load(std::memory_order_relaxed);
     }
+    /// Player 1's Joy-Con 2 mouse sensors on their surface: bit 0 left, bit 1 right.
+    void SetJoycon2SensorsPlaced(u8 hands) {
+        joycon2_sensors_placed.store(hands, std::memory_order_relaxed);
+    }
+    u8 GetJoycon2SensorsPlaced() const {
+        return joycon2_sensors_placed.load(std::memory_order_relaxed);
+    }
 
     /// Counts the connected players from P1-P8
     s8 GetPlayerCount() const;
@@ -104,6 +111,7 @@ public:
     NpadStyleTag supported_style_tag{NpadStyleSet::All};
     std::atomic<bool> nmouse_host_active{};
     std::atomic<bool> joycon2_guest_mouse_active{};
+    std::atomic<u8> joycon2_sensors_placed{};
     NpadIdType last_active_controller{NpadIdType::Handheld};
 };
 

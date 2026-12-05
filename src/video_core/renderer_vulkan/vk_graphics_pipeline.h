@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/command_arena.h"
@@ -101,6 +103,7 @@ struct MeshEmulationSetup {
     u32 primitive_vertices{3};  ///< vertices per primitive: 1 points, 2 lines, 3 triangles
     /// Generic location carrying the mesh program's PrimitiveId to the pixel program, ~0 if none
     u32 primitive_id_location{~0U};
+    bool primitive_id_base{};
     // With a task program (stage 0, the mesh program at mesh_stage): its payload buffer and the
     // distribution pass's offsets and arguments (Shader::RuntimeInfo), and that pass's shader.
     bool has_task{};
@@ -232,30 +235,20 @@ public:
         return mesh_emulation ? &*mesh_emulation : nullptr;
     }
 
-    /// The emulation's output buffer and workgroup count for the next Configure.
-    void SetMeshEmulationOutput(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
-                                u32 groups) noexcept {
-        mesh_output_buffer = buffer;
-        mesh_output_offset = offset;
-        mesh_output_size = size;
-        mesh_groups = groups;
+    struct MeshEmulationChunk {
+        VkDescriptorBufferInfo output{};
+        std::array<VkDescriptorBufferInfo, 4> task_buffers{};
+        u32 first_group{};
+        u32 groups{};
+    };
+
+    using MeshEmulationChunks = boost::container::small_vector<MeshEmulationChunk, 1>;
+
+    void SetMeshEmulationChunks(MeshEmulationChunks chunks) {
+        mesh_chunks = std::move(chunks);
     }
 
-    struct MeshEmulationBuffer {
-        VkBuffer buffer{};
-        VkDeviceSize offset{};
-        VkDeviceSize size{};
-    };
-    /// With a task program: the task payload, offset and argument buffers, the arena counter,
-    /// and the words of the output arena (the draw's group count is the task's).
-    void SetMeshEmulationTaskBuffers(const MeshEmulationBuffer& payload,
-                                     const MeshEmulationBuffer& offsets,
-                                     const MeshEmulationBuffer& args,
-                                     const MeshEmulationBuffer& counter,
-                                     u32 capacity_words) noexcept {
-        mesh_task_buffers = {payload, offsets, args, counter};
-        mesh_capacity = capacity_words;
-    }
+    void RecordMeshEmulationDraw();
 
     [[nodiscard]] bool MeshEmulationHasTask() const noexcept {
         return mesh_emulation && mesh_emulation->has_task;
@@ -587,22 +580,20 @@ private:
     std::optional<MeshEmulationSetup> mesh_emulation;
     vk::ShaderModule mesh_vertex_module;
     vk::Pipeline mesh_compute_pipeline;
-    VkDescriptorSet mesh_descriptor_set{}; ///< shared by the dispatch and the draw it feeds
-    VkBuffer mesh_output_buffer{};
-    VkDeviceSize mesh_output_offset{};
-    VkDeviceSize mesh_output_size{};
-    u32 mesh_groups{};
-    // With a task program: its compute pipeline, the distribution pass between it and the mesh
-    // dispatch, and the per-draw buffers (payload, offsets, arguments, arena counter).
+    MeshEmulationChunks mesh_chunks;
+    struct MeshEmulationDraw {
+        VkDescriptorSet descriptor_set;
+        VkDescriptorBufferInfo args;
+        u32 vertices;
+        u32 primitive_base;
+    };
+    boost::container::small_vector<MeshEmulationDraw, 1> mesh_draws;
     vk::Pipeline task_compute_pipeline;
     vk::ShaderModule distribution_module;
     vk::DescriptorSetLayout distribution_set_layout;
     vk::PipelineLayout distribution_layout;
     vk::Pipeline distribution_pipeline;
     DescriptorAllocator distribution_allocator;
-    std::array<MeshEmulationBuffer, 4> mesh_task_buffers{};
-    u32 mesh_capacity{};
-
     std::optional<PipelineBuild> build;
 };
 

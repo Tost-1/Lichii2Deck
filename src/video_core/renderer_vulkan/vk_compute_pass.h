@@ -126,7 +126,7 @@ public:
                                    ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
 
     void Run(VkBuffer accumulation_buffer, VkBuffer dst_buffer, VkBuffer src_buffer,
-             size_t number_of_sums, size_t min_accumulation_limit, size_t max_accumulation_limit);
+             size_t first_slot, size_t slot_count, bool read_carry);
 
 private:
     Scheduler& scheduler;

@@ -3227,6 +3227,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         mesh_emulation.emplace();
         mesh_emulation->output_binding = output_binding;
         mesh_emulation->primitive_id_location = primitive_id_location;
+        mesh_emulation->primitive_id_base = !has_task && !writes_primitive_id && pixel &&
+                                            pixel->loads[Shader::IR::Attribute::PrimitiveId];
         if (has_task) {
             // After the output: the task payload, offset and argument buffers.
             mesh_emulation->has_task = true;
@@ -3392,6 +3394,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         if (mesh_emulation && program.stage == Shader::Stage::Fragment) {
             runtime_info.per_primitive_flat = true;
             runtime_info.primitive_id_location = mesh_emulation->primitive_id_location;
+            runtime_info.mesh_primitive_id_base = mesh_emulation->primitive_id_base;
         }
         ConvertLegacyToGeneric(program, runtime_info);
         if (index == static_cast<size_t>(Maxwell::ShaderType::Geometry)) {

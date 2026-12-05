@@ -44,6 +44,7 @@ union Result;
 
 namespace Service::HID {
 class AppletResource;
+class Jcms;
 class Nmouse;
 struct HandheldConfig;
 struct NpadInternalState;
@@ -131,7 +132,7 @@ public:
                           std::shared_ptr<HandheldConfig> handheld_config,
                           Kernel::KEvent* input_event, std::mutex* input_mutex,
                           std::shared_ptr<Service::Set::ISystemSettingsServer> settings,
-                          std::shared_ptr<Nmouse> nmouse = {});
+                          std::shared_ptr<Nmouse> nmouse = {}, std::shared_ptr<Jcms> jcms = {});
 
     AppletDetailedUiType GetAppletDetailedUiType(Core::HID::NpadIdType npad_id);
 
@@ -209,6 +210,7 @@ private:
 
     Core::HID::HIDCore& hid_core;
     std::shared_ptr<Nmouse> nmouse;
+    std::shared_ptr<Jcms> jcms;
     KernelHelpers::ServiceContext& service_context;
 
     s32 ref_counter{};

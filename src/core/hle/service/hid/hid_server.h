@@ -108,6 +108,11 @@ private:
                                                    ClientAppletResourceUserId aruid);
     Result ActivateGesture(u32 basic_gesture_id, ClientAppletResourceUserId aruid);
     Result SetGestureOutputRanges(u32 param1, u32 param2, u32 param3, u32 param4);
+    Result InitializeJcms(CallerAppletResourceUserId aruid, u64 size,
+                          InCopyHandle<Kernel::KTransferMemory> memory);
+    Result FinalizeJcms(CallerAppletResourceUserId aruid);
+    Result StartJcms(u32 handle, CallerAppletResourceUserId aruid);
+    Result StopJcms(u32 handle, CallerAppletResourceUserId aruid);
     Result InitializeNmouse(u8 pointer_type, s32 width, s32 height,
                            CallerAppletResourceUserId aruid, u64 size,
                            InCopyHandle<Kernel::KTransferMemory> memory);

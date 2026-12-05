@@ -855,7 +855,9 @@ TEST_CASE("Cached Xenoblade LUT layout is invalidated by a conflicting write",
     Fixture f;
     const u64 saved_program_id = Settings::GetCurrentProgramID();
     SCOPE_EXIT { Settings::SetCurrentProgramID(saved_program_id); };
-    const auto program_id = GENERATE(0x0400E95004038001ULL, 0x0400FF500E34A001ULL);
+    const auto program_id =
+        GENERATE(0x0400E95004038001ULL, 0x0400FF500E34A001ULL, 0x0400453019AA8001ULL,
+                 0x0100453019AA8000ULL);
     CAPTURE(program_id);
     Settings::SetCurrentProgramID(program_id);
     constexpr GPUVAddr gpu_addr = 0x100000;
@@ -1049,4 +1051,13 @@ TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D 
     regs.rt[0].address_low = static_cast<u32>(volume_addr);
     regs.rt[1].address_low = 0;
     CHECK(clear(volume_bound, 0) == std::vector<GPUVAddr>{volume_addr});
+}
+
+TEST_CASE("The Xenoblade GOB selector covers XC2, DE and X",
+          "[video_core][texture_cache][gob_layout]") {
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400E95004038001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400FF500E34A001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400453019AA8001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0100453019AA8000ULL));
+    CHECK_FALSE(VideoCommon::UsesXenobladeLutLayout(0x0400C3F00006E000ULL));
 }

@@ -21,6 +21,7 @@
 #include "hid_core/hid_result.h"
 #include "hid_core/hid_util.h"
 #include "hid_core/resources/applet_resource.h"
+#include "hid_core/resources/mouse/jcms.h"
 #include "hid_core/resources/mouse/nmouse.h"
 #include "hid_core/resources/npad/npad.h"
 #include "hid_core/resources/npad/npad_vibration.h"
@@ -525,15 +526,24 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
 
         using Core::HID::NpadButton;
         NpadButton mouse_buttons = NpadButton::None;
-        if (nmouse) {
+        if (nmouse || jcms) {
             const auto& p1 = controller_data[aruid_index][0];
             const auto& p1_state = data->shared_memory_format->npad.npad_entry[0].internal_state;
             const bool pair_active =
                 data->flag.enable_pad_input && p1.is_active && p1.device->IsConnected() &&
                 True(p1_state.style_tag.raw & Core::HID::NpadStyleSet::JoyDual2);
-            if (const auto buttons = nmouse->Update(aruid, pair_active)) {
-                guest_mouse_active = true;
-                mouse_buttons = *buttons;
+            if (nmouse) {
+                if (const auto buttons = nmouse->Update(aruid, pair_active)) {
+                    guest_mouse_active = true;
+                    mouse_buttons |= *buttons;
+                }
+            }
+            if (jcms) {
+                const auto [width, height] = nmouse ? nmouse->GetRange(aruid) : std::pair<s32, s32>{};
+                if (const auto buttons = jcms->Update(aruid, pair_active, width, height)) {
+                    guest_mouse_active = true;
+                    mouse_buttons |= *buttons;
+                }
             }
         }
         for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
@@ -1214,7 +1224,7 @@ void NPad::SetNpadExternals(std::shared_ptr<AppletResource> resource,
                             std::shared_ptr<HandheldConfig> handheld_config,
                             Kernel::KEvent* input_event, std::mutex* input_mutex,
                             std::shared_ptr<Service::Set::ISystemSettingsServer> settings,
-                            std::shared_ptr<Nmouse> nmouse_) {
+                            std::shared_ptr<Nmouse> nmouse_, std::shared_ptr<Jcms> jcms_) {
     applet_resource_holder.applet_resource = resource;
     applet_resource_holder.shared_mutex = shared_mutex;
     applet_resource_holder.shared_npad_resource = &npad_resource;
@@ -1222,6 +1232,7 @@ void NPad::SetNpadExternals(std::shared_ptr<AppletResource> resource,
     applet_resource_holder.input_event = input_event;
     applet_resource_holder.input_mutex = input_mutex;
     nmouse = std::move(nmouse_);
+    jcms = std::move(jcms_);
 
     vibration_handler.SetSettingsService(settings);
 

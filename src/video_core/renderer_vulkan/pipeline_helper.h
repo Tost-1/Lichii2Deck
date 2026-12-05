@@ -266,8 +266,11 @@ public:
                                        VK_SHADER_STAGE_MESH_BIT_EXT
                                  : VK_SHADER_STAGE_ALL_GRAPHICS)),
             .offset = 0,
-            .size = static_cast<u32>(sizeof(RescalingLayout)) - size_offset +
-                    static_cast<u32>(sizeof(RenderAreaLayout)),
+            .size = mesh_emulation
+                        ? Shader::Backend::SPIRV::MESH_EMULATION_BASE_OFFSET +
+                              static_cast<u32>(sizeof(u32))
+                        : static_cast<u32>(sizeof(RescalingLayout)) - size_offset +
+                              static_cast<u32>(sizeof(RenderAreaLayout)),
         };
         return device->GetLogical().CreatePipelineLayout({
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,

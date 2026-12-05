@@ -32,6 +32,7 @@
 #include "hid_core/resources/controller_base.h"
 #include "hid_core/resources/debug_pad/debug_pad.h"
 #include "hid_core/resources/keyboard/keyboard.h"
+#include "hid_core/resources/mouse/jcms.h"
 #include "hid_core/resources/mouse/mouse.h"
 #include "hid_core/resources/mouse/nmouse.h"
 #include "hid_core/resources/npad/npad.h"
@@ -261,10 +262,10 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
         {3013, &IHidServer::StubReplyZeroed, "SetDebugPadGenericPadMap"}, //21.0.0+
         {3014, &IHidServer::StubReplyZeroed, "GetDebugPadKeyboardMap"}, //21.0.0+
         {3015, &IHidServer::StubReplyZeroed, "SetDebugPadKeyboardMap"}, //21.0.0+
-        {3110, &IHidServer::StubReplyZeroed, "Unknown3110"},
-        {3111, &IHidServer::StubReplyZeroed, "Unknown3111"},
-        {3112, &IHidServer::StubReplyZeroed, "Unknown3112"},
-        {3113, &IHidServer::StubReplyZeroed, "Unknown3113"},
+        {3110, C<&IHidServer::InitializeJcms>, "InitializeJcms"},
+        {3111, C<&IHidServer::FinalizeJcms>, "FinalizeJcms"},
+        {3112, C<&IHidServer::StartJcms>, "StartJcms"},
+        {3113, C<&IHidServer::StopJcms>, "StopJcms"},
         {3114, &IHidServer::StubReplyZeroed, "Unknown3114"},
         {3130, C<&IHidServer::InitializeNmouse>, "InitializeNmouse"},
         {3131, C<&IHidServer::FinalizeNmouse>, "FinalizeNmouse"},
@@ -693,6 +694,31 @@ Result IHidServer::SetGestureOutputRanges(u32 param1, u32 param2, u32 param3, u3
         "(STUBBED) called, param1={}, param2={}, param3={}, param4={}",
         param1, param2, param3, param4);
     R_SUCCEED();
+}
+
+Result IHidServer::InitializeJcms(CallerAppletResourceUserId aruid, u64 size,
+                                 InCopyHandle<Kernel::KTransferMemory> memory) {
+    const auto hand =
+        Settings::values.joycon2_mouse_left.GetValue() ? JcmsHand::Left : JcmsHand::Right;
+    const auto result = GetResourceManager()->GetJcms()->Initialize(aruid.pid, size, memory.Get(), hand);
+    if (result.IsError()) {
+        LOG_WARNING(Service_HID, "JCMS session open failed: aruid={}, size={:#x}, result={:#x}",
+                    aruid.pid, size, result.raw);
+    }
+    R_RETURN(result);
+}
+
+Result IHidServer::FinalizeJcms(CallerAppletResourceUserId aruid) {
+    GetResourceManager()->GetJcms()->Finalize(aruid.pid);
+    R_SUCCEED();
+}
+
+Result IHidServer::StartJcms(u32 handle, CallerAppletResourceUserId aruid) {
+    R_RETURN(GetResourceManager()->GetJcms()->SetStarted(aruid.pid, handle, true));
+}
+
+Result IHidServer::StopJcms(u32 handle, CallerAppletResourceUserId aruid) {
+    R_RETURN(GetResourceManager()->GetJcms()->SetStarted(aruid.pid, handle, false));
 }
 
 Result IHidServer::InitializeNmouse(u8 pointer_type, s32 width, s32 height,

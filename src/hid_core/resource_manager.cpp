@@ -20,6 +20,7 @@
 #include "hid_core/resources/keyboard/keyboard.h"
 #include "hid_core/resources/mouse/debug_mouse.h"
 #include "hid_core/resources/mouse/mouse.h"
+#include "hid_core/resources/mouse/jcms.h"
 #include "hid_core/resources/mouse/nmouse.h"
 #include "hid_core/resources/npad/npad.h"
 #include "hid_core/resources/palma/palma.h"
@@ -156,6 +157,10 @@ std::shared_ptr<Nmouse> ResourceManager::GetNmouse() const {
     return nmouse;
 }
 
+std::shared_ptr<Jcms> ResourceManager::GetJcms() const {
+    return jcms;
+}
+
 std::shared_ptr<NPad> ResourceManager::GetNpad() const {
     return npad;
 }
@@ -227,6 +232,7 @@ void ResourceManager::InitializeHidCommonSampler() {
     debug_pad = std::make_shared<DebugPad>(system.HIDCore());
     mouse = std::make_shared<Mouse>(system.HIDCore());
     nmouse = std::make_shared<Nmouse>(system.HIDCore());
+    jcms = std::make_shared<Jcms>(system.HIDCore());
     debug_mouse = std::make_shared<DebugMouse>(system.HIDCore());
     keyboard = std::make_shared<Keyboard>(system.HIDCore());
     unique_pad = std::make_shared<UniquePad>(system.HIDCore());
@@ -247,7 +253,7 @@ void ResourceManager::InitializeHidCommonSampler() {
     const auto settings =
         system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys", true);
     npad->SetNpadExternals(applet_resource, &shared_mutex, handheld_config, input_event,
-                           &input_mutex, settings, nmouse);
+                           &input_mutex, settings, nmouse, jcms);
 
     six_axis->SetAppletResource(applet_resource, &shared_mutex);
     mouse->SetAppletResource(applet_resource, &shared_mutex);
@@ -320,6 +326,7 @@ Result ResourceManager::RegisterAppletResourceUserId(u64 aruid, bool bool_value)
 void ResourceManager::UnregisterAppletResourceUserId(u64 aruid) {
     std::scoped_lock lock{shared_mutex};
     nmouse->Finalize(aruid);
+    jcms->Finalize(aruid);
     applet_resource->UnregisterAppletResourceUserId(aruid);
     npad->UnregisterAppletResourceUserId(aruid);
     // palma->UnregisterAppletResourceUserId(aruid);
@@ -333,6 +340,7 @@ Result ResourceManager::GetSharedMemoryHandle(Kernel::KSharedMemory** out_handle
 void ResourceManager::FreeAppletResourceId(u64 aruid) {
     std::scoped_lock lock{shared_mutex};
     nmouse->Finalize(aruid);
+    jcms->Finalize(aruid);
     applet_resource->FreeAppletResourceId(aruid);
     npad->FreeAppletResourceId(aruid);
 }
