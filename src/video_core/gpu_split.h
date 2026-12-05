@@ -68,7 +68,6 @@ enum class DrainSite : u32 {
 /// sent (GpuSplit::SettledWordAt), counted with the acquires.
 enum class AcquireUnsettled : u32 {
     Shim,      ///< Acquires read it from the syncpoint shim
-    Shadow,    ///< Acquires read it from the mirror shadow
     Unknown,   ///< The last release noted there has an unknown value or a lower bound
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
@@ -77,7 +76,7 @@ enum class AcquireUnsettled : u32 {
 };
 
 /// What the checks of GpuSplit::SettledWordAt say of an equal or mask acquire on a word of the
-/// mirror shadow (counted with the acquires), where they were run past the shadow's early-out.
+/// mirror shadow (Nx2MirrorShadow), counted with the acquires.
 enum class ShadowOutlook : u32 {
     Pass,    ///< Settled, and the word meets the acquire
     Unmet,   ///< Settled, and the word does not meet it
@@ -121,10 +120,10 @@ struct AcquireStats {
     std::atomic<u64> drained_quiet{};   ///< Of drained: it returned at once, the back was quiet
     std::atomic<u64> drained_polls_quiet{}; ///< ...of those, polls
     std::atomic<u64> drain_operation{}; ///< Of drained: an equal or mask acquire
-    /// Of unsettled Shadow: what the remaining checks say of the word, by outcome
-    std::array<std::atomic<u64>, static_cast<size_t>(ShadowOutlook::Count)> shadow_outlook{};
     /// Of drain_operation: those whose word queued work may still change, by why
     std::array<std::atomic<u64>, static_cast<size_t>(AcquireUnsettled::Count)> unsettled{};
+    /// Equal and mask acquires on a mirror shadow word (passed or drained): what the checks say
+    std::array<std::atomic<u64>, static_cast<size_t>(ShadowOutlook::Count)> shadow_outlook{};
     std::atomic<u64> drain_settings{};  ///< ...the split or the accuracy settings ask for it
     std::atomic<u64> drain_word{};      ///< ...the word is unmapped or on a GPU-written page
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
@@ -1040,11 +1039,9 @@ public:
     /// every write sent there, shader stores included, and each landed. None, with `why`, where
     /// queued work may still change it or acquires read it elsewhere. Every release the front did
     /// not note must have landed for either. Sends the state writes gathered so far first.
-    /// `through_shadow`: runs the checks on a mirror shadow word too (to count what they say).
     [[nodiscard]] std::optional<SettledWord> SettledWordAt(const Tegra::MemoryManager& memory,
                                                            GPUVAddr address, u64 device_address,
-                                                           AcquireUnsettled& why,
-                                                           bool through_shadow = false);
+                                                           AcquireUnsettled& why);
     /// A release just sent writes `size` bytes from `device_address` that the front does not
     /// value (a report's timestamp, a mirrored release): noted word by word as unknown, so that
     /// nothing takes memory there for what the back finds until they landed.

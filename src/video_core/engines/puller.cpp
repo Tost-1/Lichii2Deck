@@ -138,15 +138,12 @@ enum class AcquireCheck {
     Drain,       ///< Drain the split and read the word as before
 };
 
-// Counts what SettledWordAt says of an equal or mask acquire on a mirror shadow word where it
-// runs the checks past the shadow (no behaviour change: the acquire drains).
-void CountShadowOutlook(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
-                        u64 device) {
+// Counts what SettledWordAt said of an equal or mask acquire on a mirror shadow word.
+void CountShadowOutlook(const Puller::PendingAcquire& acquire,
+                        const std::optional<VideoCommon::GpuSplit::SettledWord>& settled,
+                        VideoCommon::AcquireUnsettled why) {
     using VideoCommon::AcquireUnsettled;
     using VideoCommon::ShadowOutlook;
-    AcquireUnsettled why{};
-    const auto settled = VideoCommon::GpuSplit::Get().SettledWordAt(
-        dma_pusher.memory_manager, acquire.address, device, why, true);
     ShadowOutlook outlook = ShadowOutlook::Unknown;
     if (settled) {
         outlook = acquire.Matches(settled->value) ? ShadowOutlook::Pass : ShadowOutlook::Unmet;
@@ -186,6 +183,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         VideoCommon::AcquireUnsettled why{};
         const auto settled =
             split.SettledWordAt(dma_pusher.memory_manager, acquire.address, *device, why);
+        if (VideoCommon::g_acquire_counting && Nx2MirrorShadow::Get().Diverts(*device)) {
+            CountShadowOutlook(acquire, settled, why);
+        }
         if (settled && acquire.Matches(settled->value)) {
             if (!settled->release) {
                 return AcquireCheck::Met;
@@ -196,9 +196,6 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         VideoCommon::Count(stats.drain_operation);
         if (!settled) {
             VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
-            if (why == VideoCommon::AcquireUnsettled::Shadow && VideoCommon::g_acquire_counting) {
-                CountShadowOutlook(dma_pusher, acquire, *device);
-            }
         }
         return AcquireCheck::Drain;
     }
@@ -508,13 +505,21 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         NoteRelease(dma_pusher, sequence_address, payload, four_words, landing);
         if (auto& split = VideoCommon::GpuSplit::Get(); mirror != 0 && split.Active()) {
             const u64 size = four_words ? 16 : 4;
-            split.NoteWrite(dma_pusher.memory_manager, mirror, size);
-            // It lands in guest memory as the release does, unless mirrored releases into the
-            // word go to Nx2MirrorShadow (which only grows): unvalued, it keeps QMD reductions
-            // there from taking memory for their base until it landed.
-            if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(mirror);
-                device && !Nx2MirrorShadow::Get().Diverts(*device)) {
-                split.NoteUnknownWrites(*device, size, landing);
+            const auto device = dma_pusher.memory_manager.GpuToCpuAddress(mirror);
+            if (device && Nx2MirrorShadow::Get().Diverts(*device)) {
+                // Mirrored releases into the word go to Nx2MirrorShadow, which only grows: the
+                // back sees it diverted too, and sets the shadow's first word alone (no
+                // timestamp, nothing in memory) to the payload, once the report landed. Noted
+                // as a release of that word, acquires on it settle (GpuSplit::SettledWordAt).
+                split.NoteSemaphoreRelease(dma_pusher.memory_manager, mirror);
+                split.NoteSemaphoreWrite(*device, payload, true, false, landing);
+            } else {
+                split.NoteWrite(dma_pusher.memory_manager, mirror, size);
+                // It lands in guest memory as the release does. Unvalued, it keeps QMD
+                // reductions there from taking memory for their base until it landed.
+                if (device) {
+                    split.NoteUnknownWrites(*device, size, landing);
+                }
             }
         }
     } else if (g_nx2_ampere) {

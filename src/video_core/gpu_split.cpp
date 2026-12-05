@@ -667,23 +667,20 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
 
 std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::MemoryManager& memory,
                                                              GPUVAddr address, u64 device_address,
-                                                             AcquireUnsettled& why,
-                                                             bool through_shadow) {
+                                                             AcquireUnsettled& why) {
     // Unaligned, it reads part of two words, neither of which a note names (NoteSemaphoreWrite).
     if (device_address % sizeof(u32) != 0) {
         why = AcquireUnsettled::Unknown;
         return std::nullopt;
     }
-    auto& shadow = Tegra::Nx2MirrorShadow::Get();
     if (memory.OverlapsSyncpointShim(address, sizeof(u32))) {
         why = AcquireUnsettled::Shim;
         return std::nullopt;
     }
-    // Mirrored releases into a diverted word change what acquires read there without a note.
-    if (!through_shadow && shadow.Diverts(device_address)) {
-        why = AcquireUnsettled::Shadow;
-        return std::nullopt;
-    }
+    // A diverted word (Nx2MirrorShadow): the mirrored releases the puller sent after it was
+    // known to divert are noted with their payload, those before it unvalued, and once the back
+    // ran what was sent and it all landed, acquires read the shadow's value below.
+    auto& shadow = Tegra::Nx2MirrorShadow::Get();
     if (!UnnotedReleasesLanded()) {
         why = AcquireUnsettled::Unnoted;
         return std::nullopt;
@@ -1917,7 +1914,7 @@ void GpuSplit::ReportAcquire() {
     LOG_INFO(HW_GPU,
              "Acquires: {} passed without a drain ({} by a queued release), {} resumed by a "
              "latch, {} drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "
-             "work may still change: {} read from the syncpoint shim, {} from the mirror shadow, "
+             "work may still change: {} read from the syncpoint shim, "
              "{} released an unknown value, {} with "
              "other writes queued, {} with unnoted releases, {} released by a fence yet to "
              "run), {} by the settings, {} unmapped or GPU-written word, {} queued release "
@@ -1926,13 +1923,13 @@ void GpuSplit::ReportAcquire() {
              "back: {} waits for work, {} slept, {:.1f} ms spinning; {} early publishes, {} idle "
              "hooks asked by polls",
              passed, by_queued, latched, drained, valve_drains, drain_operation, unsettled[0],
-             unsettled[1], unsettled[2], unsettled[3], unsettled[4], unsettled[5], drain_settings,
-             drain_word, drain_queued, polls, acquire_polls, list_polls, back_waits, back_sleeps,
-             spin_ms, early_publishes, settles);
+             unsettled[1], unsettled[2], unsettled[3], unsettled[4], drain_settings, drain_word,
+             drain_queued, polls, acquire_polls, list_polls, back_waits, back_sleeps, spin_ms,
+             early_publishes, settles);
     LOG_INFO(HW_GPU,
              "Acquire drains in 10 s: {} of {} from triggers ({} returned at once, the back "
-             "quiet), {} from polls ({} at once); mirror shadow words refused at once, by what "
-             "the other checks say: {} met, {} not met, {} unknown value, {} other writes "
+             "quiet), {} from polls ({} at once); equal or mask acquires on mirror shadow words, "
+             "by what the checks say: {} met, {} not met, {} unknown value, {} other writes "
              "queued, {} unnoted releases, {} released by a fence yet to run",
              drained - drained_polls, drained, drained_quiet - drained_polls_quiet,
              drained_polls, drained_polls_quiet, shadow_outlook[0], shadow_outlook[1],
