@@ -18,6 +18,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libdbus-1-3 \
     && rm -rf /var/lib/apt/lists/*
 
+# CMake 3.31: Ubuntu's 3.28 is below cmake_minimum_required (GitHub's runner image ships a newer one).
+RUN python3 -m venv /opt/cmake && /opt/cmake/bin/pip install --no-cache-dir 'cmake==3.31.*'
+ENV PATH=/opt/cmake/bin:$PATH
+
 # Qt 6.8.3 as CI installs it (jurplel/install-qt-action uses aqtinstall).
 RUN python3 -m venv /opt/aqt && /opt/aqt/bin/pip install --no-cache-dir aqtinstall \
     && /opt/aqt/bin/aqt install-qt linux desktop 6.8.3 linux_gcc_64 \
