@@ -42,7 +42,16 @@ echo "building $tag ($sha)"
 bash "$wt/tools/deck/build.sh" "$tag"
 
 asset=$wt/out/deck/lichii-linux-x86_64.AppImage
-notes=$(git -C "$root" log --format='- %s' -20 "$sha")
+# Notes list the commits since the previous release (the last 20 when there is none).
+range=(-20 "$sha")
+prev=$(gh release list -R "$repo" --limit 1 --json tagName --jq '.[0].tagName // empty')
+if [ -n "$prev" ]; then
+  prev_sha=$(gh api "repos/$repo/commits/$prev" --jq .sha 2> /dev/null || true)
+  if [ -n "$prev_sha" ] && git -C "$root" cat-file -e "$prev_sha^{commit}" 2> /dev/null; then
+    range=("$prev_sha..$sha")
+  fi
+fi
+notes=$(git -C "$root" log --format='- %s' "${range[@]}")
 gh release create "$tag" "$asset" -R "$repo" --target "$sha" \
   --title "Lichii2Deck $tag ($(git -C "$root" rev-parse --short "$sha"))" \
   --notes "Built on viking from nx2 $sha.
