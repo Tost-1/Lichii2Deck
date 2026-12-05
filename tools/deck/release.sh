@@ -54,7 +54,7 @@ fi
 notes=$(git -C "$root" log --format='- %s' "${range[@]}")
 gh release create "$tag" "$asset" -R "$repo" --target "$sha" \
   --title "Lichii2Deck $tag ($(git -C "$root" rev-parse --short "$sha"))" \
-  --notes "Built on viking from nx2 $sha.
+  --notes "Built from nx2 $sha.
 
 Recent commits:
 $notes"
