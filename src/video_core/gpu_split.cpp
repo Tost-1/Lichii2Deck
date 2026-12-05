@@ -477,6 +477,7 @@ void GpuSplit::Stop() {
     last_unplaced_write = 0;
     last_mapping_change = 0;
     last_noted_write = 0;
+    last_site_write.fill(0);
     write_sets.fill({});
     coarse_sets.fill({});
     semaphore_sets.fill({});
@@ -698,6 +699,10 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
     // Read after Ran: the back marks the pages its stores wrote before it stores its position.
     if ((queued ? queued->position < others : !Ran(others)) ||
         Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32))) {
+        if (g_acquire_counting && shadow.Diverts(device_address)) {
+            CountWriteBlockers(memory, address, queued ? std::optional{queued->position}
+                                                       : std::nullopt);
+        }
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
@@ -787,6 +792,48 @@ void ForEachDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address, u6
 
 } // Anonymous namespace
 
+void GpuSplit::CountWriteBlockers(const Tegra::MemoryManager& memory, GPUVAddr address,
+                                  std::optional<u64> note_position) const {
+    auto& stats = g_acquire_stats;
+    Count(note_position ? stats.writes_after_note : stats.writes_unnoted);
+    // A write blocks when it was sent after the word's last note, or without one when the back
+    // has yet to run it.
+    const auto blocks = [&](u64 position) {
+        position = (std::min)(position, write_position);
+        return note_position ? position > *note_position : !Ran(position);
+    };
+    std::array<bool, static_cast<size_t>(WriteSite::Count)> blocking{};
+    for (size_t site = 0; site <= static_cast<size_t>(WriteSite::Oversized); ++site) {
+        blocking[site] = blocks(last_site_write[site]);
+    }
+    const auto placed = [&](const WriteSet& set, u64 granule, WriteSite hit, WriteSite evicted) {
+        const u32 tag = static_cast<u32>(granule);
+        const bool found = std::find(set.granules.begin(), set.granules.end(), tag) !=
+                           set.granules.end();
+        blocking[static_cast<size_t>(found ? hit : evicted)] |= blocks(SetTarget(set, granule));
+    };
+    ForEachDeviceRange(memory, address, sizeof(u32), [&](DAddr device, u64) {
+        const u64 fine = device >> WriteGranuleBits;
+        placed(write_sets[WriteSlot(fine)], fine, WriteSite::FineWrites, WriteSite::FineEvicted);
+        const u64 coarse = device >> CoarseGranuleBits;
+        placed(coarse_sets[CoarseSlot(coarse)], coarse, WriteSite::CoarseWrites,
+               WriteSite::CoarseEvicted);
+    });
+    size_t count = 0;
+    for (size_t site = 0; site < blocking.size(); ++site) {
+        if (blocking[site]) {
+            ++count;
+            Count(stats.writes_blocking[site]);
+        }
+    }
+    if (count == 0) {
+        Count(stats.writes_unnamed);
+    } else if (count == 1) {
+        Count(stats.writes_alone[static_cast<size_t>(
+            std::find(blocking.begin(), blocking.end(), true) - blocking.begin())]);
+    }
+}
+
 void GpuSplit::NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) {
     NoteWriteAt(memory, address, size, write_position);
 }
@@ -797,7 +844,7 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
         return;
     }
     if (size > MaxCoarseNotedBytes || address + size < address) {
-        NoteUnplacedWrite();
+        NoteUnplacedWrite(WriteSite::Oversized);
         return;
     }
     if (size > MaxNotedBytes) {
@@ -1061,7 +1108,7 @@ void GpuSplit::FlushStateSlow() {
         // A deferred draw the block may issue writes guest memory through the GPU caches only,
         // as FrontNoteWrites notes a draw: macro DMA reads wait for it (WritesTarget), reads that
         // bypass the caches and the mappings don't.
-        NoteCacheWrite();
+        NoteCacheWrite(WriteSite::DeferredDraw);
     }
     state_breaks = false;
     state_anywhere = false;
@@ -1100,7 +1147,7 @@ void GpuSplit::MultiMethod(Tegra::Engines::EngineInterface* engine, u32 method, 
         amount -= piece;
         methods_pending -= piece;
     }
-    NoteWrites(writes);
+    NoteWrites(writes, 0);
 }
 
 void GpuSplit::DeferFunction(std::function<void()>&& func, Writes writes) {
@@ -1934,6 +1981,25 @@ void GpuSplit::ReportAcquire() {
              drained - drained_polls, drained, drained_quiet - drained_polls_quiet,
              drained_polls, drained_polls_quiet, shadow_outlook[0], shadow_outlook[1],
              shadow_outlook[2], shadow_outlook[3], shadow_outlook[4], shadow_outlook[5]);
+    const u64 writes_after_note = take(stats.writes_after_note);
+    const u64 writes_unnoted = take(stats.writes_unnoted);
+    const u64 writes_unnamed = take(stats.writes_unnamed);
+    std::string writers;
+    for (size_t site = 0; site < write_site_names.size(); ++site) {
+        const u64 blocking = take(stats.writes_blocking[site]);
+        const u64 alone = take(stats.writes_alone[site]);
+        if (blocking != 0) {
+            writers += fmt::format("{}{} {} ({} alone)", writers.empty() ? "" : ", ",
+                                   write_site_names[site], blocking, alone);
+        }
+    }
+    if (writes_after_note + writes_unnoted != 0) {
+        LOG_INFO(HW_GPU,
+                 "Shadow word acquires with other writes queued in 10 s: {} after a noted "
+                 "release (writes sent after it), {} without one (writes the back has yet to "
+                 "run); writes that block, by writer: {}; {} blocked by none",
+                 writes_after_note, writes_unnoted, writers, writes_unnamed);
+    }
     LOG_INFO(HW_GPU,
              "GPU thread waits for suspended channels in 10 s: {} in hardware, {} in the OS, {} "
              "ended by a wake, {} by a store to a semaphore word; channels that moved without "

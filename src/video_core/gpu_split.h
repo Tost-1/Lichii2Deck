@@ -87,6 +87,39 @@ enum class ShadowOutlook : u32 {
     Count,
 };
 
+/// What kept an equal or mask acquire on a mirror shadow word from settling for "other writes
+/// queued" (GpuSplit::SettledWordAt), counted with the acquires: the entries sent after the word's
+/// last note (or not yet run) that may write it, by what sent them, and the placed writes
+/// (GpuSplit::NoteWrite) whose granule covers it. The Method, Call and Other sites are the writes
+/// of GpuSplit::Writes sent by an engine method, a deferred call and anything else.
+enum class WriteSite : u32 {
+    Draw,           ///< A draw's shader stores and cache downloads (Maxwell3D)
+    Dispatch,       ///< A compute launch's (FrontQmdView::Signal)
+    SyncInfo,       ///< A syncpoint increment or a condition read from memory (Maxwell3D)
+    DeferredDraw,   ///< A deferred draw a macro may issue (state writes gathered)
+    CachesMethod,   ///< Writes::Caches by an engine method (copy launches)
+    CachesCall,     ///< ...by a deferred call (end of a command list, ticks, flushes, fences)
+    CachesOther,
+    UnplacedMethod, ///< Writes::Unplaced (blits, engines without a front)
+    UnplacedCall,
+    UnplacedOther,
+    AnywhereMethod, ///< Writes::Anywhere, the default
+    AnywhereCall,
+    AnywhereOther,
+    Oversized,      ///< A placed write too long to place (NoteWrite)
+    FineWrites,     ///< A placed write in the word's 256-byte granule
+    FineEvicted,    ///< ...the granule's set lost it: an earlier write elsewhere stands for it
+    CoarseWrites,   ///< A placed copy or upload in the word's 64 KiB granule
+    CoarseEvicted,
+    Count,
+};
+inline constexpr std::array<const char*, static_cast<size_t>(WriteSite::Count)> write_site_names{
+    "draw",           "dispatch",     "sync info",       "deferred draw",     "caches by method",
+    "caches by call", "caches other", "unplaced method", "unplaced call",     "unplaced other",
+    "any method",     "any call",     "any other",       "oversized write",   "placed 256 B",
+    "placed 256 B evicted", "placed 64 KiB", "placed 64 KiB evicted",
+};
+
 /// Why the front's QMD view lost its table (FrontQmdView), counted with the acquires.
 enum class QmdLoss : u32 {
     Mappings,     ///< A change of the GPU's mappings may change what the back reads
@@ -124,6 +157,14 @@ struct AcquireStats {
     std::array<std::atomic<u64>, static_cast<size_t>(AcquireUnsettled::Count)> unsettled{};
     /// Equal and mask acquires on a mirror shadow word (passed or drained): what the checks say
     std::array<std::atomic<u64>, static_cast<size_t>(ShadowOutlook::Count)> shadow_outlook{};
+    /// Of the shadow words' "other writes queued": with a release of the word noted (it waits for
+    /// writes sent after it) or without (for the back to run them); the writes that block, by
+    /// site, and those that alone do; blocked by none the front can name
+    std::atomic<u64> writes_after_note{};
+    std::atomic<u64> writes_unnoted{};
+    std::array<std::atomic<u64>, static_cast<size_t>(WriteSite::Count)> writes_blocking{};
+    std::array<std::atomic<u64>, static_cast<size_t>(WriteSite::Count)> writes_alone{};
+    std::atomic<u64> writes_unnamed{};
     std::atomic<u64> drain_settings{};  ///< ...the split or the accuracy settings ask for it
     std::atomic<u64> drain_word{};      ///< ...the word is unmapped or on a GPU-written page
     std::atomic<u64> drain_queued{};    ///< ...a queued release to it is unknown or doesn't meet it
@@ -813,7 +854,7 @@ public:
             entry[1] = *segment;
         }
         Commit(words);
-        NoteWrites(writes);
+        NoteWrites(writes, 0);
     }
     void MultiMethod(Tegra::Engines::EngineInterface* engine, u32 method, const u32* words,
                      u32 amount, u32 methods_pending, const GPUVAddr* segment,
@@ -826,7 +867,7 @@ public:
         entry[0] = static_cast<u64>(Kind::Method) | IsLast | Direct | (u64{method & 0xffff} << 8) |
                    (u64{argument} << 32);
         Commit(1);
-        NoteWrites(writes);
+        NoteWrites(writes, 0);
     }
 
     /// A Maxwell3D state register write (not in execution_mask) from the front, shadow RAM
@@ -867,7 +908,7 @@ public:
         entry[1] = reinterpret_cast<u64>(&CallThunk<Func>);
         std::memcpy(entry + 2, &func, sizeof(Func));
         Commit(2 + payload);
-        NoteWrites(writes);
+        NoteWrites(writes, 1);
     }
     /// Defer, calling `func` with a copy of `words` (a std::span<const u32>).
     template <typename Func>
@@ -886,7 +927,7 @@ public:
             std::memcpy(entry + 3 + function_words, words.data(), words.size_bytes());
         }
         Commit(2 + payload);
-        NoteWrites(writes);
+        NoteWrites(writes, 1);
     }
     void DeferFunction(std::function<void()>&& func, Writes writes = Writes::Anywhere);
     /// Runs `func` on the back and waits for it: for work on back-owned state, such as a buffer
@@ -1116,26 +1157,32 @@ public:
     /// the front valued late).
     void NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size, u64 position);
     /// The entry just sent may write guest memory anywhere and change the GPU's mappings.
-    void NoteAnyWrite() {
-        NoteUnplacedWrite();
+    void NoteAnyWrite(WriteSite site = WriteSite::AnywhereOther) {
+        NoteUnplacedWrite(site);
         last_mapping_change = write_position;
     }
-    /// The entry just sent may write guest memory anywhere (Writes::Unplaced).
-    void NoteUnplacedWrite() {
-        last_any_write = write_position;
+    /// The entry just sent may write guest memory anywhere (Writes::Unplaced). `site`: for the
+    /// counters of the acquires.
+    void NoteUnplacedWrite(WriteSite site = WriteSite::UnplacedOther) {
+        NoteCacheWrite(site);
         last_unplaced_write = write_position;
     }
     /// The entry just sent may write the GPU caches anywhere (Writes::Caches).
-    void NoteCacheWrite() {
+    void NoteCacheWrite(WriteSite site = WriteSite::CachesOther) {
         last_any_write = write_position;
+        if (g_acquire_counting) {
+            last_site_write[static_cast<size_t>(site)] = write_position;
+        }
     }
-    void NoteWrites(Writes writes) {
+    /// `by`: 0 for an entry of engine methods, 1 for a deferred call (the counters of the acquires).
+    void NoteWrites(Writes writes, size_t by) {
         if (writes == Writes::Anywhere) {
-            NoteAnyWrite();
+            NoteAnyWrite(static_cast<WriteSite>(static_cast<size_t>(WriteSite::AnywhereMethod) + by));
         } else if (writes == Writes::Unplaced) {
-            NoteUnplacedWrite();
+            NoteUnplacedWrite(
+                static_cast<WriteSite>(static_cast<size_t>(WriteSite::UnplacedMethod) + by));
         } else if (writes == Writes::Caches) {
-            NoteCacheWrite();
+            NoteCacheWrite(static_cast<WriteSite>(static_cast<size_t>(WriteSite::CachesMethod) + by));
         }
     }
     /// The position after the last entry sent that may write guest memory where the front does
@@ -1157,6 +1204,10 @@ public:
     /// placed: those to the word are in its note (QueuedSemaphoreWriteAt), the others write
     /// elsewhere.
     [[nodiscard]] u64 OtherWritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address) const;
+    /// Counts which writes keep SettledWordAt from settling the word at `address` (WriteSite).
+    /// `note_position`: where the word's last noted release was sent, if any.
+    void CountWriteBlockers(const Tegra::MemoryManager& memory, GPUVAddr address,
+                            std::optional<u64> note_position) const;
     /// Waits until the back executed every entry sent so far that can write guest memory in
     /// [address, address + size) of `memory`, not the others. Returns whether one was queued.
     /// Writes are placed by the device memory the GPU addresses map to when noted and read: GPU
@@ -1381,6 +1432,8 @@ private:
     u64 last_unplaced_write{};
     u64 last_mapping_change{};
     u64 last_noted_write{};
+    /// With the acquire counters on: the last write of each site of WriteSite sent
+    std::array<u64, static_cast<size_t>(WriteSite::Count)> last_site_write{};
     alignas(64) std::array<WriteSet, size_t{1} << WriteSlotBits> write_sets{};
     alignas(64) std::array<WriteSet, size_t{1} << CoarseSlotBits> coarse_sets{};
     alignas(64) std::array<WriteSet, size_t{1} << SemaphoreSlotBits> semaphore_sets{};

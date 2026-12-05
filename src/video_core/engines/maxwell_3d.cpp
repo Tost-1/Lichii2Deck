@@ -2259,7 +2259,7 @@ void Maxwell3D::FrontNoteWrites(VideoCommon::GpuSplit& split, const FrontState& 
         // A draw, or one an instance loop deferred to this entry (ProcessDirtyRegisters): where
         // its shaders store, and what the caches download for it, only the back knows. Guest
         // memory it writes through the caches only.
-        split.NoteCacheWrite();
+        split.NoteCacheWrite(VideoCommon::WriteSite::Draw);
     }
     if (method >= cb_data && method < cb_data + 16) {
         // FrontWrite and FrontCallMultiMethod advanced the offset past these words already.
@@ -2299,14 +2299,14 @@ void Maxwell3D::FrontNoteWrites(VideoCommon::GpuSplit& split, const FrontState& 
             (mode == Regs::RenderEnable::Mode::Conditional ||
              mode == Regs::RenderEnable::Mode::IfEqual ||
              mode == Regs::RenderEnable::Mode::IfNotEqual)) {
-            split.NoteCacheWrite();
+            split.NoteCacheWrite(VideoCommon::WriteSite::SyncInfo);
         }
         break;
     }
     case MAXWELL3D_REG_INDEX(sync_info):
         // A syncpoint increment: macros read syncpoints through memory too (MemoryManager::Read
         // of the syncpoint shim), guest memory holds nothing new.
-        split.NoteCacheWrite();
+        split.NoteCacheWrite(VideoCommon::WriteSite::SyncInfo);
         break;
     default:
         break;
