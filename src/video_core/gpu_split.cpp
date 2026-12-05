@@ -806,6 +806,12 @@ void GpuSplit::CountWriteBlockers(const Tegra::MemoryManager& memory, GPUVAddr a
     for (size_t site = 0; site <= static_cast<size_t>(WriteSite::Oversized); ++site) {
         blocking[site] = blocks(last_site_write[site]);
     }
+    // A page the back marked GPU-written blocks on its own, whatever was sent after the note.
+    ForEachDeviceRange(memory, address, sizeof(u32), [&](DAddr device, u64) {
+        if (Tegra::Nx2MayBeGpuWritten(device, sizeof(u32))) {
+            blocking[static_cast<size_t>(WriteSite::PageWritten)] = true;
+        }
+    });
     const auto placed = [&](const WriteSet& set, u64 granule, WriteSite hit, WriteSite evicted) {
         const u32 tag = static_cast<u32>(granule);
         const bool found = std::find(set.granules.begin(), set.granules.end(), tag) !=
@@ -2060,13 +2066,17 @@ void GpuSplit::ReportAcquire() {
         bases[0], bases[1], bases[2], bases[3] + bases[4], bases[4]);
     const u64 mismatches = take(stats.mismatches);
     const u64 unlanded = take(stats.unlanded);
+    const u64 unlanded_shadow = take(stats.unlanded_shadow);
+    const u64 unlanded_fenced = take(stats.unlanded_fenced);
     const u64 late = take(stats.late);
     if (mismatches != 0 || unlanded != 0 || late != 0) {
         LOG_WARNING(HW_GPU,
                     "Acquire verify: {} passed but not met after a drain, {} met by a "
-                    "queued release not in memory after it, {} polls waited though a drain meets "
-                    "them, in 10 s",
-                    mismatches, unlanded, late);
+                    "queued release not in memory after it ({} equal or mask acquires on mirror "
+                    "shadow words, {} others, of which {} released by a fence), {} polls waited "
+                    "though a drain meets them, in 10 s",
+                    mismatches, unlanded, unlanded_shadow, unlanded - unlanded_shadow,
+                    unlanded_fenced, late);
     }
 }
 

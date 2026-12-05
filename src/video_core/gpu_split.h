@@ -107,6 +107,7 @@ enum class WriteSite : u32 {
     AnywhereCall,
     AnywhereOther,
     Oversized,      ///< A placed write too long to place (NoteWrite)
+    PageWritten,    ///< The word's page is marked GPU-written (Nx2MayBeGpuWritten)
     FineWrites,     ///< A placed write in the word's 256-byte granule
     FineEvicted,    ///< ...the granule's set lost it: an earlier write elsewhere stands for it
     CoarseWrites,   ///< A placed copy or upload in the word's 64 KiB granule
@@ -116,7 +117,8 @@ enum class WriteSite : u32 {
 inline constexpr std::array<const char*, static_cast<size_t>(WriteSite::Count)> write_site_names{
     "draw",           "dispatch",     "sync info",       "deferred draw",     "caches by method",
     "caches by call", "caches other", "unplaced method", "unplaced call",     "unplaced other",
-    "any method",     "any call",     "any other",       "oversized write",   "placed 256 B",
+    "any method",     "any call",     "any other",       "oversized write",   "GPU-written page",
+    "placed 256 B",
     "placed 256 B evicted", "placed 64 KiB", "placed 64 KiB evicted",
 };
 
@@ -189,6 +191,8 @@ struct AcquireStats {
     std::atomic<u64> back_spin_ns{};    ///< How long it spun for more work before that
     std::atomic<u64> mismatches{}; ///< VERIFY: passed, yet the word after a drain doesn't meet it
     std::atomic<u64> unlanded{};   ///< VERIFY: met by a queued release not in memory after a drain
+    std::atomic<u64> unlanded_shadow{}; ///< ...of them equal or mask acquires on mirror shadow words
+    std::atomic<u64> unlanded_fenced{}; ///< ...of the others: the release lands once a fence ran
     std::atomic<u64> late{};       ///< VERIFY: a poll kept waiting, yet a drain meets it
     std::atomic<u64> qmd_valued{};   ///< QMD signals the front's view valued as it sent them
     std::atomic<u64> qmd_waits{};    ///< ...that waited for the back, first or behind another

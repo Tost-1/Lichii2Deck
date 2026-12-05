@@ -161,12 +161,13 @@ void CountShadowOutlook(const Puller::PendingAcquire& acquire,
 // even releases QMD completions as maxima, KeplerCompute::ProcessNativeMethod), so a value that
 // meets a greater-or-equal acquire now still does once the back ran the queued work. Only the last
 // release the front sent to the word decides instead, when the back may not have run it yet:
-// MetByQueued sets `release` to the position the back runs it by. An equal or mask acquire's word
+// MetByQueued sets `release` to the position the back runs it by, and `fenced` where that release
+// lands once a fence ran (for the verify counters). An equal or mask acquire's word
 // may also go down: only what it holds once the back ran everything sent so far decides one
 // (GpuSplit::SettledWordAt), and where the front can't tell that, or it doesn't meet it, it
 // drains as before.
 AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
-                               u64& release) {
+                               u64& release, bool& fenced) {
     auto& split = VideoCommon::GpuSplit::Get();
     auto& stats = VideoCommon::g_acquire_stats;
     if (!split.Active() || !split.FrontMacros() || !ReleasesLandAtOnce()) {
@@ -202,6 +203,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     if (const auto queued = split.QueuedSemaphoreWriteAt(*device)) {
         if (queued->known && acquire.Matches(queued->payload)) {
             release = queued->position;
+            fenced = queued->fenced;
             return AcquireCheck::MetByQueued;
         }
         // Else a fenced release the back ran whose fence has yet to run decides nothing: memory
@@ -230,7 +232,7 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
 // EDEN_NX2_ACQUIRE_VERIFY=1: drains anyway and counts where the word after the drain disagrees
 // with what CheckWithoutDrain decided.
 void VerifyWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
-                        AcquireCheck decided) {
+                        AcquireCheck decided, bool fenced) {
     if (!VideoCommon::g_acquire_verify) {
         return;
     }
@@ -246,6 +248,12 @@ void VerifyWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acq
     if (decided == AcquireCheck::MetByQueued) {
         // A fence-flagged release writes memory once the host GPU passed it.
         VideoCommon::Count(stats.unlanded);
+        const auto device = dma_pusher.memory_manager.GpuToCpuAddress(acquire.address);
+        if (!acquire.WaitsToReach() && device && Nx2MirrorShadow::Get().Diverts(*device)) {
+            VideoCommon::Count(stats.unlanded_shadow);
+        } else if (fenced) {
+            VideoCommon::Count(stats.unlanded_fenced);
+        }
         return;
     }
     if (decided != AcquireCheck::Met) {
@@ -290,7 +298,9 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     }
     auto& stats = VideoCommon::g_acquire_stats;
     u64 release = 0;
-    switch (const AcquireCheck check = CheckWithoutDrain(dma_pusher, *pending_acquire, release);
+    bool fenced = false;
+    switch (const AcquireCheck check =
+                CheckWithoutDrain(dma_pusher, *pending_acquire, release, fenced);
             check) {
     case AcquireCheck::MetByQueued:
         // What the front reads after the acquire waits for the work sent before the release.
@@ -299,7 +309,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
         [[fallthrough]];
     case AcquireCheck::Met:
         VideoCommon::Count(stats.passed);
-        VerifyWithoutDrain(dma_pusher, *pending_acquire, check);
+        VerifyWithoutDrain(dma_pusher, *pending_acquire, check, fenced);
         return true;
     case AcquireCheck::NotMet: {
         // A release the back ran latches the waiter. Otherwise poll again later, without waiting
@@ -314,7 +324,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
         const auto now = std::chrono::steady_clock::now();
         if (now - pending_acquire->last_drain < std::chrono::milliseconds{1}) {
             VideoCommon::Count(stats.polls);
-            VerifyWithoutDrain(dma_pusher, *pending_acquire, check);
+            VerifyWithoutDrain(dma_pusher, *pending_acquire, check, fenced);
             return false;
         }
         pending_acquire->last_drain = now;
@@ -547,7 +557,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireChecks, 1);
         auto& stats = VideoCommon::g_acquire_stats;
         u64 release = 0;
-        const AcquireCheck without_drain = CheckWithoutDrain(dma_pusher, acquire, release);
+        bool fenced = false;
+        const AcquireCheck without_drain = CheckWithoutDrain(dma_pusher, acquire, release, fenced);
         if (without_drain == AcquireCheck::Met || without_drain == AcquireCheck::MetByQueued) {
             if (without_drain == AcquireCheck::MetByQueued) {
                 // What the front reads after the acquire waits for the work sent before the
@@ -556,7 +567,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
                 VideoCommon::Count(stats.by_queued);
             }
             VideoCommon::Count(stats.passed);
-            VerifyWithoutDrain(dma_pusher, acquire, without_drain);
+            VerifyWithoutDrain(dma_pusher, acquire, without_drain, fenced);
             // Found met: the CPU may have rewritten what the next draws read before it released.
             VideoCommon::Nx2FastDraw::NoteSync();
             return;
