@@ -199,6 +199,7 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
     QStringList chips{
         label(ConfigurationShared::renderer_backend_texts_map,
               Settings::values.renderer_backend.GetValue()),
+        Settings::IsDockedMode() ? tr("Docked") : tr("Handheld"),
         tr("%1×").arg(Settings::values.resolution_info.up_factor),
         label(ConfigurationShared::scaling_filter_texts_map,
               Settings::values.scaling_filter.GetValue()),
