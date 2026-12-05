@@ -16,6 +16,9 @@ if [ -z "$engine" ]; then
 fi
 
 mkdir -p "$cache/build" "$cache/ccache" "$cache/cpm" "$root/out/deck"
+# One build at a time: the build tree and ccache are shared by every checkout.
+exec 8> "$cache/build.lock"
+flock 8
 "$engine" build -q -t "$image" -f "$root/tools/deck/Containerfile" "$root/tools/deck" > /dev/null
 
 # A worktree's .git points into the main repository's git dir: mount that at its own path.
