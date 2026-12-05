@@ -72,13 +72,27 @@ bool HasXInput360UsbDevice() {
 }
 #endif
 
+// Valve controllers get one GUID whatever their bus, product and driver: in Game Mode Steam hands
+// games its virtual gamepad in place of a Steam Deck's or Steam Controller's own device, so a
+// mapping made for one form would otherwise ignore the other. Older bindings with the full GUID
+// are folded the same way when they are read.
+Common::UUID NormalizeValveGUID(const Common::UUID& guid) {
+    if (guid.uuid[4] != 0xde || guid.uuid[5] != 0x28) {
+        return guid;
+    }
+    std::array<u8, 16> data{};
+    data[4] = 0xde;
+    data[5] = 0x28;
+    return Common::UUID{data};
+}
+
 Common::UUID GetGUID(SDL_Joystick* joystick) {
     const SDL_GUID guid = SDL_GetJoystickGUID(joystick);
     std::array<u8, 16> data{};
     std::memcpy(data.data(), guid.data, sizeof(data));
     // Clear controller name crc
     std::memset(data.data() + 2, 0, sizeof(u16));
-    return Common::UUID{data};
+    return NormalizeValveGUID(Common::UUID{data});
 }
 
 using GamepadBindings = std::vector<SDL_GamepadBinding>;
@@ -813,7 +827,8 @@ private:
     bool trigger_rumble_logged{};  // (under rumble_mutex)
 };
 
-std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID& guid, int port) {
+std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID& guid_, int port) {
+    const auto guid = NormalizeValveGUID(guid_);
     std::scoped_lock lock{joystick_map_mutex};
     const auto it = joystick_map.find(guid);
 
@@ -834,6 +849,10 @@ std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID&
 
 std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const std::string& guid, int port) {
     return GetSDLJoystickByGUID(Common::UUID{guid}, port);
+}
+
+Common::UUID SDLDriver::NormalizeGUID(const Common::UUID& guid) const {
+    return NormalizeValveGUID(guid);
 }
 
 std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickBySDLID(SDL_JoystickID sdl_id) {
@@ -1088,7 +1107,7 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
 
 std::string SDLDriver::GetSilenceWarning(const Common::ParamPackage& params) {
     std::scoped_lock lock{joystick_map_mutex};
-    const auto it = joystick_map.find(Common::UUID{params.Get("guid", "")});
+    const auto it = joystick_map.find(NormalizeValveGUID(Common::UUID{params.Get("guid", "")}));
     const auto port = static_cast<std::size_t>(params.Get("port", 0));
     if (it == joystick_map.end() || port >= it->second.size()) {
         return {};

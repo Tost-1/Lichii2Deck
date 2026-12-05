@@ -227,6 +227,11 @@ public:
         return Common::Input::ButtonNames::Engine;
     }
 
+    /// Maps a binding's device GUID to the GUID this engine reports for that device
+    virtual Common::UUID NormalizeGUID(const Common::UUID& guid) const {
+        return guid;
+    }
+
     /// Retrieves the index number of the given hat button direction
     virtual u8 GetHatButtonId([[maybe_unused]] const std::string& direction_name) const {
         return 0;

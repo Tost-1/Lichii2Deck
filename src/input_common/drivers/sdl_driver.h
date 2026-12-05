@@ -60,6 +60,8 @@ public:
 
     std::vector<Common::ParamPackage> GetInputDevices() const override;
 
+    Common::UUID NormalizeGUID(const Common::UUID& guid) const override;
+
     ButtonMapping GetButtonMappingForDevice(const Common::ParamPackage& params) override;
     AnalogMapping GetAnalogMappingForDevice(const Common::ParamPackage& params) override;
     MotionMapping GetMotionMappingForDevice(const Common::ParamPackage& params) override;
