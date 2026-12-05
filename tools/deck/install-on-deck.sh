@@ -31,7 +31,10 @@ Icon=io.github.zortos293.lichii
 Categories=Game;Emulator;
 EOF
 
+# steamos-add-to-steam starts Steam when it is not running and waits on it, so run it detached
+# from this terminal; the shortcut lands once Steam is up.
 if command -v steamos-add-to-steam > /dev/null && [ ! -e "$HOME/.local/share/lichii2deck.added" ]; then
-  steamos-add-to-steam "$dest" && touch "$HOME/.local/share/lichii2deck.added"
+  setsid -f steamos-add-to-steam "$dest" > /dev/null 2>&1 < /dev/null
+  touch "$HOME/.local/share/lichii2deck.added"
 fi
 echo "installed $dest"
