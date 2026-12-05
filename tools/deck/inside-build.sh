@@ -56,6 +56,12 @@ cmake -S . -B "$build" -G Ninja \
 
 ccache --zero-stats > /dev/null
 build_log=$build-build.log
+# KEEP_SYMBOLS=1 packs the programs with their symbol tables, for perf on the Deck. Older runs
+# stripped the linked programs in place: link them again if their symbols are gone.
+if [ -n "${KEEP_SYMBOLS:-}" ] && [ -f "$build/bin/lichii" ] &&
+   ! readelf -S "$build/bin/lichii" | grep -q '\.symtab'; then
+  rm -f "$build/bin/lichii" "$build/bin/eden-cli"
+fi
 cmake --build "$build" --target lichii lichii-cmd --parallel "${JOBS:-$(nproc)}" 2>&1 | tee "$build_log"
 ccache --show-stats | grep -E 'Hits|Misses' || true
 # How much of the profile matched: functions that lost it to a code change (with counts), and
@@ -81,9 +87,16 @@ if [ ! -f "$fsr4_out/$fsr4" ]; then
   mv "$fsr4_out.part" "$fsr4_out"
 fi
 
-bin=$build/bin
-strip "$bin/lichii" "$bin/eden-cli"
 work=$(mktemp -d)
+# Strip copies, so the build tree keeps the linked programs as they are.
+bin=$work/bin
+mkdir -p "$bin"
+cp "$build/bin/lichii" "$build/bin/eden-cli" "$build/bin/nx2_switches.txt" "$bin/"
+if [ -n "${KEEP_SYMBOLS:-}" ]; then
+  export NO_STRIP=1 # linuxdeploy strips what it packs unless told not to
+else
+  strip "$bin/lichii" "$bin/eden-cli"
+fi
 cp dist/lichii.png "$work/io.github.zortos293.lichii.png"
 mkdir -p "$work/AppDir/usr/bin"
 cp "$bin/nx2_switches.txt" "$work/AppDir/usr/bin/"

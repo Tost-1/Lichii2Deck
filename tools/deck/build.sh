@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the Steam Deck AppImage on this machine, in the tools/deck/Containerfile image.
 # Usage: tools/deck/build.sh [build-tag]   (no tag: a local build the updater never offers)
+#        KEEP_SYMBOLS=1 tools/deck/build.sh    keep symbol tables, for perf on the Deck
 # Output: out/deck/lichii-linux-x86_64.AppImage. Build tree, ccache and CPM downloads persist
 # under ${LICHII_DECK_CACHE:-~/.cache/lichii2deck}, so rebuilds are incremental.
 set -euo pipefail
@@ -29,4 +30,5 @@ nice -n 19 ionice -c 3 "$engine" run --rm --userns=keep-id \
   -v "$cache/ccache:/ccache" -v "$cache/cpm:/cpm" \
   -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=20G -e CPM_SOURCE_CACHE=/cpm \
   -e JOBS="${JOBS:-$(nproc)}" \
+  -e KEEP_SYMBOLS="${KEEP_SYMBOLS:-}" \
   "$image" bash /src/tools/deck/inside-build.sh "$tag" /src/out/deck
