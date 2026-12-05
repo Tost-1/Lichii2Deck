@@ -67,11 +67,24 @@ enum class DrainSite : u32 {
 /// Why the front can't tell what an equal or mask acquire's word holds once the back ran what was
 /// sent (GpuSplit::SettledWordAt), counted with the acquires.
 enum class AcquireUnsettled : u32 {
-    Elsewhere, ///< Acquires read it from the syncpoint shim or the mirror shadow
+    Shim,      ///< Acquires read it from the syncpoint shim
+    Shadow,    ///< Acquires read it from the mirror shadow
     Unknown,   ///< The last release noted there has an unknown value or a lower bound
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
     Fenced,    ///< The last release noted there lands once its fence ran, and has not yet
+    Count,
+};
+
+/// What the checks of GpuSplit::SettledWordAt say of an equal or mask acquire on a word of the
+/// mirror shadow (counted with the acquires), where they were run past the shadow's early-out.
+enum class ShadowOutlook : u32 {
+    Pass,    ///< Settled, and the word meets the acquire
+    Unmet,   ///< Settled, and the word does not meet it
+    Unknown, ///< The last release noted there has an unknown value or a lower bound
+    Writes,  ///< The back has yet to run another write sent there, or one after the note
+    Unnoted, ///< A release the front did not note may land yet
+    Fenced,  ///< The last release noted there lands once its fence ran, and has not yet
     Count,
 };
 
@@ -104,7 +117,12 @@ struct AcquireStats {
     std::atomic<u64> by_queued{}; ///< Of passed: met by a release the back had not run yet
     std::atomic<u64> latched{};   ///< Polls resumed by a release the back ran (no drain)
     std::atomic<u64> drained{};   ///< Acquires and polls that drained the split
+    std::atomic<u64> drained_polls{};   ///< Of drained: polls of suspended channels (not triggers)
+    std::atomic<u64> drained_quiet{};   ///< Of drained: it returned at once, the back was quiet
+    std::atomic<u64> drained_polls_quiet{}; ///< ...of those, polls
     std::atomic<u64> drain_operation{}; ///< Of drained: an equal or mask acquire
+    /// Of unsettled Shadow: what the remaining checks say of the word, by outcome
+    std::array<std::atomic<u64>, static_cast<size_t>(ShadowOutlook::Count)> shadow_outlook{};
     /// Of drain_operation: those whose word queued work may still change, by why
     std::array<std::atomic<u64>, static_cast<size_t>(AcquireUnsettled::Count)> unsettled{};
     std::atomic<u64> drain_settings{};  ///< ...the split or the accuracy settings ask for it
@@ -936,7 +954,8 @@ public:
     /// Logs g_acquire_stats every 10 s (front, while they count).
     void ReportAcquire();
     /// Waits until the back executed everything sent so far.
-    void Drain(DrainSite site = DrainSite::Other);
+    /// Returns whether it had to wait: false when the back had run everything and was quiet.
+    bool Drain(DrainSite site = DrainSite::Other);
     /// The ring position after the entries sent so far, for WaitUntil and Ran. The state writes
     /// gathered so far (StateWrite) are sent first.
     [[nodiscard]] u64 Position() {
@@ -1021,9 +1040,11 @@ public:
     /// every write sent there, shader stores included, and each landed. None, with `why`, where
     /// queued work may still change it or acquires read it elsewhere. Every release the front did
     /// not note must have landed for either. Sends the state writes gathered so far first.
+    /// `through_shadow`: runs the checks on a mirror shadow word too (to count what they say).
     [[nodiscard]] std::optional<SettledWord> SettledWordAt(const Tegra::MemoryManager& memory,
                                                            GPUVAddr address, u64 device_address,
-                                                           AcquireUnsettled& why);
+                                                           AcquireUnsettled& why,
+                                                           bool through_shadow = false);
     /// A release just sent writes `size` bytes from `device_address` that the front does not
     /// value (a report's timestamp, a mirrored release): noted word by word as unknown, so that
     /// nothing takes memory there for what the back finds until they landed.

@@ -70,8 +70,23 @@ void OnBack(const Func& func,
 // operations and the caches' downloads only.
 constexpr auto FenceWrites = VideoCommon::GpuSplit::Writes::Caches;
 
-void DrainBack() {
-    VideoCommon::GpuSplit::Get().Drain(VideoCommon::DrainSite::Acquire);
+bool DrainBack() {
+    return VideoCommon::GpuSplit::Get().Drain(VideoCommon::DrainSite::Acquire);
+}
+
+// The drain an acquire's check asked for (not VERIFY's), counted by what asked and by whether the
+// back was already quiet.
+void DrainForAcquire(bool poll) {
+    auto& stats = VideoCommon::g_acquire_stats;
+    if (poll) {
+        VideoCommon::Count(stats.drained_polls);
+    }
+    if (!DrainBack()) {
+        VideoCommon::Count(stats.drained_quiet);
+        if (poll) {
+            VideoCommon::Count(stats.drained_polls_quiet);
+        }
+    }
 }
 
 // The fence manager records into the scheduler and downloads the CPU's writes over GPU data:
@@ -123,6 +138,28 @@ enum class AcquireCheck {
     Drain,       ///< Drain the split and read the word as before
 };
 
+// Counts what SettledWordAt says of an equal or mask acquire on a mirror shadow word where it
+// runs the checks past the shadow (no behaviour change: the acquire drains).
+void CountShadowOutlook(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
+                        u64 device) {
+    using VideoCommon::AcquireUnsettled;
+    using VideoCommon::ShadowOutlook;
+    AcquireUnsettled why{};
+    const auto settled = VideoCommon::GpuSplit::Get().SettledWordAt(
+        dma_pusher.memory_manager, acquire.address, device, why, true);
+    ShadowOutlook outlook = ShadowOutlook::Unknown;
+    if (settled) {
+        outlook = acquire.Matches(settled->value) ? ShadowOutlook::Pass : ShadowOutlook::Unmet;
+    } else if (why == AcquireUnsettled::Writes) {
+        outlook = ShadowOutlook::Writes;
+    } else if (why == AcquireUnsettled::Unnoted) {
+        outlook = ShadowOutlook::Unnoted;
+    } else if (why == AcquireUnsettled::Fenced) {
+        outlook = ShadowOutlook::Fenced;
+    }
+    VideoCommon::Count(VideoCommon::g_acquire_stats.shadow_outlook[static_cast<size_t>(outlook)]);
+}
+
 // Checks an acquire without draining the split. The words Switch 2 syncs on only advance (NVN2
 // even releases QMD completions as maxima, KeplerCompute::ProcessNativeMethod), so a value that
 // meets a greater-or-equal acquire now still does once the back ran the queued work. Only the last
@@ -159,6 +196,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         VideoCommon::Count(stats.drain_operation);
         if (!settled) {
             VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
+            if (why == VideoCommon::AcquireUnsettled::Shadow && VideoCommon::g_acquire_counting) {
+                CountShadowOutlook(dma_pusher, acquire, *device);
+            }
         }
         return AcquireCheck::Drain;
     }
@@ -290,7 +330,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     VideoCommon::Count(stats.drained);
     // The release may still be queued for the split GPU thread's back half (and the caches
     // ReadSemaphoreWord asks are its state).
-    DrainBack();
+    DrainForAcquire(true);
     const u32 current = ReadSemaphoreWord(dma_pusher, pending_acquire->address);
     if (Nx2SemaphoreWaiters::Get().Latched(this)) {
         if (static std::atomic<u32> rescued{};
@@ -521,7 +561,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             VideoCommon::Count(stats.trigger_not_met);
         }
         VideoCommon::Count(stats.drained);
-        DrainBack();
+        DrainForAcquire(false);
         if (acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
             VideoCommon::Nx2FastDraw::NoteSync();
             return;

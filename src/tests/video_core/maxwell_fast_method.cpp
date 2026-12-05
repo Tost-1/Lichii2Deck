@@ -2812,12 +2812,17 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     drains(0);
 
     // GPU acquires read a word mirrored releases go beside from the mirror shadow.
-    const u64 elsewhere = unsettled(AcquireUnsettled::Elsewhere);
+    const u64 elsewhere = unsettled(AcquireUnsettled::Shadow);
+    const auto outlook = [&](VideoCommon::ShadowOutlook what) {
+        return stats.shadow_outlook[static_cast<size_t>(what)].load();
+    };
+    const u64 would_pass = outlook(VideoCommon::ShadowOutlook::Pass);
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
     Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
     CHECK(acquire(Equal, 11));
     drains(1);
-    CHECK(unsettled(AcquireUnsettled::Elsewhere) == elsewhere + 1);
+    CHECK(unsettled(AcquireUnsettled::Shadow) == elsewhere + 1);
+    CHECK(outlook(VideoCommon::ShadowOutlook::Pass) == would_pass + 1);
     Tegra::Nx2MirrorShadow::Get().Clear();
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
 
