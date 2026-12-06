@@ -112,6 +112,7 @@ static void rc_put(rc_map* m, uint64_t key, void* val) {
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static rc_map g_ctl;      // key -> rc_control
 static rc_map g_sh;       // key -> rc_shader
+static rc_map g_fb;       // Fritchii: slot -> vka_mesh_fb (vka_rc_mesh_fb)
 static uint64_t rc_key(uint64_t k) { return k ? k : 1; }   // (0 marks an empty slot)
 
 static void spec_add(uint64_t key, uint64_t data, const rc_control* control, const uint8_t* source_control);
@@ -901,7 +902,6 @@ void vka_rc_counts(unsigned* made, unsigned* kept) { *made = g_made; *kept = g_c
 // AMD's RDNA2 GPUs lose the device on native mesh draws (Lichii #1934, #1937), and Lichii turns native mesh shaders off there. A mesh program without a task program
 // is drawn as Lichii's GPU emulation does on those GPUs: the program translated as a compute shader that writes each workgroup's vertices and primitives to a buffer
 // (MeshEmulationBlockWords), and a vertex shader that draws them (EmitMeshEmulationVertex), vka_draw.c mesh_fb_*. Translated in each run (not kept in vk_recompiled.bin)
-static rc_map g_fb;   // slot -> vka_mesh_fb
 static vka_shader* fb_shader(uint64_t key, int vks, int st, nvn_direct_shader* o, const rc_control* control, const uint8_t* c1, uint32_t c1_len, char* why, size_t whyn) {
     dmsh_vk_bind* b = rc_binds(o, st, control, why, whyn);
     if (!b || *why) { free(b); return NULL; }
