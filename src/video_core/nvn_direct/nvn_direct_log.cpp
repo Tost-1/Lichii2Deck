@@ -6,10 +6,13 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 #include "common/logging.h"
+#include "common/settings.h"
+#include "video_core/oot_network.h"
 
 extern "C" void dm_log(const char* file, int line, const char* func, const char* fmt, ...) {
     // Upstream's prefixes: "[dm] [RED] ..." marks what does not work as the game expects,
@@ -37,6 +40,28 @@ extern "C" void dm_log(const char* file, int line, const char* func, const char*
     va_end(again);
     Common::Log::FmtLogMessage(Common::Log::Class::Render_NvnDirect, level, file,
                                static_cast<unsigned>(line), func, "{}", message);
+}
+
+// Ocarina of Time's "No sharpening" anti-aliasing setting for the Direct NVN replay (vka_draw.c oot_bypass)
+extern "C" int fritchii_oot_no_sharpening(void) {
+    return Settings::GetCurrentProgramID() == VideoCommon::OotNetwork::ProgramId &&
+           Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::NoSharpening;
+}
+
+// Ocarina of Time's movies: the bilinear copy in place of the game's movie network, opt-in with
+// EDEN_NX2_OOT_MOVIE_NETWORK=0 (Lichii has no movie upscale setting; the game's network by default)
+extern "C" int fritchii_oot_movie_bilinear(void) {
+    if (Settings::GetCurrentProgramID() != VideoCommon::OotNetwork::ProgramId) return 0;
+    const char* const env = std::getenv("EDEN_NX2_OOT_MOVIE_NETWORK");
+    return env != nullptr && env[0] == '0';
+}
+
+// Ocarina of Time's fog: its readers' light colours as the game submitted them (vka_draw.c fog_bind);
+// EDEN_NX2_OOT_FOG_SNAPSHOT=0 turns it off
+extern "C" int fritchii_oot_fog_snapshot(void) {
+    if (Settings::GetCurrentProgramID() != VideoCommon::OotNetwork::ProgramId) return 0;
+    const char* const env = std::getenv("EDEN_NX2_OOT_FOG_SNAPSHOT");
+    return env == nullptr || env[0] != '0';
 }
 
 // The replay's stall attribution hook (upstream PR #2369, Fritchii's hitch line); Lichii has no
