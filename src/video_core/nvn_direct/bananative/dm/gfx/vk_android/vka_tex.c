@@ -1099,15 +1099,16 @@ static void upload_astc_gpu(vka_img *im, const tex_t *t, VkCommandBuffer cb, uin
     if ((d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || d->target == NVN_TEXTURE_TARGET_3D) {
         VRED_ONCE("texture serial %llu format %#x target %d: a linear or 3D ASTC texture is not decoded on the GPU", (unsigned long long)t->serial, d->format, d->target); return; }
     int own; VkCommandBuffer ub = astc_gpu_batch(cb, &own);
-    for (uint32_t lv = 0; lv < im->levels && ub; lv++)
+    for (uint32_t i = 0; i < im->levels && ub; i++)
         for (uint32_t ly = 0; ly < im->layers && ub; ly++) {
+            const uint32_t lv = i + im->base;   // (Lichii: an image without the texture's finest level starts at its level base: trim_base)
             uint64_t off, len; sub_range(d, &t->L, lv, ly, &off, &len);
             if (!len) continue;
             // A copy of its bytes in the batch's staging, not the pool's imported memory: that may be given back once the fences before are done, and the batch's queue
             // is not one of the fences' (a decode read from the pool lost the device with the NVN queues as Vulkan queues)
             vka_span sp; if (!vka_scratch(len, 256, &sp)) { ub = VK_NULL_HANDLE; break; }
             memcpy(sp.ptr, t->mem + off, len);
-            if (!astc_gpu_level(&ub, im, lv, lv, ly, sp.buf, sp.off, len)) ub = VK_NULL_HANDLE;
+            if (!astc_gpu_level(&ub, im, i, lv, ly, sp.buf, sp.off, len)) ub = VK_NULL_HANDLE;
             else *nbytes += len;
         }
     if (own) vka_up_end();
@@ -1469,6 +1470,7 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
 typedef struct { uintptr_t a; uint8_t bpb; } acopy_ent;
 static acopy_ent *g_acopy; static size_t g_acopycap, g_acopyn;   // storage of ASTC textures seen in a texture copy, and the block size it settled on (open addressing; under g_tmu)
 static uint64_t g_bc1_n[6];   // ASTC images made BC1; kept BC3: alpha or unscanned; by their copy group; made again for a copy; sparse made BC1; sources with alpha made BC1
+static uint64_t g_bc3_why[5];   // Lichii: kept BC3 because the storage has alpha blocks, is over 64 MiB, has no pool, has pages the guest did not map, holds only zeros (the memory line)
 static acopy_ent *acopy_get(uintptr_t a) {
     if (!g_acopycap || !a) return NULL;
     for (size_t i = (size_t)((a >> 8) * 0x9E3779B97F4A7C15ull >> 20) & (g_acopycap - 1);; i = (i + 1) & (g_acopycap - 1)) { if (g_acopy[i].a == a) return &g_acopy[i]; if (!g_acopy[i].a) return NULL; }
@@ -1499,8 +1501,9 @@ static void astc_bc1(const tex_t *t, vka_fmt *f) {   // caller holds g_tmu
     if (e) { g_bc1_n[2]++; if (e->bpb == 8) bc1_fmt(f); return; }
     int sp = 0;
     if (t->pool && nvn_pool_live(t->pool, NULL, &sp) && sp) { g_bc1_n[4]++; bc1_fmt(f); return; }
-    if (!t->L.size || t->L.size > 64u << 20 || !t->pool || dm_guest_unmapped((uintptr_t)t->mem, t->L.size)
-        || !mem_any(t->mem, t->L.size) || !vka_astc_opaque(t->mem, (size_t)t->L.size)) { g_bc1_n[1]++; return; }
+    const int why = !t->L.size || t->L.size > 64u << 20 ? 1 : !t->pool ? 2 : dm_guest_unmapped((uintptr_t)t->mem, t->L.size) ? 3 : !mem_any(t->mem, t->L.size) ? 4
+                  : !vka_astc_opaque(t->mem, (size_t)t->L.size) ? 0 : -1;
+    if (why >= 0) { g_bc1_n[1]++; g_bc3_why[why]++; return; }
     g_bc1_n[0]++; bc1_fmt(f);
 }
 static int astc_reformat(vka_img *im, uint8_t bpb, VkCommandBuffer cb);
@@ -1521,6 +1524,23 @@ int vka_tex_astc_copy(vka_img *s, vka_img *d, VkCommandBuffer cb) {
     pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
     return ok;
 }
+// Lichii: large ASTC textures without their finest level while memory is tight (vka_mem_tight). Decoded to BC3, an ASTC 8x8 texture takes four times its storage
+// (twice as BC1), and Ocarina of Time's texture arrays and terrain textures are mostly ASTC 8x8: 1.5 GiB of its 3.8 GiB of images on the Deck when the device was lost.
+// The image starts at the texture's level 1, as a sparse texture's dense image starts at its first mapped level (img_create base, views and copies through vka_img_lv):
+// implicit level-of-detail sampling reads the same texels except that level 0 reads level 1, a quarter of the memory; an explicit level, a texel fetch or a size query
+// sees one level coarser. Only content from storage (no GPU writes or copies land in a level left out), 2D, array or cube, with levels, at least
+// EDEN_NX2_NVN_TEX_TRIM_PX (default 1024) on a side, not sparse. EDEN_NX2_NVN_TEX_TRIM: -1 (default) while tight, 1 always, 0 never. Made once: an image keeps its levels
+static uint64_t g_trim_n, g_trim_b;
+static uint32_t trim_base(const tex_t *t, const vka_fmt *f, int mode) {
+    const int on = VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1);
+    if (!on || (on < 0 && !vka_mem_tight())) return 0;
+    const nvn_texdesc *d = &t->d;
+    if (!f->astc_bw || !vka_astc_gpu_on() || (mode != ST_TRACK && mode != ST_FILL) || d->levels < 2 || d->samples > 1 || !t->pool || pool_sparse(t->pool)) return 0;
+    if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY && d->target != NVN_TEXTURE_TARGET_CUBEMAP && d->target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) return 0;
+    if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE)) return 0;
+    return (d->width > d->height ? d->width : d->height) >= (uint32_t)VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_PX", 1024);
+}
+static uint64_t g_ev_gone[4096], g_ev_n, g_ev_b, g_ev_remade_n, g_ev_remade_b;   // Lichii: serials the budget let go of (hashed), and how many came back (the memory line)
 vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (!t || !t->serial || !vka_ok()) return NULL;
     pthread_mutex_lock(&g_tmu);
@@ -1540,7 +1560,10 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         if (im) big_share(im, t);   // (another texture object of the same storage and shape: DM_VK_BIGIMG_MB diagnostic)
         uint32_t vmin = 0, base = sparse_sampled(t, &f) ? sparse_base(t->pool, t->mem, &t->d, &t->L, &vmin) : 0;
         int mode = 0;
-        if (!im) { mode = first_mode(t, &f, cpuw_take(t->serial, 0)); g_zwant = g_swant = mode == ST_ZERO; im = img_create(t, &f, base); g_zwant = g_swant = 0; }
+        if (!im) { mode = first_mode(t, &f, cpuw_take(t->serial, 0)); const uint32_t tb = base ? 0 : trim_base(t, &f, mode);
+            g_zwant = g_swant = mode == ST_ZERO; im = img_create(t, &f, base + tb); g_zwant = g_swant = 0;
+            if (im && tb && im->base) { g_trim_n++; g_trim_b += im->bytes; }
+            if (im && g_ev_gone[t->serial % 4096] == t->serial) { g_ev_gone[t->serial % 4096] = 0; g_ev_remade_n++; g_ev_remade_b += im->bytes; } }
         if (im && !im->inited) {
             im->vmin = view_vmin(im, vmin);
             if (g_nlive == g_livecap) { g_livecap = g_livecap ? g_livecap * 2 : 256; g_live = realloc(g_live, (size_t)g_livecap * sizeof *g_live); }
@@ -1849,10 +1872,11 @@ static void img_classes(char *o, size_t n) {
 static int rt_lo_cmp(const void *a, const void *b) { uintptr_t x = (uintptr_t)(*(vka_img *const *)a)->mem, y = (uintptr_t)(*(vka_img *const *)b)->mem; return x < y ? -1 : x > y; }
 static int rt_target(const vka_img *im) { return im->bytes && im->mem && im->gpu_owned && (im->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)); }
 static uintptr_t rt_hi(const vka_img *im) { return (uintptr_t)im->mem + (im->L.size ? im->L.size : im->bytes); }
-static void superseded_targets(void) {
+static void superseded_targets(int tight) {
     static uint64_t total_n, total_bytes;
     if (!VKA_ENV("FRITCHII_RT_SUPERSEDE", 1)) return;
-    const uint64_t idle_ticks = (uint64_t)VKA_ENV("FRITCHII_RT_SUPERSEDE_IDLE", 64);
+    uint64_t idle_ticks = (uint64_t)VKA_ENV("FRITCHII_RT_SUPERSEDE_IDLE", 64);
+    if (tight && idle_ticks > (uint64_t)VKA_ENV("EDEN_NX2_NVN_TIGHT_RT_IDLE", 16)) idle_ticks = (uint64_t)VKA_ENV("EDEN_NX2_NVN_TIGHT_RT_IDLE", 16);   // (Lichii: memory is tight)
     pthread_mutex_lock(&g_tmu);
     vka_img **t = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *t), **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nt = 0, nc = 0;
     for (int i = 0; t && i < g_nlive; i++) if (rt_target(g_live[i])) t[nt++] = g_live[i];
@@ -1882,14 +1906,27 @@ static void superseded_targets(void) {
     static _Atomic int nlog; if (nc && atomic_fetch_add(&nlog, 1) < 16)
         VLOG("superseded render targets: %d let go of (%.0f MiB; %llu so far, %.0f MiB): newer targets drew over their storage", nc, freed / 1048576.0, (unsigned long long)total_n, total_bytes / 1048576.0);
 }
+// Lichii: a draw or dispatch reads the texture pool by index (vka_draw.c bind_sets): while they run, an image a registered texture ID names is made again at the next one
+// if let go of (vka_tex_lazy_make), so the budget keeps those while such draws run (named_mark)
+static uint64_t g_pread_tick;
+void vka_tex_pool_read(void) { g_pread_tick = g_tick; }
+static int named_mark(vka_img **c, int nc) {   // caller holds g_tmu: the candidates no registered texture ID names, kept in c in order; how many
+    for (int k = 0; k < nc; k++) c[k]->evmark = 1;
+    for (int id = 1; id < g_ntreg; id++) { smap_ent *e = g_treg[id].t.serial ? map_get(g_treg[id].t.serial) : NULL; if (e && e->im && e->im->evmark == 1) e->im->evmark = 2; }
+    int m = 0; for (int k = 0; k < nc; k++) { if (c[k]->evmark == 1) c[m++] = c[k]; c[k]->evmark = 0; }
+    for (int k = m; k < nc; k++) c[k]->evmark = 0;
+    return m;
+}
 void vka_tex_budget(void) {
-    static uint64_t evicted, evicted_bytes;
     if (++g_tick % 4) return;   // (the use read about once a frame)
     { uint64_t vka_present_filled(void); g_tick_frame[(g_tick / 4) % 1024] = vka_present_filled() + 1; }
     uint64_t usage, budget;
     int have = vka_mem_budget(&usage, &budget);
+    vka_mem_pressure_update(have ? usage : 0, have ? budget : 0);
+    const int tight = vka_mem_tight();
+    if (tight && g_tick % 64 == 32) vka_imem_spares_drop();
     if (g_tick % 64 == 0) blocks_compact();
-    if (g_tick % 16 == 8) superseded_targets();
+    if (g_tick % 16 == 8) superseded_targets(tight);
     static uint64_t vram_at; uint64_t vnow = now_ns();
     if (vnow - vram_at >= 10000000000ull) { vram_at = vnow;   // (Lichii: every 10 s, what the budget sees against the replay's own memory)
         char h[256], im[256]; void vka_heap_line(char *, size_t); vka_heap_line(h, sizeof h); vka_imem_stats(im, sizeof im);
@@ -1899,13 +1936,29 @@ void vka_tex_budget(void) {
         int vka_dpool_count(void);
         VLOG("VRAM: host use %.0f of budget %.0f MiB; driver %s; replay images %.0f MiB (%d), scratch %.0f MiB, %d descriptor pools; %s; %s; %s", have ? usage / 1048576.0 : -1.0, have ? budget / 1048576.0 : -1.0, h,
              img / 1048576.0, ni, scr / 1048576.0, vka_dpool_count(), im, cl, sp);
+        char pr[256], ps[1024]; vka_mem_pressure_line(pr, sizeof pr); vka_mem_place_stats(ps, sizeof ps);   // Lichii: what holds memory back, and what it gave
+        pthread_mutex_lock(&g_tmu);
+        const uint64_t evn = g_ev_n, evb = g_ev_b, ern = g_ev_remade_n, erb = g_ev_remade_b, trn = g_trim_n, trb = g_trim_b, w0 = g_bc3_why[0], w1 = g_bc3_why[1], w2 = g_bc3_why[2], w3 = g_bc3_why[3], w4 = g_bc3_why[4];
+        pthread_mutex_unlock(&g_tmu);
+        VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made); ASTC kept BC3 for alpha %llu, "
+             "over 64 MiB %llu, no pool %llu, unmapped pages %llu, empty storage %llu; spare image blocks %.0f MiB; mesh emulation ring %.0f MiB", pr, tight ? ", tight" : "", ps,
+             (unsigned long long)evn, evb / 1048576.0, (unsigned long long)ern, erb / 1048576.0, (unsigned long long)trn, trb / 1048576.0, (unsigned long long)w0, (unsigned long long)w1,
+             (unsigned long long)w2, (unsigned long long)w3, (unsigned long long)w4, vka_imem_spare_bytes() / 1048576.0, vka_mesh_ring_bytes() / 1048576.0);
     }
-    if (!have || usage * 100 <= budget * BUDGET_HIGH) return;
-    uint64_t want = usage - budget / 100 * BUDGET_LOW, freed = 0;
+    // Lichii: while memory is tight, every 16 ticks a wide pass: images in shared blocks too (their room goes to the next images instead of new blocks, and blocks_compact
+    // gives back the blocks that empty), idle EDEN_NX2_NVN_IDLE_TICKS (default 2400) ticks, down to 10 % under the tight mark; while shaders read the texture pool by index
+    // (vka_tex_pool_read), not an image a registered texture ID names
+    const int over = have && usage * 100 > budget * BUDGET_HIGH, wide = tight && g_tick % 16 == 12;
+    if (!over && !wide) return;
+    uint64_t want = over ? usage - budget / 100 * BUDGET_LOW : 0, freed = 0;
+    const uint64_t idle_wide = (uint64_t)VKA_ENV("EDEN_NX2_NVN_IDLE_TICKS", 2400);
+    if (wide) { uint64_t w = vka_mem_over(VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80) - 10); if (w > want) want = w; }
     pthread_mutex_lock(&g_tmu);
     vka_img **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nc = 0;
     for (int i = 0; c && i < g_nlive; i++) { vka_img *im = g_live[i];
-        if (!im->m.blk && im->m.dm && !im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead && im->used + BUDGET_IDLE < g_tick) c[nc++] = im; }
+        if (!im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead
+            && ((!im->m.blk && im->m.dm && im->used + BUDGET_IDLE < g_tick) || (wide && im->m.dm && im->used + idle_wide < g_tick))) c[nc++] = im; }
+    if (nc && g_pread_tick + (wide ? idle_wide : BUDGET_IDLE) >= g_tick) nc = named_mark(c, nc);   // (Lichii: also for the host's budget alone: let go of, they came back at the next such draw)
     qsort(c, (size_t)nc, sizeof *c, budget_cmp);
     int n = 0;
     { uint64_t f = 0; int m = 0; while (m < nc && f < want) f += c[m++]->bytes;   // Lichii: the pool slots that name the images going are written again (null until their next use)
@@ -1913,14 +1966,15 @@ void vka_tex_budget(void) {
           for (int k = 0; e && e->im && k < m; k++) if (e->im == c[k]) { dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id); break; } } }
     for (int k = 0; k < nc && freed < want; k++) { vka_img *im = c[k]; uint64_t bytes = im->bytes;
         int refs = im->refs;   // (the serials' references: none held outside; the last unref may destroy it at once)
-        for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { map_del(g_map[i].serial); refs--; unref_locked(im); }
+        for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { g_ev_gone[g_map[i].serial % 4096] = g_map[i].serial; map_del(g_map[i].serial); refs--; unref_locked(im); }
         freed += bytes; n++; }
     free(c);
+    g_ev_n += (uint64_t)n; g_ev_b += freed;
+    const uint64_t evicted = g_ev_n, evicted_bytes = g_ev_b;
     pthread_mutex_unlock(&g_tmu);
-    evicted += (uint64_t)n; evicted_bytes += freed;
     static _Atomic int nlog; if (n && atomic_fetch_add(&nlog, 1) < 16)
-        VLOG("VRAM budget: device-local use %.0f of %.0f MiB: %d idle images the GPU never wrote let go of (%.0f MiB; %llu so far, %.0f MiB), made again at their next use", usage / 1048576.0,
-             budget / 1048576.0, n, freed / 1048576.0, (unsigned long long)evicted, evicted_bytes / 1048576.0);
+        VLOG("VRAM budget: host use %.0f of %.0f MiB, memory pressure %d%%: %d idle images the GPU never wrote let go of (%.0f MiB; %llu so far, %.0f MiB), made again at their next use",
+             have ? usage / 1048576.0 : 0.0, have ? budget / 1048576.0 : 0.0, vka_mem_pressure(), n, freed / 1048576.0, (unsigned long long)evicted, evicted_bytes / 1048576.0);
 }
 
 // Lichii: image blocks emptied by the textures the game let go of (a course load left 1.2 GiB free in 55 blocks of 64 MiB) stay allocated while

@@ -92,10 +92,11 @@ static void *spare_main(void *arg) {
     }
     return NULL;
 }
+// Lichii: none while memory is tight (vka_mem_tight): a spare block is up to 256 MiB no image uses, and vka_tex_budget gives back the ones made (vka_imem_spares_drop)
 static iblock *spare_take(uint32_t list, uint32_t type, uint64_t bsize) {   // the list's spare (NULL: none ready) and a request for the next
     (void)type;
     static int on = -1; if (on < 0) on = (int)VKA_ENV("FRITCHII_IMEM_SPARE", 1);
-    if (!on) return NULL;
+    if (!on || vka_mem_tight()) return NULL;
     pthread_mutex_lock(&g_smu);
     if (!g_spare_thr) { pthread_t t; g_spare_thr = pthread_create(&t, NULL, spare_main, NULL) ? -1 : 1; if (g_spare_thr > 0) pthread_detach(t); }
     iblock *b = g_spare[list]; g_spare[list] = NULL;
@@ -103,6 +104,14 @@ static iblock *spare_take(uint32_t list, uint32_t type, uint64_t bsize) {   // t
     pthread_mutex_unlock(&g_smu);
     return b;
 }
+void vka_imem_spares_drop(void) {
+    iblock *gone[2 * VK_MAX_MEMORY_TYPES]; int n = 0;
+    pthread_mutex_lock(&g_smu);
+    for (int l = 0; l < 2 * VK_MAX_MEMORY_TYPES; l++) { if (g_spare[l]) gone[n++] = g_spare[l]; g_spare[l] = NULL; g_spare_want[l] = 0; }
+    pthread_mutex_unlock(&g_smu);
+    for (int i = 0; i < n; i++) { vk.vkFreeMemory(V.dev, gone[i]->dm, NULL); vke_fini(&gone[i]->free); free(gone[i]); }
+}
+uint64_t vka_imem_spare_bytes(void) { uint64_t b = 0; pthread_mutex_lock(&g_smu); for (int l = 0; l < 2 * VK_MAX_MEMORY_TYPES; l++) if (g_spare[l]) b += g_spare[l]->size; pthread_mutex_unlock(&g_smu); return b; }
 // The image's memory (type: the memory type the caller picked from mr's memoryTypeBits): space in a block, or a dedicated allocation as before; bound to the image.
 // VK_SUCCESS, or the Vulkan error with nothing allocated
 VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *mr, vka_imem *m) {
@@ -110,7 +119,8 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
     if (!sharable(img, type, mr)) return dedicated(img, type, mr, m);
     uint32_t n = (uint32_t)((mr->size + UNIT - 1) / UNIT), al = mr->alignment > UNIT ? (uint32_t)(mr->alignment / UNIT) : 1;
     if (al & (al - 1)) return dedicated(img, type, mr, m);   // (Vulkan alignments are powers of two)
-    const uint32_t list = type * 2 + (mr->size >= VKA_IMEM_MAX); const uint64_t bsize = mr->size >= VKA_IMEM_MAX ? BIG_BLOCK : BLOCK;
+    // (Lichii: large images take 64 MiB blocks too while memory is tight: a new 256 MiB block is mostly room no image uses yet)
+    const uint32_t list = type * 2 + (mr->size >= VKA_IMEM_MAX); const uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() ? BIG_BLOCK : BLOCK;
     pthread_mutex_lock(&g_imu);
     int got = 0;
     got = take_best(list, n, al, mr, m);

@@ -1082,16 +1082,20 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
 // killer end the game before its first frame. NVN gives the GPU an address only by a buffer, a texture or the pool's own address (which places the rest of the pool),
 // so a granule no buffer or texture lies in is one the GPU is never sent to. A range given to the GPU across a granule placed earlier and one placed now lies in two
 // segments: lookups over the whole range fail there (vka_addr; runs, as for copies and uniform buffers, still work), [RED] once per pool
-typedef struct { uintptr_t mem; uint64_t size; seglist segs; int lazy, part; uint64_t id, pbytes; uint32_t nparts, nspan; uint64_t *gmap; } pool_ent;   // gmap: a pool placed by parts, one bit a granule placed (under g_pmu)   // lazy: 1 not (wholly) placed yet, 2 being placed (mtl_pool_need); part: placed by parts (pbytes placed so far, in nparts placements); id: unique (two pools may share a start)
+typedef struct { uintptr_t mem; uint64_t size; seglist segs; int lazy, part; uint64_t id, pbytes; uint32_t nparts, nspan; uint64_t *gmap; int held; } pool_ent;   // held: placing ahead left it to the lazy rule (vka_mem_place_stats)   // gmap: a pool placed by parts, one bit a granule placed (under g_pmu)   // lazy: 1 not (wholly) placed yet, 2 being placed (mtl_pool_need); part: placed by parts (pbytes placed so far, in nparts placements); id: unique (two pools may share a start)
 static pool_ent *g_pool; static int g_npool, g_poolcap;
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_lzcv = PTHREAD_COND_INITIALIZER;   // g_lzcv: a placement by mtl_pool_need ended
 static _Atomic int g_nlazy; static uint64_t g_lazy_bytes, g_pool_id;   // pools not (wholly) placed yet and their bytes not placed (g_lazy_bytes, g_pool_id under g_pmu)
 static _Atomic uint64_t g_lzgen = 1;   // bumped when a pool not placed yet comes (mtl_pool_add): mtl_pool_need's per-thread record of ranges with nothing left to place holds while it stands
 static int lazy_on(void) { static int v = -1; if (v < 0) { v = VKA_ENV("DM_VK_PLACE_LAZY", 1) != 0; if (!v) VLOG("DM_VK_PLACE_LAZY=0: every memory pool is placed when it is made"); } return v; }
-static uint64_t part_min(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_PART_MB", 1024) << 20; if (v < 0) v = 0; if (!v) VLOG("DM_VK_PLACE_PART_MB=0: every memory pool is placed whole"); } return (uint64_t)v; }
+// Lichii: with udmabufs (RADV) a pool is placed in pieces of udmabuf_max (64 MiB) anyway, and no lookup answers across a piece's end (cover). Parts of that size from two
+// pieces on (DM_VK_PLACE_PART_MB 128, DM_VK_PLACE_GRANULE_MB 64 there) end where the pieces do, so they add no range that fails, and only the pieces the GPU is given an
+// address in pin guest pages and take GTT: Ocarina of Time's pools of 150-610 MiB were placed whole on the Deck
+static int udmabuf_mb(void) { return V.udmabuf && V.udmabuf_max >= (2u << 20) ? (int)(V.udmabuf_max >> 20) : 0; }
+static uint64_t part_min(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_PART_MB", udmabuf_mb() ? 2 * udmabuf_mb() : 1024) << 20; if (v < 0) v = 0; if (!v) VLOG("DM_VK_PLACE_PART_MB=0: every memory pool is placed whole"); } return (uint64_t)v; }
 static uint64_t part_gran(void) {
     static int64_t v = -1;
-    if (v < 0) { int64_t m = VKA_ENV("DM_VK_PLACE_GRANULE_MB", 16); if (m < 1) m = 1; v = m << 20; uintptr_t al = pg_align(); v = (v + (int64_t)al - 1) & ~(int64_t)(al - 1); }
+    if (v < 0) { int64_t m = VKA_ENV("DM_VK_PLACE_GRANULE_MB", udmabuf_mb() ? udmabuf_mb() : 16); if (m < 1) m = 1; v = m << 20; uintptr_t al = pg_align(); v = (v + (int64_t)al - 1) & ~(int64_t)(al - 1); }
     return (uint64_t)v;
 }
 static int can_place(uint64_t size) { return size && vka_ok() && placed_on() && (V.placed || V.host_import); }
@@ -1123,7 +1127,22 @@ static void placed_line(uint64_t tot) {
 // (mtl_pool_need), inside the game's NVN call: walking into a new area of Ocarina of Time streams in pools, and their placements (2-8 ms each) held up the game
 // for half a second (37 fps). A whole pool is now placed right after the game makes it; one the game needs while it is being placed waits for that placement
 // (mtl_pool_need). Pools placed by parts stay lazy
+// Lichii: placing ahead places pools the lazy rule may never place (texture storage the replay reads on the CPU), and each pins its guest pages and takes GTT: on the
+// Steam Deck 3991 pools, 3.1 GiB, were placed when the device was lost for want of memory. So it is off by default on an integrated GPU (FRITCHII_PLACE_AHEAD=1 turns it
+// on), and elsewhere a pool is left to the lazy rule while the memory pressure (vka_dev.c) is at EDEN_NX2_NVN_AHEAD_PCT (default 50) or more: held back, counted, and
+// counted again if the GPU is given an address in it later (vka_mem_place_stats)
 enum { AHEAD_Q = 256 };
+static const char *const k_why[] = {"placed ahead", "a buffer", "a buffer's address", "the pool's address", "a texture's address", "a linear texture", "a buffer texture", "a virtual pool's mapping"};
+enum { NWHY = sizeof k_why / sizeof k_why[0] + 1 };   // (+ others)
+static _Atomic uint64_t g_why_n[NWHY], g_why_b[NWHY], g_held_n, g_held_b, g_held_later_n, g_held_later_b;
+static int why_of(const char *why) { for (int i = 0; i < NWHY - 1; i++) if (!strcmp(why, k_why[i])) return i; return NWHY - 1; }
+static void ahead_hold(const void *mem, uint64_t size) {   // placing ahead leaves the pool to the lazy rule
+    int found = 0;
+    pthread_mutex_lock(&g_pmu);
+    for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == (uintptr_t)mem && g_pool[i].size == size && g_pool[i].lazy == 1 && !g_pool[i].part) { g_pool[i].held = 1; found = 1; break; }
+    pthread_mutex_unlock(&g_pmu);
+    if (found) { atomic_fetch_add(&g_held_n, 1); atomic_fetch_add(&g_held_b, size); }
+}
 static struct { const void *mem; uint64_t size; } g_ahead[AHEAD_Q];
 static unsigned g_ahead_h, g_ahead_t; static int g_ahead_thr;
 static pthread_mutex_t g_ahead_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ahead_cv = PTHREAD_COND_INITIALIZER;
@@ -1135,12 +1154,14 @@ static void *ahead_main(void *arg) {
         while (g_ahead_h == g_ahead_t) pthread_cond_wait(&g_ahead_cv, &g_ahead_mu);
         const void *mem = g_ahead[g_ahead_t % AHEAD_Q].mem; uint64_t size = g_ahead[g_ahead_t % AHEAD_Q].size; g_ahead_t++;
         pthread_mutex_unlock(&g_ahead_mu);
-        mtl_pool_need(mem, size, "placed ahead");   // (a pool deleted meanwhile is not in the table: nothing to place)
+        if (vka_mem_pressure() >= VKA_ENV("EDEN_NX2_NVN_AHEAD_PCT", 50)) { ahead_hold(mem, size); continue; }
+        mtl_pool_need(mem, size, k_why[0]);   // (a pool deleted meanwhile is not in the table: nothing to place)
     }
     return NULL;
 }
 static void ahead_push(const void *mem, uint64_t size) {
-    static int on = -1; if (on < 0) on = VKA_ENV("FRITCHII_PLACE_AHEAD", 1) != 0;
+    static int on = -1;
+    if (on < 0) { on = VKA_ENV("FRITCHII_PLACE_AHEAD", -1); if (on < 0) { on = !vka_integrated(); if (!on) VLOG("memory pools are not placed ahead on an integrated GPU: each is placed when the GPU is first given an address in it (FRITCHII_PLACE_AHEAD=1: ahead)"); } }
     if (!on) return;
     pthread_mutex_lock(&g_ahead_mu);
     if (!g_ahead_thr) { pthread_t t; g_ahead_thr = pthread_create(&t, NULL, ahead_main, NULL) ? -1 : 1; if (g_ahead_thr > 0) pthread_detach(t); }
@@ -1155,7 +1176,7 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     else placed = vka_addr((uintptr_t)mem, size, NULL, NULL, NULL);   // the selftest's mapped allocation
     pthread_mutex_lock(&g_pmu);
     if (g_npool == g_poolcap) { g_poolcap = g_poolcap ? g_poolcap * 2 : 64; g_pool = realloc(g_pool, (size_t)g_poolcap * sizeof *g_pool); }
-    g_pool[g_npool++] = (pool_ent){(uintptr_t)mem, size, l, lazy, part, ++g_pool_id, 0, 0, 0, part ? calloc((size_t)(size / part_gran() / 64 + 1), 8) : NULL};
+    g_pool[g_npool++] = (pool_ent){(uintptr_t)mem, size, l, lazy, part, ++g_pool_id, 0, 0, 0, part ? calloc((size_t)(size / part_gran() / 64 + 1), 8) : NULL, 0};
     if (lazy) { atomic_fetch_add(&g_nlazy, 1); g_lazy_bytes += size; atomic_fetch_add(&g_lzgen, 1); }
     static int nlog; int first = nlog++ < 8;
     pthread_mutex_unlock(&g_pmu);
@@ -1222,9 +1243,10 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
         if (placed && !whole) { uintptr_t sa = a > pe.mem ? a : pe.mem, se = e < pe.mem + pe.size ? e : pe.mem + pe.size; span = !vka_addr(sa, se - sa, NULL, NULL, NULL); }
         pthread_mutex_unlock(&g_pl);
         pthread_mutex_lock(&g_pmu);   // (mtl_pool_del waits while the pool is being placed: it is still in the table)
-        uint32_t nparts = 0, nspan = 0;
+        uint32_t nparts = 0, nspan = 0; int was_held = 0;
         for (int i = 0; i < g_npool; i++) if (g_pool[i].id == pe.id) {
             pool_ent *p = &g_pool[i]; p->segs = l;
+            if (placed && mine && p->held) { was_held = 1; p->held = 0; }
             if (whole && (placed || !pe.part)) { g_lazy_bytes -= pe.size - (pe.pbytes < pe.size ? pe.pbytes : pe.size); p->lazy = 0; atomic_fetch_sub(&g_nlazy, 1); }
             else {   // a part, or a whole placement of a pool placed by parts that failed: it stays not wholly placed, what was placed counted
                 uint64_t m = mine < pe.size - p->pbytes ? mine : pe.size - p->pbytes; p->pbytes += m; g_lazy_bytes -= m; p->lazy = 1;
@@ -1237,6 +1259,7 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
         }
         if ((!whole || pe.part) && ndone < NDONE) done[ndone++] = pe.id;
         pthread_cond_broadcast(&g_lzcv);
+        if (placed && mine) { int w = why_of(why); atomic_fetch_add(&g_why_n[w], 1); atomic_fetch_add(&g_why_b[w], mine); if (was_held) { atomic_fetch_add(&g_held_later_n, 1); atomic_fetch_add(&g_held_later_b, mine); } }
         static int nlog; int first = nlog++ < 8 || (whole && pe.pbytes);
         pthread_mutex_unlock(&g_pmu);
         if (!placed) { static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) VRED("memory pool %#lx+%#llx is not in placed memory: the GPU does not see it", (unsigned long)pe.mem, (unsigned long long)pe.size); }
@@ -1274,6 +1297,20 @@ void mtl_pool_del(const void *mem) {
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw); uncover(&e.segs, &v); pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
     unplace_all(&v);
     atomic_fetch_add(&g_give_ns, mono_ns() - t0);
+}
+// Lichii: for the 10 s memory line (vka_tex.c vka_tex_budget): the bytes placed by what the GPU was given (counted when a placement made new memory), what placing ahead
+// held back and how much of that the GPU took later, the pools placed by parts and what is placed of them, the whole pools not placed
+void vka_mem_place_stats(char *o, size_t n) {
+    static const char *const name[NWHY] = {"ahead", "buffers", "buffer addresses", "pool addresses", "texture addresses", "linear textures", "buffer textures", "virtual pool mappings", "other"};
+    size_t k = (size_t)snprintf(o, n, "pools placed for:");
+    for (int i = 0; i < NWHY && k < n; i++) if (atomic_load(&g_why_n[i])) k += (size_t)snprintf(o + k, n - k, " %s %llu (%.0f MiB),", name[i], (unsigned long long)atomic_load(&g_why_n[i]), atomic_load(&g_why_b[i]) / 1048576.0);
+    int np = 0, nl = 0; uint64_t pb = 0, ps = 0, lb = 0;
+    pthread_mutex_lock(&g_pmu);
+    for (int i = 0; i < g_npool; i++) { const pool_ent *p = &g_pool[i]; if (p->part) { np++; pb += p->lazy ? p->pbytes : p->size; ps += p->size; } else if (p->lazy) { nl++; lb += p->size; } }
+    pthread_mutex_unlock(&g_pmu);
+    if (k < n) snprintf(o + k, n - k, " held back from placing ahead %llu (%.0f MiB), of them placed later %llu (%.0f MiB); by parts (from %llu MiB, %llu MiB granules) %d pools, %.0f of %.0f MiB placed; %d whole pools not placed (%.0f MiB)",
+                        (unsigned long long)atomic_load(&g_held_n), atomic_load(&g_held_b) / 1048576.0, (unsigned long long)atomic_load(&g_held_later_n), atomic_load(&g_held_later_b) / 1048576.0,
+                        (unsigned long long)(part_min() >> 20), (unsigned long long)(part_gran() >> 20), np, pb / 1048576.0, ps / 1048576.0, nl, lb / 1048576.0);
 }
 // The live memory pools (the frame capture's regions, vka_capture.c): at most max of them, the count returned
 int vka_pools(uint64_t *lo, uint64_t *size, int max) {

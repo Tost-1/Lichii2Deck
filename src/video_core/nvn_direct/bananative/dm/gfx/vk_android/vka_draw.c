@@ -1339,6 +1339,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     }
     if (g_prof) g_ps[2] += cntvct() - t2_;
     if (any_pool && bp == VK_PIPELINE_BIND_POINT_COMPUTE && vka_tex_lazy_pending()) vka_tex_lazy_make(g_cb);   // (Lichii: as make_images does for draws; no pass is open)
+    if (any_pool) vka_tex_pool_read();   // (Lichii: every registered texture ID may be sampled: the budget keeps their images)
     if (any_pool) { VkDescriptorSet ps = vka_bindless_set(); if (ps) vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, 1, 1, &ps, 0, NULL); else VRED_ONCE("a shader reads the texture pool and there is no pool set"); }
     if (vka_scale_on()) {   // the render scale's push constants (Lichii's RescalingLayout): every layout has them while it scales (vka_pso.c pipe_layout)
         g_scale_push.down = bp == VK_PIPELINE_BIND_POINT_GRAPHICS && R.scaled ? (float)(1u << vka_scale_shift) / (float)vka_scale_up : 1.0f;
@@ -1545,15 +1546,21 @@ static int mesh_records(const p_draw *dw, vka_span *s) {
 }
 // ---------- Fritchii: the mesh emulation ----------
 // A mesh draw without a task program, on a device where native mesh draws lose the device (DM_VK_MESH_FB, default 1): the mesh program's compute shader writes each
-// workgroup's block into the submission slot's output buffer (device-local, MESH_FB_MB a slot, given back with the slot's fence), then the draw goes on as a draw of
+// workgroup's block into the submission slot's output buffer (device-local, mesh_fb_cap a slot, given back with the slot's fence), then the draw goes on as a draw of
 // group_vertices vertices a workgroup with the emulation's vertex shader (nvn_recompile.c vka_rc_mesh_fb). An indirect draw's count is the GPU's: a one-invocation pass
 // (vulkan_nvn_direct_mesh_args.comp) turns its record into the dispatch's and the draw's arguments. A draw that does not fit the room left is drawn natively
 #include "video_core/host_shaders/vulkan_nvn_direct_mesh_args_comp_spv.h"
-enum { MESH_FB_MB = 1024, MESH_FB_MAX_IND = 2048, MESH_FB_SEGS = 8 };   // MESH_FB_MAX_IND: the workgroups an indirect draw gets room for (its count is clamped there)
-// One device-local ring every submission slot shares (MESH_FB_MB): a slot's submission keeps the ranges it took until its fence; a range wanted again is waited for first
+enum { MESH_FB_MAX_IND = 2048, MESH_FB_SEGS = 8 };   // MESH_FB_MAX_IND: the workgroups an indirect draw gets room for (its count is clamped there)
+// Lichii: the ring's size, EDEN_NX2_NVN_MESH_RING_MB: 1024 MiB (the PR's), 512 on an integrated GPU, whose device-local memory is the system's (read once: the ring is made once)
+static VkDeviceSize mesh_fb_cap(void) {
+    static VkDeviceSize cap; if (!cap) { int mb = VKA_ENV("EDEN_NX2_NVN_MESH_RING_MB", vka_integrated() ? 512 : 1024); cap = (VkDeviceSize)(mb < 64 ? 64 : mb) << 20; }
+    return cap;
+}
+// One device-local ring every submission slot shares (mesh_fb_cap): a slot's submission keeps the ranges it took until its fence; a range wanted again is waited for first
 static struct { VkBuffer buf; VkDeviceMemory mem; VkDeviceSize head; int failed; } g_mr;
 static struct { VkDeviceSize lo[MESH_FB_SEGS], hi[MESH_FB_SEGS]; int n; } g_mseg[NSLOT];
 static uint64_t g_fb_draws, g_fb_native;
+uint64_t vka_mesh_ring_bytes(void) { return g_mr.buf ? mesh_fb_cap() : 0; }
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; int failed; } g_margs;
 static struct { const vka_mesh_fb *fb; uint32_t groups; VkDeviceSize args; } g_fbd;   // the draw in progress (vka_draw)
 static VkDeviceSize g_mo_peak, g_mo_req_max, g_mo_full, g_mo_sub, g_mo_waits; static unsigned g_mo_subs;
@@ -1565,7 +1572,7 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
                                        (unsigned long long)g_fb_draws, (unsigned long long)g_fb_native, g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits); g_mo_peak = 0; }
 }
 static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
-    const VkDeviceSize cap = (VkDeviceSize)MESH_FB_MB << 20;
+    const VkDeviceSize cap = mesh_fb_cap();
     if (!g_mr.buf && !g_mr.failed) {
         g_mr.failed = 1;
         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = cap, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -1573,7 +1580,7 @@ static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
         if (!vk.vkCreateBuffer(V.dev, &bi, NULL, &g_mr.buf)) { vk.vkGetBufferMemoryRequirements(V.dev, g_mr.buf, &mr); t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0); }
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = t == UINT32_MAX ? 0 : mr.size, .memoryTypeIndex = t};
         if (!g_mr.buf || t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &g_mr.mem) || vk.vkBindBufferMemory(V.dev, g_mr.buf, g_mr.mem, 0)) {
-            VRED("mesh emulation output ring (%d MiB) not made: mesh draws are native", MESH_FB_MB);
+            VRED("mesh emulation output ring (%llu MiB) not made: mesh draws are native", (unsigned long long)(cap >> 20));
             if (g_mr.buf) vk.vkDestroyBuffer(V.dev, g_mr.buf, NULL);
             if (g_mr.mem) vk.vkFreeMemory(V.dev, g_mr.mem, NULL);
             g_mr.buf = VK_NULL_HANDLE; g_mr.mem = VK_NULL_HANDLE; return 0; }
@@ -1623,7 +1630,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
 static const char *g_fb_why;
 static int mesh_fb_compute(const vka_dstate *d, const vka_mesh_fb *fb, const p_draw *dw) {
     g_fb_why = "";
-    const VkDeviceSize bw = (VkDeviceSize)fb->block_words * 4, room = ((VkDeviceSize)MESH_FB_MB << 20) / 4;
+    const VkDeviceSize bw = (VkDeviceSize)fb->block_words * 4, room = mesh_fb_cap() / 4;
     uint32_t maxg = (uint32_t)((room / 4) / bw); if (maxg > V.props.limits.maxComputeWorkGroupCount[0]) maxg = V.props.limits.maxComputeWorkGroupCount[0];
     if (dw->ind && maxg > MESH_FB_MAX_IND) maxg = MESH_FB_MAX_IND;
     uint32_t g = 0; VkBuffer rb = VK_NULL_HANDLE; VkDeviceSize ro = 0, rbase = 0;

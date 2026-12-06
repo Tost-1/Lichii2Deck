@@ -270,6 +270,18 @@ int vka_astc_transcode(const uint8_t *blocks, uint32_t w, uint32_t h, uint32_t d
 int vka_astc_gpu_on(void);   // the host decodes ASTC on the GPU (Lichii: nvn_direct_device.astc_to_bc; vka_astc_gpu records one level, vka_dev.c)
 int vka_astc_opaque(const void *blocks, size_t n);   // the ASTC blocks decode without alpha (Lichii: nvn_direct_device.astc_opaque; 0 without the host's check)
 int vka_mem_budget(uint64_t *usage, uint64_t *budget);   // the host's device-local memory use and budget (vka_dev.c; 0 = none given)
+// Lichii: memory pressure (vka_dev.c): the share used of the driver's heaps and of the host's budget, read again by vka_mem_pressure_update (the budget clock)
+void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget);
+int vka_mem_pressure(void);                 // percent, the larger share
+int vka_mem_tight(void);                    // at or over EDEN_NX2_NVN_TIGHT_PCT (default 80)
+uint64_t vka_mem_over(int pct);             // bytes over pct % of either budget
+void vka_mem_pressure_line(char *o, size_t n);
+int vka_integrated(void);                   // an integrated GPU: its memory is the system's, shared with the guest
+void vka_mem_place_stats(char *o, size_t n);   // vka_mem.c: what placed the pools, what placing ahead held back
+void vka_imem_spares_drop(void);            // vka_imgmem.c: the spare image blocks given back (tight)
+uint64_t vka_imem_spare_bytes(void);
+uint64_t vka_mesh_ring_bytes(void);         // vka_draw.c: the mesh emulation's output ring (0 until its first draw)
+void vka_tex_pool_read(void);               // vka_tex.c: a draw or dispatch reads the texture pool by index (every registered ID may be sampled)
 void vka_tex_budget(void);   // images let go of when the device-local use nears the budget (vka_tex.c; the replay thread, between submissions)
 // An image's memory (vka_imgmem.c): space in a shared block (blk, at off, units of 256 bytes) or a dedicated allocation (blk NULL, off 0); size = its memory requirements' size
 // z: zero-shared memory (vka_imem_bind_zero; dm is the shared allocation, freed with its last image)
@@ -323,6 +335,7 @@ typedef struct vka_img {
     uint8_t scaled;          // Lichii: made at the render scale (vka_scale_on): w, h are the texture's scaled, d.width / d.height its own size
     uint32_t remade_after, remade_idle;   // Fritchii: with remade, the ticks since it was let go of and how long it had been idle then
     uint8_t remade;          // Fritchii: made again after superseded_targets let its serial go (FRITCHII_RT_REMADE_LOG)
+    uint8_t evmark;          // Lichii: the budget's pass over registered texture IDs (vka_tex.c named_mark), 0 outside it
     uint64_t drawn[2];       // Lichii: the last two frames (presents filled, plus 1) a pass drew into it, the newest first (vka_draw.c drawn_again)
 } vka_img;
 // Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it

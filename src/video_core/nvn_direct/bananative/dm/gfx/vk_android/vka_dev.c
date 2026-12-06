@@ -761,6 +761,40 @@ int vka_mem_budget(uint64_t *usage, uint64_t *budget) {   // the host's device-l
     if (!g_adopt.memory_budget || !g_adopt.memory_usage || !(*budget = g_adopt.memory_budget(g_adopt.memory_context))) return 0;
     *usage = g_adopt.memory_usage(g_adopt.memory_context); return 1;
 }
+// Lichii: memory pressure, the larger share used of two budgets, in percent: the driver's heaps summed (VK_EXT_memory_budget; an integrated GPU's heaps are one pool of
+// system memory, the Steam Deck's 1 GiB carve-out and 8 GiB of GTT that RADV splits into a host heap, where the placed pools are, and a device heap, where the images are)
+// and the host's budget (vka_mem_budget: Lichii caps an integrated GPU's at 4 GiB, 6 GiB with aggressive VRAM use). Read by the budget clock (vka_tex_budget, about once a
+// frame), read anywhere through vka_mem_pressure. The first Deck run of Ocarina of Time grew to 105 % of the heaps and 195 % of the host's budget with nothing holding back,
+// until the kernel had no memory for a submission and the device was lost. Over EDEN_NX2_NVN_TIGHT_PCT (default 80) the replay is tight (vka_mem_tight): no spare or 256 MiB
+// image blocks, superseded targets and idle images let go of sooner, large ASTC textures without their finest level (vka_tex.c, vka_imgmem.c)
+static _Atomic int g_press; static _Atomic uint64_t g_heap_use, g_heap_bud, g_host_use, g_host_bud;
+static void heaps_read(VkPhysicalDeviceMemoryProperties2 *p, VkPhysicalDeviceMemoryBudgetPropertiesEXT *b) {   // (no budget: zeros)
+    static PFN_vkGetPhysicalDeviceMemoryProperties2 get; if (!get && g_adopt.get_instance_proc_addr) get = (PFN_vkGetPhysicalDeviceMemoryProperties2)g_adopt.get_instance_proc_addr(g_adopt.instance, "vkGetPhysicalDeviceMemoryProperties2");
+    *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT}; *p = (VkPhysicalDeviceMemoryProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, b};
+    if (get) get(V.pd, p);
+}
+void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget) {   // (the host's figures from vka_mem_budget; 0, 0 without)
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b; VkPhysicalDeviceMemoryProperties2 p; heaps_read(&p, &b);
+    uint64_t hu = 0, hb = 0; int pc = 0;
+    for (uint32_t i = 0; i < p.memoryProperties.memoryHeapCount; i++) { hu += b.heapUsage[i]; hb += b.heapBudget[i]; }
+    if (hb) pc = (int)(hu * 100 / hb);
+    if (host_budget && (int)(host_use * 100 / host_budget) > pc) pc = (int)(host_use * 100 / host_budget);
+    atomic_store(&g_heap_use, hu); atomic_store(&g_heap_bud, hb); atomic_store(&g_host_use, host_budget ? host_use : 0); atomic_store(&g_host_bud, host_budget);
+    atomic_store_explicit(&g_press, pc, memory_order_relaxed);
+}
+int vka_mem_pressure(void) { return atomic_load_explicit(&g_press, memory_order_relaxed); }
+int vka_mem_tight(void) { return vka_mem_pressure() >= VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80); }
+uint64_t vka_mem_over(int pct) {   // bytes over pct % of either budget (the larger)
+    uint64_t hu = atomic_load(&g_heap_use), hb = atomic_load(&g_heap_bud) / 100 * (uint64_t)pct, u = atomic_load(&g_host_use), b = atomic_load(&g_host_bud) / 100 * (uint64_t)pct;
+    uint64_t x = hu > hb ? hu - hb : 0, y = b && u > b ? u - b : 0;
+    return x > y ? x : y;
+}
+void vka_mem_pressure_line(char *o, size_t n) {
+    snprintf(o, n, "memory pressure %d%% (heaps %.0f of %.0f MiB, host %.0f of %.0f MiB; tight from %d%%)", vka_mem_pressure(), atomic_load(&g_heap_use) / 1048576.0, atomic_load(&g_heap_bud) / 1048576.0,
+             atomic_load(&g_host_use) / 1048576.0, atomic_load(&g_host_bud) / 1048576.0, VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80));
+}
+// An integrated GPU (or a CPU device): its memory is the system's, shared with the guest (Lichii: defaults that trade speed for memory there)
+int vka_integrated(void) { return V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
 // No batch can be begun (a slot's batch still runs after the hang time): the upload goes on in the submission being recorded, with its staging (the batch before it was sent,
 // so its image's first barrier and copies come before; an upload stopped half-way would leave a tracked image with part of its content for good)
 static VkCommandBuffer up_fallback(void) { vka_scr_up = 0; return vka_rp_cb(); }
