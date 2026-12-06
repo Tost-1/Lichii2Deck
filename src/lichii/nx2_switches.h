@@ -105,7 +105,10 @@ static void LoadNx2Switches(const char* argv0) {
 #endif
     std::erase_if(entries, [](const auto& entry) {
         const auto& name = entry.first;
-        return !(name.starts_with("EDEN_NX2_") || name == "EDEN_DKB_FRAME_TRACE" ||
+        // DM_VK_, DM_NVN_ and FRITCHII_ are the Direct NVN replay's own switches.
+        return !(name.starts_with("EDEN_NX2_") || name.starts_with("DM_VK_") ||
+                 name.starts_with("DM_NVN_") || name.starts_with("FRITCHII_") ||
+                 name == "EDEN_DKB_FRAME_TRACE" ||
                  name == "EDEN_DKB_GPU_SITES" || name == "EDEN_DKB_INDIRECT_READBACK" ||
                  name == "EDEN_NATIVE_DRAW_CAPTURE" || name == "EDEN_NATIVE_DRAW_DIAGNOSTICS" ||
                  name == "EDEN_NATIVE_FRAME_CAPTURE" || name == "EDEN_NATIVE_SHADER_OVERRIDE_DIR" ||
