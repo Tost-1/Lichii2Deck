@@ -81,6 +81,7 @@ class RenderPassCache;
 class RescalingPushConstant;
 class RenderAreaPushConstant;
 class Scheduler;
+struct SeparateArraySet;
 
 /// EDEN_NX2_DRAW_REUSE_PROBE=1: how many draws repeat the previous frame's slowly changing state,
 /// and what preparing them costs (RasterizerVulkan::NoteDrawReuse).
@@ -155,6 +156,8 @@ public:
     static std::pair<u64, u64> TakeTextureMemoCounts() noexcept;
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
+    /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
+    void CheckVertexReads() const;
     u64 DynamicAttributeTypes() const noexcept { return key.state.attribute_types; }
     const std::array<u64, 6>& ShaderHashes() const noexcept {
         return key.unique_hashes;
@@ -274,9 +277,17 @@ public:
         std::optional<f32> down_factor{};
         bool is_rescaling{};
         std::optional<bool> bind_pipeline{};
+        std::shared_ptr<SeparateArraySet> separate_set; ///< Set 1: the large texture arrays
     };
 
     void RecordPreparedBinding(const PreparedBinding& binding);
+
+private:
+    /// Sets current_separate_set to set 1 holding `refs` (none without set 1). False when no set
+    /// could be made: the draw is skipped.
+    bool BindSeparateSet(const SeparateArrayRefs& refs);
+
+public:
 
     /// EDEN_NX2_RENDER_UNLEND: the back's half of an unlent draw, by value.
     struct BackHalf {
@@ -463,12 +474,25 @@ private:
 
     void KeepImageDescriptors(size_t stage, size_t first_entry);
 
-    void CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
-                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry);
+    bool CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
+                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
+                                bool views_retired,
+                                std::span<const std::vector<VideoCommon::ImageViewInOut>* const>
+                                    fragment_arrays = {});
 
+    /// `mesh_reads_target`: the draw samples one of its own render targets, so its emulated mesh
+    /// dispatch must stay in its place (only asked where HoistsMeshDispatches).
     bool ConfigureDraw(const RescalingPushConstant& rescaling,
                        const RenderAreaPushConstant& render_area,
-                       std::optional<PreparedBinding>* deferred);
+                       std::optional<PreparedBinding>* deferred, bool mesh_reads_target);
+
+    /// Whether this pipeline's emulated mesh dispatches may run before the render pass they feed
+    /// (Scheduler::OpenHoistSlot). On MoltenVK, whose GPUs are tile based and pay for every
+    /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time); a desktop GPU reopens a pass
+    /// for free and gains nothing (RADV), so the dispatches stay in place there.
+    [[nodiscard]] bool HoistsMeshDispatches() const noexcept {
+        return mesh_emulation.has_value() && device.IsMoltenVK();
+    }
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 
@@ -508,12 +532,25 @@ private:
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u32 num_descriptor_entries{};
+    /// Set 1 (Shader::IsSeparateTextureArray): its layout and bindings, which stages keep their
+    /// large texture arrays there, and the set the draw being configured binds (and the one the
+    /// delta draws keep).
+    VkDescriptorSetLayout separate_set_layout{};
+    DescriptorPool* separate_pool{};
+    std::vector<DescriptorLayoutBuilder::SeparateArray> separate_arrays;
+    std::array<bool, NUM_STAGES> stage_separates{};
+    std::shared_ptr<SeparateArraySet> current_separate_set;
+    std::weak_ptr<SeparateArraySet> delta_separate_set;
     size_t num_image_elements{};
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
     bool fragment_has_color0_output{};
     bool on_far_plane{};
     u32 color_output_mask{};
+    /// Generic attributes the vertex stage loads, and with static vertex input the vertex
+    /// buffers they read.
+    u32 vertex_generic_loads{};
+    u32 static_vertex_reads{};
     bool writes_storage{};
     /// Every texture is sampled with a handle read from a constant buffer: ConfigureImpl can
     /// resolve them from texture_memo.
@@ -587,7 +624,13 @@ private:
         u32 vertices;
         u32 primitive_base;
     };
-    boost::container::small_vector<MeshEmulationDraw, 1> mesh_draws;
+    using MeshEmulationDraws = boost::container::small_vector<MeshEmulationDraw, 1>;
+    /// The draws a dispatch commits for its draw command where dispatches are not hoisted
+    /// (ConfigureDraw).
+    MeshEmulationDraws mesh_draws;
+    /// Where they are hoisted, the cell ConfigureDraw made for this draw's dispatch, which
+    /// RecordMeshEmulationDraw takes (recording thread only).
+    std::shared_ptr<MeshEmulationDraws> pending_mesh_draws;
     vk::Pipeline task_compute_pipeline;
     vk::ShaderModule distribution_module;
     vk::DescriptorSetLayout distribution_set_layout;

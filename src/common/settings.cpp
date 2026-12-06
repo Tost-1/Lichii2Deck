@@ -592,6 +592,22 @@ FramePacingMode HostFramePacingMode() {
     return OnlineSpeedLocked() ? FramePacingMode::Target_Auto : values.frame_pacing_mode.GetValue();
 }
 
+u32 HostFrameRateCap(bool switch_2) {
+    switch (HostFramePacingMode()) {
+    case FramePacingMode::Target_30:
+        return 30;
+    case FramePacingMode::Target_60:
+        return 60;
+    case FramePacingMode::Target_90:
+        return 90;
+    case FramePacingMode::Target_120:
+        return 120;
+    case FramePacingMode::Target_Auto:
+        break;
+    }
+    return switch_2 || OnlineSpeedLocked() ? 0 : values.fps_limit.GetValue();
+}
+
 bool IsOpenGL() {
     const auto backend = Settings::values.renderer_backend.GetValue();
     switch (backend) {
