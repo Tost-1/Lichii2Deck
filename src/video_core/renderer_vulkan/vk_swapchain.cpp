@@ -22,6 +22,7 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/thread.h"
+#include "video_core/nx2.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -334,23 +335,10 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
     const WaitScope waiting{*this, "scheduler wait for the image's last use", image_index,
                             resource_ticks[image_index]};
     const auto wait_with_frame_pacing = [this, may_flush, game_frame_presents] {
-    switch (Settings::HostFramePacingMode()) {
-    case Settings::FramePacingMode::Target_Auto:
-        scheduler.Wait(resource_ticks[image_index], 0.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_30:
-        scheduler.Wait(resource_ticks[image_index], 30.0, may_flush, game_frame_presents);
-        break;
-    case Settings::FramePacingMode::Target_60:
-        scheduler.Wait(resource_ticks[image_index], 60.0, may_flush, game_frame_presents);
-        break;
-    case Settings::FramePacingMode::Target_90:
-        scheduler.Wait(resource_ticks[image_index], 90.0, may_flush, game_frame_presents);
-        break;
-    case Settings::FramePacingMode::Target_120:
-        scheduler.Wait(resource_ticks[image_index], 120.0, may_flush, game_frame_presents);
-        break;
-    }
+        const u32 cap =
+            Settings::HostFrameRateCap(Tegra::g_nx2_ampere.load(std::memory_order_relaxed));
+        scheduler.Wait(resource_ticks[image_index], static_cast<double>(cap), may_flush,
+                       cap != 0 ? game_frame_presents : 1);
     };
 
 #ifdef __ANDROID__
@@ -425,6 +413,9 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         ReportRecovery(result, "vkQueuePresentKHR", std::chrono::steady_clock::now() - began);
         break;
     case PresentResult::Failed:
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device.ReportLoss();
+        }
         LOG_CRITICAL(Render_Vulkan, "Failed to present with error {}", string_VkResult(result));
         break;
     }

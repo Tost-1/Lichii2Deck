@@ -24,6 +24,8 @@ struct Bindings {
     u32 pool_texture_binding{};
     u32 pool_sampler_binding{};
     u32 pool_image_binding{};
+    /// Bindings in descriptor set 1 (Profile::separate_texture_arrays).
+    u32 separate_texture{};
 };
 
 } // namespace Shader::Backend

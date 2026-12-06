@@ -13,7 +13,13 @@ The log gets a `Bug report written: <path>` line.
 
 The zip stays under a size limit: 19 MiB by default, under Discord's 20 MB upload limit for free
 accounts and GitHub's 25 MB attachment limit. Optional parts that don't fit are left out and listed
-in `bundle.json` under `dropped`. The zip holds game textures and shaders, so it goes privately to
+in `bundle.json` under `dropped`. A file too big for the room left does not keep the smaller files
+behind it out. Sampled textures are ordered so a capped bundle keeps the inputs that matter: they
+are grouped by the pass that sampled them, the groups are taken from the latest pass back, and one
+image from every pass is kept before any pass gets a second. A bundle that fits only part of the set
+then still carries a sample of each pass, and the passes it keeps in depth are the ones nearest the
+present. Textures a compute dispatch sampled have no pass number and come first. The zip holds game
+textures and shaders, so it goes privately to
 the maintainers, never into a public channel or issue. User names are replaced in the logs and
 settings even when the file log keeps them, and the Web Service and Multiplayer settings are left
 out.
@@ -44,13 +50,13 @@ Parts are added in this order while they fit; the first five are always there.
 | `mods.json` | Update, DLC, mods and cheats the patch manager reports for the game, with enabled flags. |
 | `frame_times.json` | The last 10 s of guest presents: fps, percentiles, VSync buckets, stutters, every interval and the longest. Empty on Switch 1 games. |
 | `screenshot.png` | The presented frame, at most 1080 lines. |
-| `frame/manifest.jsonl` | The frame dump manifest (`EDEN_NX2_FRAME_DUMP` with `_SAMPLED`, see the AGENTS.md debugging table). Previews are JPEGs (`"png": null, "preview": "<name>.jpg"`) of at most 512 pixels a side; stats come from the full-precision data. `.raw.zst` files are not written (`"raw": null`). Sampled textures keep every level of their view, BCn and ASTC decoded for the preview (`"decoded"`). They take at most half the 1 GiB capture budget and none more than 64 MiB, so the passes after them still fit: a mip chain that does not fit loses its finest levels first (`"levels_skipped_for_size"`), and one whose coarsest level does not fit is listed with `"skipped": "size"`. |
+| `frame/manifest.jsonl` | The frame dump manifest (`EDEN_NX2_FRAME_DUMP` with `_SAMPLED`, see `docs/nx2/debug-tools.md`). Previews are JPEGs (`"png": null, "preview": "<name>.jpg"`) of at most 512 pixels a side; stats come from the full-precision data. `.raw.zst` files are not written (`"raw": null`). Sampled textures keep every level of their view, BCn and ASTC decoded for the preview (`"decoded"`). They take at most half the 1 GiB capture budget and none more than 64 MiB, so the passes after them still fit: a mip chain that does not fit loses its finest levels first (`"levels_skipped_for_size"`), and one whose coarsest level does not fit is listed with `"skipped": "size"`. |
 | `frame/shaders/shaders.jsonl` | One line per pipeline the frame used, schema below. |
 | `logs/eden_log.txt` | This session's log, read from the file the logger writes (`eden_log_2.txt` when `eden_log.txt` was busy; the part's `note` says so). Over 8 MiB it keeps the first 1 MiB and the last 6 MiB, with a marker line between. |
 | `frame/shaders/native/` | Native programs as `EDEN_NX2_SHADER_DUMP` names them: `<key>-gfx-<addr>.bin` with `.header.bin`, `<key>-cs-<addr>.bin`; a program without a native key is `<hash>-maxwell-<addr>.bin`. |
 | `frame/shaders/pipelines/` | Graphics pipeline cache keys (`<hash>.key.bin`) and compute QMDs (`<hash>.qmd.bin`). |
 | `frame/shaders/spirv/` | The SPIR-V each stage was built from: `<pipeline>-<stage>.spv`, `<shader>-cs.spv`. SPIR-V is there only for pipelines already built (`built` in `shaders.jsonl`). |
-| `frame/*.jpg` | The present source, pass colour targets, compute storage images, then sampled textures. |
+| `frame/*.jpg` | The present source, pass colour targets, compute storage images, then sampled textures ordered nearest the present first (see the size limit above). |
 | `logs/eden_log.txt.old` | The previous session's log (`<log>.old.txt` on disk), trimmed the same way. |
 
 ## bundle.json

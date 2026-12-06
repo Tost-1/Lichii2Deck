@@ -151,7 +151,7 @@ public:
     template <typename Memory>
     void Signal(GpuSplit& split, const Memory& memory, GPUVAddr address, u32 argument,
                 const Descriptor* inline_qmd) {
-        split.NoteCacheWrite(); // The dispatches' shader stores
+        split.NoteCacheWrite(WriteSite::Dispatch); // The dispatches' shader stores
         const u64 position = split.Position();
         if (Nx2DrainCheck::g_enabled) {
             checks.emplace_back(); // This signal's, valued if Attempt values it now

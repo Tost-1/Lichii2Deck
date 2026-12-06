@@ -2811,14 +2811,66 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
-    // GPU acquires read a word mirrored releases go beside from the mirror shadow.
-    const u64 elsewhere = unsettled(AcquireUnsettled::Elsewhere);
+    // GPU acquires read a word mirrored releases go beside from the mirror shadow: where the
+    // back ran what was sent there, the shadow's value decides, else memory's.
+    auto& shadow = Tegra::Nx2MirrorShadow::Get();
+    const auto outlook = [&](VideoCommon::ShadowOutlook what) {
+        return stats.shadow_outlook[static_cast<size_t>(what)].load();
+    };
+    const u64 would_pass = outlook(VideoCommon::ShadowOutlook::Pass);
+    const u64 would_miss = outlook(VideoCommon::ShadowOutlook::Unmet);
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
-    Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
+    shadow.NoteDirectRelease(word_device, word);
     CHECK(acquire(Equal, 11));
+    drains(0);
+    shadow.Set(word_device, 12, 11);
+    CHECK(acquire(Equal, 12));
+    CHECK(acquire(Mask, 4));
+    drains(0);
+    CHECK(outlook(VideoCommon::ShadowOutlook::Pass) == would_pass + 3);
+    // Not memory's 11: settled, it doesn't meet it, and drains.
+    CHECK_FALSE(acquire(Equal, 11));
     drains(1);
-    CHECK(unsettled(AcquireUnsettled::Elsewhere) == elsewhere + 1);
-    Tegra::Nx2MirrorShadow::Get().Clear();
+    CHECK(outlook(VideoCommon::ShadowOutlook::Unmet) == would_miss + 1);
+    shadow.Set(word_device, 11, 11);
+    CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    drains(0);
+    // A mirrored release the back has yet to run, noted with its payload, decides as any other.
+    release = false;
+    split.Defer([&release, before = stats.drained.load()] {
+        while (VideoCommon::g_acquire_stats.drained.load() == before && !release.load()) {
+            std::this_thread::yield();
+        }
+    });
+    split.NoteSemaphoreWrite(word_device, 13, true, false, Landing::AtRun);
+    CHECK(acquire(Equal, 13));
+    CHECK(acquire(Mask, 4));
+    CHECK(stats.by_queued.load() == by_queued + 2);
+    by_queued += 2;
+    drains(0);
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    // The puller notes a mirrored release into a diverted word with its payload. Released into
+    // the second page, it lands in the first, where the word diverts.
+    constexpr GPUVAddr first_page = MappedPages::gpu_address;
+    constexpr DAddr first_device = MappedPages::device_address;
+    Tegra::Nx2AddSemaphoreRegion(first_page);
+    shadow.NoteDirectRelease(first_device + 0x10, first_page + 0x10);
+    release = false;
+    split.Defer([&release, before = stats.drained.load()] {
+        while (VideoCommon::g_acquire_stats.drained.load() == before && !release.load()) {
+            std::this_thread::yield();
+        }
+    });
+    semaphore_at(word + 0x10, 14, WideRelease);
+    const auto mirrored = split.QueuedSemaphoreWriteAt(first_device + 0x10);
+    REQUIRE(mirrored.has_value());
+    CHECK(mirrored->known);
+    CHECK(mirrored->payload == 14);
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    shadow.Clear();
+    Tegra::Nx2RemoveSemaphoreRegion(first_page);
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
 
     // A list word the back owes reads as its placeholder until it lands (Nx2NoteOwedListWord),

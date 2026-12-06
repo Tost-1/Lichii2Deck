@@ -52,19 +52,27 @@ class OwedWords {
         return count.load(std::memory_order_relaxed) == 0;
     }
 
+    /// Changes whenever a word is noted or removed: what an answer from the words is good for.
+    [[nodiscard]] u64 Version() const {
+        return version.load(std::memory_order_relaxed);
+    }
+
     /// Any thread.
     [[nodiscard]] bool Overlaps(DAddr address, u64 size) const {
         if (Empty()) {
             return false;
         }
         std::scoped_lock lock{mutex};
+        if (Outside(address, size)) {
+            return false;
+        }
         const auto it = words.lower_bound(address >= 3 ? address - 3 : 0);
         return it != words.end() && it->first < address + size;
     }
 
     /// The back: Overlaps without the lock (only the back changes the words).
     [[nodiscard]] bool OverlapsOnBack(DAddr address, u64 size) const {
-        if (Empty()) {
+        if (Empty() || Outside(address, size)) {
             return false;
         }
         const auto it = words.lower_bound(address >= 3 ? address - 3 : 0);
@@ -73,7 +81,7 @@ class OwedWords {
 
     /// The back: [first word, end of the last) of the words that overlap [address, +size).
     [[nodiscard]] std::optional<std::pair<DAddr, DAddr>> Span(DAddr address, u64 size) const {
-        if (Empty()) {
+        if (Empty() || Outside(address, size)) {
             return std::nullopt;
         }
         const auto first = words.lower_bound(address >= 3 ? address - 3 : 0);
@@ -90,13 +98,14 @@ class OwedWords {
             std::scoped_lock lock{mutex};
             words.insert_or_assign(address, Entry{value, tick});
             count.store(words.size(), std::memory_order_relaxed);
+            version.fetch_add(1, std::memory_order_relaxed);
         }
         order.push_back({address, value, tick});
     }
 
     /// The back: moves the words that overlap [address, +size) to `taken`.
     void Take(DAddr address, u64 size, std::vector<Word>& taken) {
-        if (Empty()) {
+        if (Empty() || Outside(address, size)) {
             return;
         }
         auto it = words.lower_bound(address >= 3 ? address - 3 : 0);
@@ -109,6 +118,7 @@ class OwedWords {
             it = words.erase(it);
         }
         count.store(words.size(), std::memory_order_relaxed);
+        version.fetch_add(1, std::memory_order_relaxed);
     }
 
     /// The back: moves the words whose tick `done(tick)` says the host GPU ran to `taken`.
@@ -125,6 +135,7 @@ class OwedWords {
             std::scoped_lock lock{mutex};
             words.erase(it);
             count.store(words.size(), std::memory_order_relaxed);
+            version.fetch_add(1, std::memory_order_relaxed);
             taken.push_back(word);
         }
     }
@@ -133,7 +144,7 @@ class OwedWords {
     /// returns false for are no longer owed and move to `dropped`.
     template <typename Keep>
     void ForEach(DAddr address, u64 size, Keep&& keep, std::vector<Word>& dropped) {
-        if (Empty()) {
+        if (Empty() || Outside(address, size)) {
             return;
         }
         for (auto it = words.lower_bound(address >= 3 ? address - 3 : 0);
@@ -146,6 +157,7 @@ class OwedWords {
             std::scoped_lock lock{mutex};
             it = words.erase(it);
             count.store(words.size(), std::memory_order_relaxed);
+            version.fetch_add(1, std::memory_order_relaxed);
             dropped.push_back(word);
         }
     }
@@ -155,9 +167,16 @@ class OwedWords {
         u32 value;
         u64 tick;
     };
+    /// No word overlaps [address, +size): the first and last keys bound them without a search
+    /// (the lookups run on every uniform buffer bind).
+    [[nodiscard]] bool Outside(DAddr address, u64 size) const {
+        return words.empty() || words.begin()->first >= address + size ||
+               words.rbegin()->first + 3 < address;
+    }
     mutable std::mutex mutex; ///< Held by the back's changes and by other threads' reads
     std::map<DAddr, Entry> words;
     std::atomic<size_t> count{};
+    std::atomic<u64> version{}; ///< Changes with every word noted or removed
     std::deque<Word> order; ///< As noted (the back's): ticks never go down
 };
 

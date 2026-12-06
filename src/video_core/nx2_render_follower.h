@@ -33,7 +33,9 @@ namespace VideoCommon {
 class Nx2RenderFollower {
 public:
     static constexpr std::chrono::nanoseconds DefaultSpin = std::chrono::microseconds{30};
-    static constexpr size_t DefaultBytes = size_t{1} << 20;
+    // Inline packets are ~2 KiB per draw, so 4 MiB holds ~2000 draws and a heavy frame's burst
+    // does not fill the ring; at 1 MiB (~520 draws) E waited for room over a hundred times a run.
+    static constexpr size_t DefaultBytes = size_t{4} << 20;
     static constexpr size_t Align = 16;
 
     enum class Kind : u8 { Pad, Packet, Lent, Stop };

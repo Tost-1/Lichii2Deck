@@ -94,6 +94,11 @@ class Nx2ListSlots {
         return !owed.Empty();
     }
 
+    /// Changes whenever an owed word is noted or removed.
+    [[nodiscard]] u64 OwedVersion() const {
+        return owed.Version();
+    }
+
     /// Any thread: whether [device_addr, +size) holds an owed word. The back, about once per
     /// uniform bind, asks without the lock.
     [[nodiscard]] bool Owes(DAddr device_addr, u64 size) const {

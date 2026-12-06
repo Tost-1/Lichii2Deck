@@ -7,6 +7,12 @@
 #include <array>
 #include <numbers>
 #include <optional>
+#include <string_view>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <cfgmgr32.h>
+#endif
 #ifdef __linux__
 #include <cerrno>
 #include <cstring>
@@ -29,13 +35,64 @@
 namespace InputCommon {
 
 namespace {
+#ifdef _WIN32
+bool HasXInput360UsbDevice() {
+    constexpr wchar_t enumerator[] = L"USB";
+    constexpr ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    constexpr std::wstring_view device_id = L"USB\\VID_045E&PID_028E";
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ULONG size{};
+        if (CM_Get_Device_ID_List_SizeW(&size, enumerator, flags) != CR_SUCCESS || size == 0) {
+            return false;
+        }
+
+        std::vector<wchar_t> ids(size);
+        const auto result = CM_Get_Device_ID_ListW(enumerator, ids.data(), size, flags);
+        if (result == CR_BUFFER_SMALL) {
+            continue;
+        }
+        if (result != CR_SUCCESS) {
+            return false;
+        }
+
+        for (auto* id = ids.data(); *id != L'\0';) {
+            const std::wstring_view instance_id{id};
+            if (instance_id.size() > device_id.size() &&
+                (instance_id[device_id.size()] == L'\\' || instance_id[device_id.size()] == L'&') &&
+                CompareStringOrdinal(id, static_cast<int>(device_id.size()), device_id.data(),
+                                     static_cast<int>(device_id.size()), TRUE) == CSTR_EQUAL) {
+                return true;
+            }
+            id += instance_id.size() + 1;
+        }
+        return false;
+    }
+    return false;
+}
+#endif
+
+// Valve controllers get one GUID whatever their bus, product and driver: in Game Mode Steam hands
+// games its virtual gamepad in place of a Steam Deck's or Steam Controller's own device, so a
+// mapping made for one form would otherwise ignore the other. Older bindings with the full GUID
+// are folded the same way when they are read.
+Common::UUID NormalizeValveGUID(const Common::UUID& guid) {
+    if (guid.uuid[4] != 0xde || guid.uuid[5] != 0x28) {
+        return guid;
+    }
+    std::array<u8, 16> data{};
+    data[4] = 0xde;
+    data[5] = 0x28;
+    return Common::UUID{data};
+}
+
 Common::UUID GetGUID(SDL_Joystick* joystick) {
     const SDL_GUID guid = SDL_GetJoystickGUID(joystick);
     std::array<u8, 16> data{};
     std::memcpy(data.data(), guid.data, sizeof(data));
     // Clear controller name crc
     std::memset(data.data() + 2, 0, sizeof(u16));
-    return Common::UUID{data};
+    return NormalizeValveGUID(Common::UUID{data});
 }
 
 using GamepadBindings = std::vector<SDL_GamepadBinding>;
@@ -148,6 +205,102 @@ SDL_GamepadBinding GetBindingForAxis(const GamepadBindings& bindings, SDL_Gamepa
     });
 }
 
+bool IsValveGUID(const Common::UUID& guid) {
+    return guid.uuid[4] == 0xde && guid.uuid[5] == 0x28;
+}
+
+// Valve controllers share one GUID (NormalizeValveGUID), so they also share one numbering: the
+// Steam Deck controller's own (HIDAPI) one, D-pad on hat 0 and axes in SDL_GamepadAxis order.
+// Steam's virtual gamepad numbers its buttons and axes differently, and a mapping made on one
+// form would read the wrong inputs on the other.
+int ValveButtonIndex(SDL_GamepadButton button) {
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH:
+        return 0;
+    case SDL_GAMEPAD_BUTTON_EAST:
+        return 1;
+    case SDL_GAMEPAD_BUTTON_WEST:
+        return 2;
+    case SDL_GAMEPAD_BUTTON_NORTH:
+        return 3;
+    case SDL_GAMEPAD_BUTTON_BACK:
+        return 4;
+    case SDL_GAMEPAD_BUTTON_GUIDE:
+        return 5;
+    case SDL_GAMEPAD_BUTTON_START:
+        return 6;
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK:
+        return 7;
+    case SDL_GAMEPAD_BUTTON_RIGHT_STICK:
+        return 8;
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
+        return 9;
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
+        return 10;
+    case SDL_GAMEPAD_BUTTON_MISC1:
+        return 11;
+    case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1:
+        return 12;
+    case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1:
+        return 13;
+    case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2:
+        return 14;
+    case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2:
+        return 15;
+    default:
+        return -1;
+    }
+}
+
+u8 ValveHatMask(SDL_GamepadButton button) {
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_DPAD_UP:
+        return SDL_HAT_UP;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+        return SDL_HAT_DOWN;
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+        return SDL_HAT_LEFT;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+        return SDL_HAT_RIGHT;
+    default:
+        return 0;
+    }
+}
+
+/// The binding with its input rewritten to the Valve numbering of its output.
+SDL_GamepadBinding ToValveLayout(SDL_GamepadBinding binding) {
+    switch (binding.output_type) {
+    case SDL_GAMEPAD_BINDTYPE_BUTTON:
+        if (const u8 mask = ValveHatMask(binding.output.button); mask != 0) {
+            binding.input_type = SDL_GAMEPAD_BINDTYPE_HAT;
+            binding.input.hat.hat = 0;
+            binding.input.hat.hat_mask = mask;
+        } else if (const int index = ValveButtonIndex(binding.output.button); index >= 0) {
+            binding.input_type = SDL_GAMEPAD_BINDTYPE_BUTTON;
+            binding.input.button = index;
+        } else {
+            binding.input_type = SDL_GAMEPAD_BINDTYPE_NONE;
+        }
+        break;
+    case SDL_GAMEPAD_BINDTYPE_AXIS:
+        binding.input_type = SDL_GAMEPAD_BINDTYPE_AXIS;
+        binding.input.axis.axis = binding.output.axis.axis;
+        binding.input.axis.axis_min = binding.output.axis.axis_min;
+        binding.input.axis.axis_max = binding.output.axis.axis_max;
+        break;
+    default:
+        binding.input_type = SDL_GAMEPAD_BINDTYPE_NONE;
+        break;
+    }
+    return binding;
+}
+
+SDL_GamepadBinding InGUIDLayout(const Common::UUID& guid, const SDL_GamepadBinding& binding) {
+    return IsValveGUID(guid) && binding.input_type != SDL_GAMEPAD_BINDTYPE_NONE
+               ? ToValveLayout(binding)
+               : binding;
+}
+
 bool IsWiredDualSense(SDL_Gamepad* gamepad) {
     return SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5 &&
            SDL_GetGamepadConnectionState(gamepad) == SDL_JOYSTICK_CONNECTION_WIRED;
@@ -227,6 +380,9 @@ public:
                 : guid{guid_}, port{port_}, sdl_joystick{joystick, &SDL_CloseJoystick},
                     sdl_controller{game_controller, &SDL_CloseGamepad},
                     reversed_axes{GetReversedStickAxes(GetBindings(game_controller))} {
+        if (IsValveGUID(guid)) {
+            valve_bindings = GetBindings(game_controller);
+        }
         EnableMotion();
     }
 
@@ -545,6 +701,18 @@ public:
     /**
      * The guid of the joystick
      */
+    /// Gamepad bindings of a Valve controller, whose raw inputs are read in the Valve numbering;
+    /// empty for other controllers.
+    const GamepadBindings& GetValveBindings() const {
+        return valve_bindings;
+    }
+
+    /// Updates the Valve-numbered D-pad hat and returns its new state.
+    u8 SetValveHatBit(u8 mask, bool pressed) {
+        valve_hat = pressed ? (valve_hat | mask) : (valve_hat & ~mask);
+        return valve_hat;
+    }
+
     const Common::UUID& GetGUID() const {
         return guid;
     }
@@ -583,6 +751,10 @@ public:
         sdl_joystick.reset(joystick);
         sdl_controller.reset(controller);
         reversed_axes = GetReversedStickAxes(GetBindings(controller));
+        if (IsValveGUID(guid)) {
+            valve_bindings = GetBindings(controller);
+            valve_hat = 0;
+        }
     }
 
     bool IsJoyconLeft() const {
@@ -728,6 +900,8 @@ private:
     std::unique_ptr<SDL_Joystick, decltype(&SDL_CloseJoystick)> sdl_joystick;
     std::unique_ptr<SDL_Gamepad, decltype(&SDL_CloseGamepad)> sdl_controller;
     std::atomic<u64> reversed_axes;
+    GamepadBindings valve_bindings; // (written on SDL's event thread, like the events that read it)
+    u8 valve_hat{};
     mutable std::mutex mutex;
 
     u64 last_motion_update{};
@@ -770,7 +944,8 @@ private:
     bool trigger_rumble_logged{};  // (under rumble_mutex)
 };
 
-std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID& guid, int port) {
+std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID& guid_, int port) {
+    const auto guid = NormalizeValveGUID(guid_);
     std::scoped_lock lock{joystick_map_mutex};
     const auto it = joystick_map.find(guid);
 
@@ -791,6 +966,10 @@ std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID&
 
 std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const std::string& guid, int port) {
     return GetSDLJoystickByGUID(Common::UUID{guid}, port);
+}
+
+Common::UUID SDLDriver::NormalizeGUID(const Common::UUID& guid) const {
+    return NormalizeValveGUID(guid);
 }
 
 std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickBySDLID(SDL_JoystickID sdl_id) {
@@ -966,20 +1145,43 @@ void SDLDriver::PumpEvents() {
 }
 
 void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
-    switch (event.type) {
-    case SDL_EVENT_JOYSTICK_BUTTON_UP: {
-        if (const auto joystick = GetSDLJoystickBySDLID(event.jbutton.which)) {
-            joystick->MarkInput();
-            const PadIdentifier identifier = joystick->GetPadIdentifier();
-            SetButton(identifier, event.jbutton.button, false);
+    // A Valve controller's raw input goes out under the output its gamepad binding names, in the
+    // Valve numbering (ToValveLayout).
+    const auto set_valve_output = [this](SDLJoystick& joystick, const PadIdentifier& identifier,
+                                         const SDL_GamepadBinding& binding, bool pressed,
+                                         f32 axis_value) {
+        if (binding.output_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
+            SetAxis(identifier, binding.output.axis.axis, axis_value);
+            return;
         }
-        break;
-    }
+        if (binding.output_type != SDL_GAMEPAD_BINDTYPE_BUTTON) {
+            return;
+        }
+        if (const u8 mask = ValveHatMask(binding.output.button); mask != 0) {
+            SetHatButton(identifier, 0, joystick.SetValveHatBit(mask, pressed));
+        } else if (const int index = ValveButtonIndex(binding.output.button); index >= 0) {
+            SetButton(identifier, index, pressed);
+        }
+    };
+
+    switch (event.type) {
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
     case SDL_EVENT_JOYSTICK_BUTTON_DOWN: {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jbutton.which)) {
             joystick->MarkInput();
             const PadIdentifier identifier = joystick->GetPadIdentifier();
-            SetButton(identifier, event.jbutton.button, true);
+            const bool pressed = event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN;
+            const auto& valve_bindings = joystick->GetValveBindings();
+            if (valve_bindings.empty()) {
+                SetButton(identifier, event.jbutton.button, pressed);
+                break;
+            }
+            for (const auto& binding : valve_bindings) {
+                if (binding.input_type == SDL_GAMEPAD_BINDTYPE_BUTTON &&
+                    binding.input.button == event.jbutton.button) {
+                    set_valve_output(*joystick, identifier, binding, pressed, pressed ? 1.0f : 0.0f);
+                }
+            }
         }
         break;
     }
@@ -987,7 +1189,18 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jhat.which)) {
             joystick->MarkInput();
             const PadIdentifier identifier = joystick->GetPadIdentifier();
-            SetHatButton(identifier, event.jhat.hat, event.jhat.value);
+            const auto& valve_bindings = joystick->GetValveBindings();
+            if (valve_bindings.empty()) {
+                SetHatButton(identifier, event.jhat.hat, event.jhat.value);
+                break;
+            }
+            for (const auto& binding : valve_bindings) {
+                if (binding.input_type == SDL_GAMEPAD_BINDTYPE_HAT &&
+                    binding.input.hat.hat == event.jhat.hat) {
+                    const bool pressed = (event.jhat.value & binding.input.hat.hat_mask) != 0;
+                    set_valve_output(*joystick, identifier, binding, pressed, pressed ? 1.0f : 0.0f);
+                }
+            }
         }
         break;
     }
@@ -995,8 +1208,25 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jaxis.which)) {
             joystick->MarkInput();
             const PadIdentifier identifier = joystick->GetPadIdentifier();
-            SetAxis(identifier, event.jaxis.axis,
-                    joystick->GetAxisValue(event.jaxis.axis, event.jaxis.value));
+            const f32 value = joystick->GetAxisValue(event.jaxis.axis, event.jaxis.value);
+            const auto& valve_bindings = joystick->GetValveBindings();
+            if (valve_bindings.empty()) {
+                SetAxis(identifier, event.jaxis.axis, value);
+                break;
+            }
+            for (const auto& binding : valve_bindings) {
+                if (binding.input_type != SDL_GAMEPAD_BINDTYPE_AXIS ||
+                    binding.input.axis.axis != event.jaxis.axis) {
+                    continue;
+                }
+                // A button fed by an axis is pressed past the middle of its range.
+                const int min = binding.input.axis.axis_min;
+                const int max = binding.input.axis.axis_max;
+                const int middle = min + (max - min) / 2;
+                const bool pressed = max > min ? event.jaxis.value >= middle
+                                               : event.jaxis.value <= middle;
+                set_valve_output(*joystick, identifier, binding, pressed, value);
+            }
         }
         break;
     }
@@ -1045,7 +1275,7 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
 
 std::string SDLDriver::GetSilenceWarning(const Common::ParamPackage& params) {
     std::scoped_lock lock{joystick_map_mutex};
-    const auto it = joystick_map.find(Common::UUID{params.Get("guid", "")});
+    const auto it = joystick_map.find(NormalizeValveGUID(Common::UUID{params.Get("guid", "")}));
     const auto port = static_cast<std::size_t>(params.Get("port", 0));
     if (it == joystick_map.end() || port >= it->second.size()) {
         return {};
@@ -1110,9 +1340,19 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
 
     // If the frontend is going to manage the event loop, then we don't start one here
     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;
-    if (start_thread && !SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
-        LOG_CRITICAL(Input, "SDL_Init failed with: {}", SDL_GetError());
-        return;
+    if (start_thread) {
+#ifdef _WIN32
+        if (HasXInput360UsbDevice() &&
+            SDL_SetHintWithPriority(SDL_HINT_HIDAPI_LIBUSB, "0", SDL_HINT_OVERRIDE)) {
+            LOG_INFO(Input, "SDL libusb disabled for this launch: USB device 045E:028E is present");
+        }
+#endif
+        LOG_INFO(Input, "Starting SDL joystick/gamepad initialization");
+        if (!SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
+            LOG_CRITICAL(Input, "SDL_Init failed with: {}", SDL_GetError());
+            return;
+        }
+        LOG_INFO(Input, "Finished SDL joystick/gamepad initialization");
     }
 
     SDL_AddEventWatch(&SDLEventWatcher, this);
@@ -1305,7 +1545,8 @@ Common::ParamPackage SDLDriver::BuildMotionParam(int port, const Common::UUID& g
 }
 
 Common::ParamPackage SDLDriver::BuildParamPackageForBinding(
-    int port, const Common::UUID& guid, const SDL_GamepadBinding& binding) const {
+    int port, const Common::UUID& guid, const SDL_GamepadBinding& raw_binding) const {
+    const auto binding = InGUIDLayout(guid, raw_binding);
     switch (binding.input_type) {
     case SDL_GAMEPAD_BINDTYPE_NONE:
         break;
@@ -1513,8 +1754,10 @@ AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& p
 
     AnalogMapping mapping = {};
     const auto bindings = GetBindings(controller);
-    const auto binding_left_x = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTX);
-    const auto binding_left_y = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTY);
+    const auto binding_left_x =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTX));
+    const auto binding_left_y =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTY));
     if (params.Has("guid2")) {
         const auto identifier = joystick2->GetPadIdentifier();
         PreSetController(identifier);
@@ -1538,8 +1781,10 @@ AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& p
                                     binding_left_y.input.axis.axis,
                                                             left_offset_x, left_offset_y));
     }
-    const auto binding_right_x = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTX);
-    const auto binding_right_y = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTY);
+    const auto binding_right_x =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTX));
+    const auto binding_right_y =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTY));
     const auto identifier = joystick->GetPadIdentifier();
     PreSetController(identifier);
     PreSetAxis(identifier, binding_right_x.input.axis.axis);
@@ -1655,10 +1900,14 @@ bool SDLDriver::IsStickInverted(const Common::ParamPackage& params) {
     const auto& axis_x = params.Get("axis_x", 0);
     const auto& axis_y = params.Get("axis_y", 0);
     const auto bindings = GetBindings(controller);
-    const auto binding_left_x = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTX);
-    const auto binding_right_x = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTX);
-    const auto binding_left_y = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTY);
-    const auto binding_right_y = GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTY);
+    const auto binding_left_x =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTX));
+    const auto binding_right_x =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTX));
+    const auto binding_left_y =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_LEFTY));
+    const auto binding_right_y =
+        InGUIDLayout(joystick->GetGUID(), GetBindingForAxis(bindings, SDL_GAMEPAD_AXIS_RIGHTY));
 
     if (axis_x != binding_left_y.input.axis.axis && axis_x != binding_right_y.input.axis.axis) {
         return false;

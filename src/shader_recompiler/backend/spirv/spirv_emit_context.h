@@ -353,6 +353,7 @@ public:
     u32 rescaling_textures_member_index{};
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
+    u32 mesh_base_member_index{};
     u32 texture_rescaling_index{};
     u32 image_rescaling_index{};
 
@@ -535,7 +536,7 @@ private:
     void DefineStorageBuffers(const Info& info, u32& binding);
     void DefineTextureBuffers(const Info& info, u32& binding);
     void DefineImageBuffers(const Info& info, u32& binding);
-    void DefineTextures(const Info& info, u32& binding, u32& scaling_index,
+    void DefineTextures(const Info& info, u32& binding, u32& separate_binding, u32& scaling_index,
                         const Bindings& bindings);
     void DefineImages(const Info& info, u32& binding, u32& scaling_index,
                       const Bindings& bindings);
@@ -543,7 +544,10 @@ private:
     void DefineWriteStorageCasLoopFunction(const Info& info);
     void DefineGlobalMemoryFunctions(const IR::Program& program);
     void DefineRescalingInput(const Info& info);
-    void DefineRescalingInputPushConstant(const Info& info);
+    bool UsesMeshPushConstants() const noexcept {
+        return runtime_info.mesh_as_compute || runtime_info.mesh_primitive_id_base;
+    }
+    void DefineRescalingInputPushConstant(const Info& info, bool mesh_render_area = false);
     void DefineRescalingInputUniformConstant();
     void DefineRenderArea(const Info& info);
 

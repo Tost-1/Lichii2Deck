@@ -22,6 +22,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "common/scm_rev.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/whats_new_dialog.h"
@@ -275,8 +276,8 @@ WhatsNewDialog::WhatsNewDialog(quint32 build, QDate build_date, bool include_pen
     archive->setObjectName(QStringLiteral("WhatsNewArchive"));
     archive->setText(tr("All releases"));
     connect(archive, &QToolButton::clicked, this, [] {
-        QDesktopServices::openUrl(
-            QUrl(QStringLiteral("https://github.com/zortos293/Lichii/releases")));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/%1/releases")
+                                           .arg(QLatin1String(Common::g_build_auto_update_repo))));
     });
     history->addWidget(archive, 0, 1, Qt::AlignHCenter);
 

@@ -477,6 +477,7 @@ void GpuSplit::Stop() {
     last_unplaced_write = 0;
     last_mapping_change = 0;
     last_noted_write = 0;
+    last_site_write.fill(0);
     write_sets.fill({});
     coarse_sets.fill({});
     semaphore_sets.fill({});
@@ -551,7 +552,7 @@ void GpuSplit::Publish() {
     }
 }
 
-void GpuSplit::Drain(DrainSite site) {
+bool GpuSplit::Drain(DrainSite site) {
     FlushState();
     const bool on_engine = UsesEngine(site);
     const auto reached = [&] {
@@ -560,7 +561,7 @@ void GpuSplit::Drain(DrainSite site) {
     };
     consumed_cache = FrontPosition(std::memory_order_acquire);
     if (reached() && BackQuiet()) {
-        return;
+        return false;
     }
     Publish();
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
@@ -579,7 +580,7 @@ void GpuSplit::Drain(DrainSite site) {
                 }
                 publish_every = 8;
                 Nx2Profile::AddDrain(site, start);
-                return;
+                return true;
             }
             if (!hook_asked) {
                 RequestIdleHook();
@@ -673,12 +674,14 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
         why = AcquireUnsettled::Unknown;
         return std::nullopt;
     }
-    auto& shadow = Tegra::Nx2MirrorShadow::Get();
-    // Mirrored releases into a diverted word change what acquires read there without a note.
-    if (memory.OverlapsSyncpointShim(address, sizeof(u32)) || shadow.Diverts(device_address)) {
-        why = AcquireUnsettled::Elsewhere;
+    if (memory.OverlapsSyncpointShim(address, sizeof(u32))) {
+        why = AcquireUnsettled::Shim;
         return std::nullopt;
     }
+    // A diverted word (Nx2MirrorShadow): the mirrored releases the puller sent after it was
+    // known to divert are noted with their payload, those before it unvalued, and once the back
+    // ran what was sent and it all landed, acquires read the shadow's value below.
+    auto& shadow = Tegra::Nx2MirrorShadow::Get();
     if (!UnnotedReleasesLanded()) {
         why = AcquireUnsettled::Unnoted;
         return std::nullopt;
@@ -696,6 +699,10 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
     // Read after Ran: the back marks the pages its stores wrote before it stores its position.
     if ((queued ? queued->position < others : !Ran(others)) ||
         Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32))) {
+        if (g_acquire_counting && shadow.Diverts(device_address)) {
+            CountWriteBlockers(memory, address, queued ? std::optional{queued->position}
+                                                       : std::nullopt);
+        }
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
@@ -785,6 +792,54 @@ void ForEachDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address, u6
 
 } // Anonymous namespace
 
+void GpuSplit::CountWriteBlockers(const Tegra::MemoryManager& memory, GPUVAddr address,
+                                  std::optional<u64> note_position) const {
+    auto& stats = g_acquire_stats;
+    Count(note_position ? stats.writes_after_note : stats.writes_unnoted);
+    // A write blocks when it was sent after the word's last note, or without one when the back
+    // has yet to run it.
+    const auto blocks = [&](u64 position) {
+        position = (std::min)(position, write_position);
+        return note_position ? position > *note_position : !Ran(position);
+    };
+    std::array<bool, static_cast<size_t>(WriteSite::Count)> blocking{};
+    for (size_t site = 0; site <= static_cast<size_t>(WriteSite::Oversized); ++site) {
+        blocking[site] = blocks(last_site_write[site]);
+    }
+    // A page the back marked GPU-written blocks on its own, whatever was sent after the note.
+    ForEachDeviceRange(memory, address, sizeof(u32), [&](DAddr device, u64) {
+        if (Tegra::Nx2MayBeGpuWritten(device, sizeof(u32))) {
+            blocking[static_cast<size_t>(WriteSite::PageWritten)] = true;
+        }
+    });
+    const auto placed = [&](const WriteSet& set, u64 granule, WriteSite hit, WriteSite evicted) {
+        const u32 tag = static_cast<u32>(granule);
+        const bool found = std::find(set.granules.begin(), set.granules.end(), tag) !=
+                           set.granules.end();
+        blocking[static_cast<size_t>(found ? hit : evicted)] |= blocks(SetTarget(set, granule));
+    };
+    ForEachDeviceRange(memory, address, sizeof(u32), [&](DAddr device, u64) {
+        const u64 fine = device >> WriteGranuleBits;
+        placed(write_sets[WriteSlot(fine)], fine, WriteSite::FineWrites, WriteSite::FineEvicted);
+        const u64 coarse = device >> CoarseGranuleBits;
+        placed(coarse_sets[CoarseSlot(coarse)], coarse, WriteSite::CoarseWrites,
+               WriteSite::CoarseEvicted);
+    });
+    size_t count = 0;
+    for (size_t site = 0; site < blocking.size(); ++site) {
+        if (blocking[site]) {
+            ++count;
+            Count(stats.writes_blocking[site]);
+        }
+    }
+    if (count == 0) {
+        Count(stats.writes_unnamed);
+    } else if (count == 1) {
+        Count(stats.writes_alone[static_cast<size_t>(
+            std::find(blocking.begin(), blocking.end(), true) - blocking.begin())]);
+    }
+}
+
 void GpuSplit::NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) {
     NoteWriteAt(memory, address, size, write_position);
 }
@@ -795,7 +850,7 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
         return;
     }
     if (size > MaxCoarseNotedBytes || address + size < address) {
-        NoteUnplacedWrite();
+        NoteUnplacedWrite(WriteSite::Oversized);
         return;
     }
     if (size > MaxNotedBytes) {
@@ -1059,7 +1114,7 @@ void GpuSplit::FlushStateSlow() {
         // A deferred draw the block may issue writes guest memory through the GPU caches only,
         // as FrontNoteWrites notes a draw: macro DMA reads wait for it (WritesTarget), reads that
         // bypass the caches and the mappings don't.
-        NoteCacheWrite();
+        NoteCacheWrite(WriteSite::DeferredDraw);
     }
     state_breaks = false;
     state_anywhere = false;
@@ -1098,7 +1153,7 @@ void GpuSplit::MultiMethod(Tegra::Engines::EngineInterface* engine, u32 method, 
         amount -= piece;
         methods_pending -= piece;
     }
-    NoteWrites(writes);
+    NoteWrites(writes, 0);
 }
 
 void GpuSplit::DeferFunction(std::function<void()>&& func, Writes writes) {
@@ -1875,7 +1930,14 @@ void GpuSplit::ReportAcquire() {
     const u64 by_queued = take(stats.by_queued);
     const u64 latched = take(stats.latched);
     const u64 drained = take(stats.drained);
+    const u64 drained_polls = take(stats.drained_polls);
+    const u64 drained_quiet = take(stats.drained_quiet);
+    const u64 drained_polls_quiet = take(stats.drained_polls_quiet);
     const u64 drain_operation = take(stats.drain_operation);
+    std::array<u64, static_cast<size_t>(ShadowOutlook::Count)> shadow_outlook{};
+    for (size_t outlook = 0; outlook < shadow_outlook.size(); ++outlook) {
+        shadow_outlook[outlook] = take(stats.shadow_outlook[outlook]);
+    }
     std::array<u64, static_cast<size_t>(AcquireUnsettled::Count)> unsettled{};
     for (size_t why = 0; why < unsettled.size(); ++why) {
         unsettled[why] = take(stats.unsettled[why]);
@@ -1905,7 +1967,8 @@ void GpuSplit::ReportAcquire() {
     LOG_INFO(HW_GPU,
              "Acquires: {} passed without a drain ({} by a queued release), {} resumed by a "
              "latch, {} drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "
-             "work may still change: {} read elsewhere, {} released an unknown value, {} with "
+             "work may still change: {} read from the syncpoint shim, "
+             "{} released an unknown value, {} with "
              "other writes queued, {} with unnoted releases, {} released by a fence yet to "
              "run), {} by the settings, {} unmapped or GPU-written word, {} queued release "
              "unknown or short), {} polls waited "
@@ -1916,6 +1979,33 @@ void GpuSplit::ReportAcquire() {
              unsettled[1], unsettled[2], unsettled[3], unsettled[4], drain_settings, drain_word,
              drain_queued, polls, acquire_polls, list_polls, back_waits, back_sleeps, spin_ms,
              early_publishes, settles);
+    LOG_INFO(HW_GPU,
+             "Acquire drains in 10 s: {} of {} from triggers ({} returned at once, the back "
+             "quiet), {} from polls ({} at once); equal or mask acquires on mirror shadow words, "
+             "by what the checks say: {} met, {} not met, {} unknown value, {} other writes "
+             "queued, {} unnoted releases, {} released by a fence yet to run",
+             drained - drained_polls, drained, drained_quiet - drained_polls_quiet,
+             drained_polls, drained_polls_quiet, shadow_outlook[0], shadow_outlook[1],
+             shadow_outlook[2], shadow_outlook[3], shadow_outlook[4], shadow_outlook[5]);
+    const u64 writes_after_note = take(stats.writes_after_note);
+    const u64 writes_unnoted = take(stats.writes_unnoted);
+    const u64 writes_unnamed = take(stats.writes_unnamed);
+    std::string writers;
+    for (size_t site = 0; site < write_site_names.size(); ++site) {
+        const u64 blocking = take(stats.writes_blocking[site]);
+        const u64 alone = take(stats.writes_alone[site]);
+        if (blocking != 0) {
+            writers += fmt::format("{}{} {} ({} alone)", writers.empty() ? "" : ", ",
+                                   write_site_names[site], blocking, alone);
+        }
+    }
+    if (writes_after_note + writes_unnoted != 0) {
+        LOG_INFO(HW_GPU,
+                 "Shadow word acquires with other writes queued in 10 s: {} after a noted "
+                 "release (writes sent after it), {} without one (writes the back has yet to "
+                 "run); writes that block, by writer: {}; {} blocked by none",
+                 writes_after_note, writes_unnoted, writers, writes_unnamed);
+    }
     LOG_INFO(HW_GPU,
              "GPU thread waits for suspended channels in 10 s: {} in hardware, {} in the OS, {} "
              "ended by a wake, {} by a store to a semaphore word; channels that moved without "
@@ -1976,13 +2066,17 @@ void GpuSplit::ReportAcquire() {
         bases[0], bases[1], bases[2], bases[3] + bases[4], bases[4]);
     const u64 mismatches = take(stats.mismatches);
     const u64 unlanded = take(stats.unlanded);
+    const u64 unlanded_shadow = take(stats.unlanded_shadow);
+    const u64 unlanded_fenced = take(stats.unlanded_fenced);
     const u64 late = take(stats.late);
     if (mismatches != 0 || unlanded != 0 || late != 0) {
         LOG_WARNING(HW_GPU,
                     "Acquire verify: {} passed but not met after a drain, {} met by a "
-                    "queued release not in memory after it, {} polls waited though a drain meets "
-                    "them, in 10 s",
-                    mismatches, unlanded, late);
+                    "queued release not in memory after it ({} equal or mask acquires on mirror "
+                    "shadow words, {} others, of which {} released by a fence), {} polls waited "
+                    "though a drain meets them, in 10 s",
+                    mismatches, unlanded, unlanded_shadow, unlanded - unlanded_shadow,
+                    unlanded_fenced, late);
     }
 }
 
