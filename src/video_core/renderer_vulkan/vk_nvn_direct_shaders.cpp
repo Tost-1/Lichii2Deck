@@ -488,8 +488,11 @@ int NvnDirectShaders::Translate(void* context, const nvn_direct_shader_source* s
 void NvnDirectShaders::Free(void*, nvn_direct_shader* shader) {
     std::free(shader->spirv);
     std::free(shader->descs);
+    std::free(shader->vs_spirv);
     shader->spirv = nullptr;
     shader->descs = nullptr;
+    shader->vs_spirv = nullptr;
+    shader->vs_words = 0;
     shader->spirv_words = 0;
     shader->desc_count = 0;
 }
@@ -542,13 +545,22 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
         runtime_info.convert_depth_mode = source.convert_depth != 0;
     }
     // (not task and mesh programs: their epilogue's markers expect the program's own returns)
+    // (nor pixel shaders: the guard's storage write makes AMD run their depth test late, after shading)
     const bool loop_guard = stage != Shader::Stage::Task && stage != Shader::Stage::Mesh &&
+                            stage != Shader::Stage::Fragment &&
                             !Settings::values.disable_shader_loop_safety_checks &&
                             std::ranges::any_of(program.syntax_list, [](const Shader::IR::AbstractSyntaxNode& node) {
                                 return node.type == Shader::IR::AbstractSyntaxNode::Type::Repeat;
                             });
     if (loop_guard) {
         runtime_info.loop_guard_binding = source.first_binding + NVN_DIRECT_LOOP_GUARD_SLOT;
+    }
+    // The mesh emulation (native mesh draws lose the device on RDNA2): the program as a compute
+    // shader writing its blocks, drawn by EmitMeshEmulationVertex's shader (upstream PR #2369)
+    const bool mesh_fallback = stage == Shader::Stage::Mesh && source.mesh_fallback != 0;
+    if (mesh_fallback) {
+        runtime_info.mesh_as_compute = true;
+        runtime_info.mesh_output_binding = source.first_binding + NVN_DIRECT_MESH_OUT_SLOT;
     }
     Shader::Maxwell::ConvertLegacyToGeneric(program, runtime_info);
     Shader::Backend::Bindings bindings;
@@ -696,6 +708,17 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
         binding = source.first_binding + NVN_DIRECT_LOOP_GUARD_SLOT;
         add({.kind = NVN_DIRECT_DESC_LOOP_GUARD, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1}, 1);
     }
+    std::vector<u32> vs_spirv;
+    if (mesh_fallback) {
+        binding = source.first_binding + NVN_DIRECT_MESH_OUT_SLOT;
+        add({.kind = NVN_DIRECT_DESC_MESH_OUT, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1, .is_written = 1}, 1);
+        vs_spirv = Shader::Backend::SPIRV::EmitMeshEmulationVertex(
+            profile, program.mesh, NVN_DIRECT_MESH_OUT_SLOT, ~0U,
+            runtime_info.convert_depth_mode && !profile.support_native_ndc);
+        shader.mesh_block_words = Shader::Backend::SPIRV::MeshEmulationBlockWords(program.mesh);
+        shader.mesh_group_vertices = program.mesh.max_primitives * program.mesh.PrimitiveVertices();
+        shader.mesh_topology = program.mesh.topology == 0 ? 2 : program.mesh.topology == 1 ? 1 : 0;
+    }
     if (const u32 end = BindingEnd(spirv); end > binding) {
         throw Shader::RuntimeError("The SPIR-V binds up to {}, its descriptors end at {}", end,
                                    binding);
@@ -709,6 +732,14 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
     }
     std::memcpy(shader.spirv, spirv.data(), spirv.size() * sizeof(u32));
     shader.spirv_words = spirv.size();
+    if (!vs_spirv.empty()) {
+        shader.vs_spirv = static_cast<u32*>(std::malloc(vs_spirv.size() * sizeof(u32)));
+        if (!shader.vs_spirv) {
+            throw Shader::RuntimeError("Out of memory");
+        }
+        std::memcpy(shader.vs_spirv, vs_spirv.data(), vs_spirv.size() * sizeof(u32));
+        shader.vs_words = vs_spirv.size();
+    }
     std::memcpy(shader.descs, descs.data(), descs.size() * sizeof(nvn_direct_shader_desc));
     shader.desc_count = static_cast<u32>(descs.size());
     shader.local[0] = program.workgroup_size[0];
