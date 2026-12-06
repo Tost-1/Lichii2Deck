@@ -66,6 +66,10 @@ typedef struct nvn_direct_shader_source {
     int (*read_memory)(void* context, uint64_t address, void* out, size_t size);
     /// The texture a handle names: its NVN target and VkFormat; 0 = no texture
     int (*texture_info)(void* context, uint32_t handle, uint32_t* nvn_target, int32_t* vk_format);
+    /// Fritchii, mesh: emit the program as a compute shader writing the mesh emulation's blocks
+    /// (Shader::Backend::SPIRV::MeshEmulationBlockWords) to its NVN_DIRECT_DESC_MESH_OUT buffer,
+    /// and the vertex shader that draws them (nvn_direct_shader::vs_spirv)
+    uint32_t mesh_fallback;
 } nvn_direct_shader_source;
 
 #define NVN_DIRECT_NVN2_CONTROL_SIZE 0xd8
@@ -80,6 +84,7 @@ enum {
     NVN_DIRECT_DESC_TEXTURE,
     NVN_DIRECT_DESC_IMAGE,
     NVN_DIRECT_DESC_LOOP_GUARD,     ///< storage buffer whose first word a loop's safety check sets when it ends a loop (at first_binding + NVN_DIRECT_LOOP_GUARD_SLOT)
+    NVN_DIRECT_DESC_MESH_OUT,       ///< Fritchii: the mesh emulation's output buffer (at first_binding + NVN_DIRECT_MESH_OUT_SLOT)
 };
 #define NVN_DIRECT_LOOP_GUARD_SLOT 62
 /// The texture and sampler pools a texture with the pool flag is read from, by the texture and sampler
@@ -99,6 +104,7 @@ enum {
     NVN_DIRECT_UNSUPPORTED_ARRAY,          ///< an array of constant buffers, images or image buffers
     NVN_DIRECT_UNSUPPORTED_BYTE_ADDRESSED, ///< an image addressed in bytes
 };
+#define NVN_DIRECT_MESH_OUT_SLOT 63
 typedef struct nvn_direct_shader_desc {
     uint8_t kind;              ///< NVN_DIRECT_DESC_*
     uint8_t vk_type;           ///< VkDescriptorType
@@ -131,6 +137,12 @@ typedef struct nvn_direct_shader {
     uint32_t per_primitive_outputs; ///< mesh: generic outputs written per primitive
     uint32_t ssbo_align;       ///< storage buffers are bound at their address rounded down to this
     uint32_t uses_render_area; ///< graphics: reads the render area (NVN_DIRECT_RENDER_AREA_OFFSET)
+    /// Fritchii, mesh_fallback: the vertex shader drawing the blocks (its output buffer at the
+    /// vertex range's NVN_DIRECT_MESH_OUT_SLOT), a block's words, the vertices a workgroup draws
+    /// and their topology (0 triangles, 1 lines, 2 points)
+    uint32_t* vs_spirv;
+    size_t vs_words;
+    uint32_t mesh_block_words, mesh_group_vertices, mesh_topology;
     char error[256];           ///< why it was not translated
 } nvn_direct_shader;
 

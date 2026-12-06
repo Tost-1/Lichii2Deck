@@ -70,6 +70,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             case DMSH_VK_KIND_DRVCB: r.what = VKA_R_DRV; r.bank = (int16_t)reg; break;
             case VKA_KIND_NVN2_CS_C0: r.what = VKA_R_DRV; r.bank = VKA_BANK_NVN2_CS_C0; break;
             case VKA_KIND_LOOP_GUARD: r.what = VKA_R_LOOP_GUARD; break;
+            case VKA_KIND_MESH_OUT: r.what = VKA_R_MESH_OUT; break;
             case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR: {
                 const vka_range *u = noslot || reg >= 16 ? NULL : b->kind == DMSH_VK_KIND_SBUF ? &s->ssbo[st][reg] : &s->ubo[st][reg];
                 if (u && u->addr) { r.what = VKA_R_BUF; r.addr = u->addr; r.size = u->size; }

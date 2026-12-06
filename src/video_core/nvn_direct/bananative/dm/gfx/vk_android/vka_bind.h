@@ -42,6 +42,7 @@ enum {
     VKA_R_GMEM_LOG,   // that memory's write log, cleared per draw or dispatch
     VKA_R_SHARED_SPILL,   // a compute program's shared memory past the device's limit (DMSH_VK_KIND_SHARED_SPILL): size = bytes of one workgroup's slice
     VKA_R_LOOP_GUARD,     // Lichii: the shader's loop guard word (VKA_KIND_LOOP_GUARD)
+    VKA_R_MESH_OUT,       // Fritchii: the mesh emulation's output buffer of the draw (VKA_KIND_MESH_OUT)
 };
 typedef struct {
     uint8_t what, desc, flags, dim;    // VKA_R_*, VkDescriptorType, DMSH_VK_BF_*, DMSH_VK_DIM_*
@@ -72,6 +73,8 @@ typedef int (*vka_read_fn)(void *ctx, uint64_t addr, void *out, size_t n);
 #define VKA_KIND_IMG_POOL 71
 // Lichii: a texel buffer whose handle is in uniform slot reg at byte off (as TEX_UBO for textures)
 #define VKA_KIND_TBUF_UBO 72
+// Fritchii: the mesh emulation's output buffer (nvn_recompile.c vka_rc_mesh_fb): a VKA_R_MESH_OUT the draw binds (vka_draw.c g_mesh_out)
+#define VKA_KIND_MESH_OUT 73
 
 #define VKA_WALK_REFUSE (-1)
 // Walks one stage's binding records (e->bind_count of them from b) for NVN stage nvn_stage. Writes at most max results to out and returns their count, or VKA_WALK_REFUSE with

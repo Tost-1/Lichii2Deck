@@ -369,6 +369,7 @@ static int rc_bind(const nvn_direct_shader_desc* s, int st, const cs_layout* l, 
         NO("binding %u: a handle at c%u + %#x", s->binding, s->cbuf_index, s->cbuf_offset);
     }
     case NVN_DIRECT_DESC_LOOP_GUARD: b->kind = VKA_KIND_LOOP_GUARD; b->flags |= DMSH_VK_BF_RW; return 1;
+    case NVN_DIRECT_DESC_MESH_OUT: b->kind = VKA_KIND_MESH_OUT; b->flags |= DMSH_VK_BF_RW; return 1;
     case NVN_DIRECT_DESC_IMAGE: case NVN_DIRECT_DESC_IMAGE_BUFFER: {
         b->dim = dim_of(s);
         if (s->pool) {   // the image pool by the handle the shader computes: set 1, which the dispatch binds for it (vka_draw.c any_pool)
@@ -429,6 +430,7 @@ static int rc_vks(int st) { return vka_vk_stage(st); }
 static unsigned rc_first_binding(int vks) { int r = vks == DMSH_VK_STAGE_CS || vks == DMSH_VK_STAGE_MS ? DMSH_VK_STAGE_VS : vks == DMSH_VK_STAGE_TS ? DMSH_VK_STAGE_TCS : vks; return (unsigned)r * DMSH_VK_STAGE_BINDINGS; }
 // A stage translated with draw d's state: 1 with *o filled (given back with vka_shader_translated_free), *vin_types the vertex inputs' types
 // it was made for (DMSH_VK_TYPE_* by location); gl_depth: the depth mode it is made for; else 0 and why
+static _Thread_local int t_mesh_fb;   // Fritchii: rc_translate emits a mesh program for the mesh emulation (vka_rc_mesh_fb)
 static int rc_translate(uint64_t data, const uint8_t* code, uint32_t ncode, const rc_control* control, const vka_dstate* d, uint32_t prim_inputs, int gl_depth, nvn_direct_shader* o, uint64_t* vin_types, char* why, size_t whyn) {
     int st = (int)control->stage;
     *vin_types = 0;
@@ -440,7 +442,7 @@ static int rc_translate(uint64_t data, const uint8_t* code, uint32_t ncode, cons
                                     .first_binding = rc_first_binding(rc_vks(st)), .convert_depth = gl_depth, .per_primitive_inputs = st == 1 ? prim_inputs : 0,
                                     .input_topology = st == 2 && prim_inputs ? prim_inputs - 1 : 0, .context = x,
                                     .read_cbuf = rc_cbuf, .read_memory = data ? rc_read : rc_archive_read,
-                                    .texture_info = data ? rc_texture : rc_archive_texture};
+                                    .texture_info = data ? rc_texture : rc_archive_texture, .mesh_fallback = st == 7 && t_mesh_fb};
     if (st == 0 && d) {   // vertex inputs typed as the draw's attributes (the integer formats' classes): vka_draw.c then binds them retyping none
         *vin_types = d->vin_types;
         for (int loc = 0; loc < 32; loc++) src.vertex_input_types[loc] = (d->vin_types >> (2 * loc)) & 3;
@@ -886,7 +888,7 @@ static void rc_map_free(rc_map* m, int values) {
 void vka_rc_destroy(void) {
     for (size_t i = 0; i < g_nlibs; i++) { free((void*)g_libs[i]->base); free(g_libs[i]); }
     free(g_libs);
-    rc_map_free(&g_sh, 1); rc_map_free(&g_ctl, 1); rc_map_free(&g_disk, 1); rc_map_free(&g_spec_done, 0);
+    rc_map_free(&g_sh, 1); rc_map_free(&g_ctl, 1); rc_map_free(&g_disk, 1); rc_map_free(&g_spec_done, 0); rc_map_free(&g_fb, 1);
     for (size_t i = 0; i < g_spec_n; i++) free(g_spec[i].code);
     free(g_guards); free(g_spec); free(g_spec_pend);
     if (g_disk_f) fclose(g_disk_f);
@@ -894,3 +896,57 @@ void vka_rc_destroy(void) {
 
 // Shaders made in this run, and of them the ones an earlier run kept (the rest were translated now: new to this run's DM_TEMP)
 void vka_rc_counts(unsigned* made, unsigned* kept) { *made = g_made; *kept = g_cached; }
+
+// ---------- Fritchii: the mesh emulation (upstream PR #2369) ----------
+// AMD's RDNA2 GPUs lose the device on native mesh draws (Lichii #1934, #1937), and Lichii turns native mesh shaders off there. A mesh program without a task program
+// is drawn as Lichii's GPU emulation does on those GPUs: the program translated as a compute shader that writes each workgroup's vertices and primitives to a buffer
+// (MeshEmulationBlockWords), and a vertex shader that draws them (EmitMeshEmulationVertex), vka_draw.c mesh_fb_*. Translated in each run (not kept in vk_recompiled.bin)
+static rc_map g_fb;   // slot -> vka_mesh_fb
+static vka_shader* fb_shader(uint64_t key, int vks, int st, nvn_direct_shader* o, const rc_control* control, const uint8_t* c1, uint32_t c1_len, char* why, size_t whyn) {
+    dmsh_vk_bind* b = rc_binds(o, st, control, why, whyn);
+    if (!b || *why) { free(b); return NULL; }
+    char err[200] = "";
+    vka_shlib* L = rc_lib(key, vks, o->uses_render_area ? VKA_F_RENDER_AREA : 0, o, b, o->desc_count, c1_len ? c1 : NULL, c1_len, 0, err, sizeof err);
+    free(b);
+    if (!L) { snprintf(why, whyn, "%s", err); return NULL; }
+    pthread_mutex_lock(&g_mu);
+    if (g_nlibs == g_libs_cap) { size_t nc = g_libs_cap ? 2 * g_libs_cap : 1024; vka_shlib** n = realloc(g_libs, nc * sizeof *n); if (n) { g_libs = n; g_libs_cap = nc; } }
+    if (g_nlibs < g_libs_cap) g_libs[g_nlibs++] = L;
+    pthread_mutex_unlock(&g_mu);
+    vka_shader* sh = vka_shader_make(L, key);
+    if (sh) sh->nvn2_control = nvn2_control(control->bytes) ? control->bytes : NULL;
+    return sh;
+}
+const vka_mesh_fb* vka_rc_mesh_fb(const prog_t* p, unsigned i, uint64_t key, int gl_depth) {
+    const rc_control* control = rc_control_of(key);
+    if (!control || control->stage != 7) return NULL;
+    const uint64_t slot = rc_key(rc_translation_slot(key, 0, 7, gl_depth, 0) ^ 0x6d65736866616c6cull);
+    pthread_mutex_lock(&g_mu); rc_ent* e = rc_find(&g_fb, slot); vka_mesh_fb* f = e ? e->val : NULL; pthread_mutex_unlock(&g_mu);
+    if (f) return f->cs && f->vs ? f : NULL;
+    pthread_mutex_lock(&g_make_mu);
+    pthread_mutex_lock(&g_mu); e = rc_find(&g_fb, slot); f = e ? e->val : NULL; pthread_mutex_unlock(&g_mu);
+    if (!f && (f = calloc(1, sizeof *f))) {
+        nvn_direct_shader o; uint64_t vin = 0; char why[300] = "";
+        uint32_t ncode = 0, a, c1e; rc_c1_range(control, &a, &c1e);
+        const uint64_t data = p->sd[i].data;
+        uint8_t* code = rc_copy_code(data, control, &ncode);
+        const uint8_t* c1 = code && a < c1e && c1e <= ncode ? code + a : NULL; const uint32_t c1_len = c1 ? c1e - a : 0;
+        t_mesh_fb = 1; const int ok = rc_translate(data, code, ncode, control, t_draw, 0, gl_depth, &o, &vin, why, sizeof why); t_mesh_fb = 0;
+        if (ok && (!o.vs_spirv || !o.mesh_block_words || !o.mesh_group_vertices)) snprintf(why, sizeof why, "no emulation output");
+        if (ok && !*why) {
+            f->cs = fb_shader(key ^ 0x63736d65736866ull, DMSH_VK_STAGE_CS, 7, &o, control, c1, c1_len, why, sizeof why);
+            nvn_direct_shader_desc out = {.kind = NVN_DIRECT_DESC_MESH_OUT, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_OUT_SLOT, .count = 1};
+            nvn_direct_shader vo; memset(&vo, 0, sizeof vo);
+            vo.spirv = o.vs_spirv; vo.spirv_words = o.vs_words; vo.descs = &out; vo.desc_count = 1; vo.ssbo_align = o.ssbo_align;
+            if (f->cs && !*why) f->vs = fb_shader(key ^ 0x76736d65736866ull, DMSH_VK_STAGE_VS, 0, &vo, control, NULL, 0, why, sizeof why);
+            f->block_words = o.mesh_block_words; f->group_vertices = o.mesh_group_vertices; f->topology = o.mesh_topology;
+        }
+        if (ok) vka_shader_translated_free(&o);
+        free(code);
+        if (!f->cs || !f->vs) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32) VRED("mesh emulation of %016llx not made: %s; drawn natively", (unsigned long long)key, *why ? why : "refused"); }
+        else { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32) VLOG("mesh emulation of %016llx: %u words a workgroup, %u vertices a workgroup (topology %u)", (unsigned long long)key, f->block_words, f->group_vertices, f->topology); }
+        pthread_mutex_lock(&g_mu); rc_put(&g_fb, slot, f); pthread_mutex_unlock(&g_mu);
+    }
+    pthread_mutex_unlock(&g_make_mu);
+    return f && f->cs && f->vs ? f : NULL;
+}
