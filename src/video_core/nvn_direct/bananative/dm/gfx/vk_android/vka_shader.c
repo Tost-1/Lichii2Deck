@@ -81,6 +81,12 @@ static const char *refusal(const vka_shlib *L, const dmsh_vk_entry *e) {
     for (unsigned i = 0; i < e->bind_count; i++) if (b[i].kind == DMSH_VK_KIND_UNKNOWN) return "a binding the build could not place";
     return NULL;
 }
+// Lichii: a task or mesh shader (or a pixel shader of their per-primitive outputs) on a device without native mesh shaders, with the mesh emulation on
+// (DM_VK_MESH_FB): made without a module, so that its draws reach the emulation (vka_draw.c), which translates the program again as compute (nvn_recompile.c
+// vka_rc_mesh_fb). Refused here, those draws were skipped before the emulation saw them
+static int mesh_emulated(const dmsh_vk_entry *e) {
+    return !V.mesh && (e->stage == DMSH_VK_STAGE_TS || e->stage == DMSH_VK_STAGE_MS || (e->flags & DMSH_VK_F_MESH_PRIM)) && VKA_ENV("DM_VK_MESH_FB", 1);
+}
 // Lichii: a pixel shader's set-0 resources in their own set (VKA_SET_FS), in every module made of it
 static void fs_set(const dmsh_vk_entry *e, uint32_t *w, size_t nb) { if (e->stage == DMSH_VK_STAGE_FS) vka_spv_set_remap(w, nb / 4, DMSH_VK_SET_DRAW, VKA_SET_FS); }
 static _Thread_local size_t t_last_bytes;   // the SPIR-V size of this thread's last spv_module
@@ -104,6 +110,7 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
 }
 VkShaderModule vka_shader_module(vka_shader *s, int variant) {
     if (variant < 0 || variant > 3) return VK_NULL_HANDLE;
+    if (s->emu) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: a module asked for a shader only the mesh emulation draws: none", (unsigned long long)s->key); return VK_NULL_HANDLE; }
     if (s->mods[variant]) return s->mods[variant];
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant);
     if (!m) return VK_NULL_HANDLE;
@@ -203,6 +210,7 @@ VkShaderModule vka_shader_defout_module(vka_shader *s, uint32_t mask) {
 }
 // The base pixel module with the float outputs of umask / smask retyped for integer attachments (vka_spvpatch.c vka_spv_fout_retype): made once per pair of masks, as the vertex ones
 VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t smask) {
+    if (s->emu) return vka_shader_module(s, DMSH_VK_MOD_BASE);   // (none: logged there)
     pthread_mutex_lock(&g_mu);
     for (struct vka_vinmod *v = s->fout; v; v = v->next) if (v->u == umask && v->s == smask) { VkShaderModule m = v->mod; pthread_mutex_unlock(&g_mu); return m; }
     pthread_mutex_unlock(&g_mu);
@@ -263,16 +271,18 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
     if (!e) why = "not in the shader library";
     else {
         s->e = e; s->b = vka_shlib_binds(L, e);
-        why = refusal(L, e);
-        const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
-        if (!why && !m) why = "no base module";
+        s->emu = (uint8_t)mesh_emulated(e);
+        why = s->emu ? NULL : refusal(L, e);
+        const dmsh_vk_module *m = why || s->emu ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
+        if (!why && !m && !s->emu) why = "no base module";
+        if (s->emu) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 64) VLOG("shader %016llx (%s): no native mesh shaders, made without a module for the mesh emulation", (unsigned long long)key, stage_name(e->stage)); }
         if (m) { s->mods[DMSH_VK_MOD_BASE] = spv_module(L, e, m, key, &why, err, sizeof err); s->base_words = (uint32_t)(t_last_bytes / 4); }
         if (!why && e->stage == DMSH_VK_STAGE_GS && VKA_ENV("DM_VK_GS_CLAIM", 1)) {   // memory writes: made once per primitive (vka_spv_gs_claim)
             char e2[256] = ""; s->gs_fx = gs_words(s, NULL, NULL, e2, sizeof e2);
             if (s->gs_fx < 0) VRED("geometry shader %016llx: memory writes not put under a claim (%s): drawn as it is, its writes repeated by the device's runs of each primitive", (unsigned long long)key, e2);
             else if (s->gs_fx) VLOG("geometry shader %016llx: %d memory writes, made by one run per primitive (a claim word per primitive at set 0 binding %d)", (unsigned long long)key, s->gs_fx, VKA_GS_CLAIM_BINDING);
         }
-        if (!why && e->c1_len) {   // the c1 bytes: a uniform buffer of their own, made once
+        if (!why && !s->emu && e->c1_len) {   // the c1 bytes: a uniform buffer of their own, made once
             if (vka_static(e->c1_len, V.ub_align, &s->c1)) { memcpy(s->c1.ptr, vka_shlib_c1(L, e), e->c1_len); s->c1_len = e->c1_len; }
             else why = "no static memory for its c1 bytes";
         }

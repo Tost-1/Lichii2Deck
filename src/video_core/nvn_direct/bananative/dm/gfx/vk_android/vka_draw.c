@@ -1565,11 +1565,24 @@ static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline p
 static struct { const vka_mesh_fb *fb; uint32_t groups; VkDeviceSize args; } g_fbd;   // the draw in progress (vka_draw)
 static VkDeviceSize g_mo_peak, g_mo_req_max, g_mo_full, g_mo_sub, g_mo_waits; static unsigned g_mo_subs;
 uint64_t vka_slot_fence(unsigned slot);   // vka_exec.c: the fence of the slot's last submission (0: the one being recorded)
+enum { MESH_FB_NR = 12 };
+static const char *g_fb_rs[MESH_FB_NR]; static uint64_t g_fb_rn[MESH_FB_NR];   // Lichii: the mesh draws the emulation did not take, by why (static strings)
+static void fb_not(const char *why) {
+    int i = 0; while (i < MESH_FB_NR && g_fb_rs[i] && strcmp(g_fb_rs[i], why)) i++;
+    if (i < MESH_FB_NR) { g_fb_rs[i] = why; g_fb_rn[i]++; }
+}
 void vka_mesh_fb_sub_begin(unsigned slot) {
     if (g_mo_sub > g_mo_peak) g_mo_peak = g_mo_sub;
     g_mo_sub = 0; g_mseg[slot % NSLOT].n = 0;   // (its last submission is done: vka_exec.c waits for its fence before reusing the slot)
-    if (++g_mo_subs % 600 == 0) { VLOG("mesh emulation: %llu draws emulated, %llu native; output peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring",
-                                       (unsigned long long)g_fb_draws, (unsigned long long)g_fb_native, g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits); g_mo_peak = 0; }
+    if (++g_mo_subs % 600 == 0) {
+        char rs[384]; size_t o = 0; rs[0] = 0;
+        for (int i = 0; i < MESH_FB_NR && g_fb_rs[i] && o < sizeof rs - 48; i++) o += (size_t)snprintf(rs + o, sizeof rs - o, "%s%s %llu", i ? ", " : " (", g_fb_rs[i], (unsigned long long)g_fb_rn[i]);
+        if (o && o < sizeof rs - 1) { rs[o++] = ')'; rs[o] = 0; }
+        VLOG("mesh emulation: %llu draws emulated, %llu %s%s; output ring %llu MiB (%s), peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring",
+             (unsigned long long)g_fb_draws, (unsigned long long)g_fb_native, V.mesh ? "native" : "not emulated (skipped)", rs, (unsigned long long)(mesh_fb_cap() >> 20),
+             g_mr.buf ? "made" : g_mr.failed ? "could not be made" : "not made yet", g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits);
+        g_mo_peak = 0;
+    }
 }
 static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
     const VkDeviceSize cap = mesh_fb_cap();
@@ -1656,7 +1669,7 @@ static int mesh_fb_compute(const vka_dstate *d, const vka_mesh_fb *fb, const p_d
                                      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]}};
         vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.pipe);
         if (V.push_desc) vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.layout, 0, 2, w);
-        else { VkDescriptorSet st = set_alloc(g_margs.dsl); if (!st) { g_cb = part; return 0; }
+        else { VkDescriptorSet st = set_alloc(g_margs.dsl); if (!st) { g_cb = part; g_fb_why = "descriptors not bound"; return 0; }
                w[0].dstSet = w[1].dstSet = st; vk.vkUpdateDescriptorSets(V.dev, 2, w, 0, NULL); vk.vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.layout, 0, 1, &st, 0, NULL); }
         const uint32_t pc[3] = {(uint32_t)((ro - rbase) / 4), fb->group_vertices, maxg};
         vk.vkCmdPushConstants(g_cb, g_margs.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
@@ -1733,7 +1746,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
             if (!no && !fb) no = "no emulation made";
             if (!no && !mesh_fb_compute(d, fb, dw)) no = g_fb_why;
             if (!no) { sh[0] = fb->vs; sh[6] = sh[7] = NULL; mesh = 0; g_fb_draws++; }
-            else { g_fb_native++; static uint64_t seen[64]; static int ns; int k2 = 0; for (; k2 < ns && seen[k2] != sh[7]->key; k2++) {}
+            else { g_fb_native++; fb_not(no); static uint64_t seen[64]; static int ns; int k2 = 0; for (; k2 < ns && seen[k2] != sh[7]->key; k2++) {}
                    if (k2 == ns && ns < 64) { seen[ns++] = sh[7]->key; VRED("mesh draw of %016llx %s: %s", (unsigned long long)sh[7]->key, V.mesh ? "drawn natively" : "not emulated", no); } }
         }
         // After the emulation: only a draw left native needs the device's mesh shaders and their indirect entry points

@@ -433,6 +433,7 @@ typedef struct vka_shader {
     uint8_t scale_tex_bit, scale_tex_bits;   // (nvn_direct.h nvn_direct_scale_texture_bit; scale_tex_bits 0: no textures)
     uint8_t gs_in;                      // Lichii: a recompiled geometry shader's input primitive (nvn_recompile.c vka_rc_gs_input), 0 for the other stages
     uint32_t base_words;                // Lichii: the base module's SPIR-V words (cs_create: oversized compute programs)
+    uint8_t emu;                        // Lichii: a task / mesh shader (or a pixel shader of their per-primitive outputs) without native mesh shaders: no module, drawn by the mesh emulation only
 } vka_shader;
 // by NVN stage; bad: stages whose shader is refused (bit = NVN stage) or VKA_BAD_MISSING (their draws are skipped). Lichii: depth, recompiled shaders' depth mode
 // (1 + gl_depth: the pre-rasterization stages are translated for one, vka_rc_shader; 0: any)
