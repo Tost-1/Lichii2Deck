@@ -41,8 +41,8 @@ done
 
 # A worktree's .git points into the main repository's git dir: mount that at its own path.
 gitdir=$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd)
-# Lowest CPU and IO priority: the build machine also runs services that must stay responsive.
-nice -n 19 ionice -c 3 "$engine" run --rm --userns=keep-id \
+# No nice or ionice: the CPU is shared by cgroup weight with the other services, so they keep their share.
+"$engine" run --rm --userns=keep-id \
   -v "$root:/src" -v "$gitdir:$gitdir" -v "$cache/build:/build" \
   -v "$cache/ccache:/ccache" -v "$cache/cpm:/cpm" \
   -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=20G -e CPM_SOURCE_CACHE=/cpm \
