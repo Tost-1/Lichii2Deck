@@ -13,6 +13,8 @@ tag=$1
 out=$2
 cd /src
 # Its own tree: the compiler differs from the earlier GCC build's, whose CMake cache must not be reused.
+# build.sh puts the checkout's own tree here: the path is in every compile command, so a tree under
+# any other name would miss ccache for every file.
 build=/build/deck-pgo
 
 profile=eglantine.profdata
