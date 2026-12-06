@@ -38,3 +38,7 @@ extern "C" void dm_log(const char* file, int line, const char* func, const char*
     Common::Log::FmtLogMessage(Common::Log::Class::Render_NvnDirect, level, file,
                                static_cast<unsigned>(line), func, "{}", message);
 }
+
+// The replay's stall attribution hook (upstream PR #2369, Fritchii's hitch line); Lichii has no
+// hitch logger, so it is a no-op
+extern "C" void fritchii_hitch_add(int, unsigned long long) {}
