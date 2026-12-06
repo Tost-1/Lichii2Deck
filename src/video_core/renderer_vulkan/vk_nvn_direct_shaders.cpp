@@ -272,6 +272,9 @@ private:
             start_address = sizeof(sph);
             workgroup_size = {Read32(control, 0x58), Read32(control, 0x5c), Read32(control, 0x60)};
             shared_memory_size = Read32(control, 0x64);
+            // Its local memory, as the precompile reads it (warm_records.cpp ReadComputeControl).
+            // Left at 0, every access past the dropped constant ones used an undefined array.
+            local_memory_size = Read32(control, 0x68);
         } else {
             local_memory_size = static_cast<u32>(sph.LocalMemorySize()) +
                                 sph.common3.shader_local_memory_crs_size;

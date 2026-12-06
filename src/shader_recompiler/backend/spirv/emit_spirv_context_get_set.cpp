@@ -683,13 +683,23 @@ Id EmitRenderArea(EmitContext& ctx) {
     }
 }
 
+// A program with no local memory has no array to address (DefineLocalMemory): every access is
+// out of bounds, so loads read 0 and stores are dropped, as constant offsets are in translation.
 Id EmitLoadLocal(EmitContext& ctx, Id word_offset) {
+    if (!Sirit::ValidId(ctx.local_memory)) {
+        LOG_ERROR(Shader_SPIRV, "Local memory load in a program without local memory, read as 0");
+        return ctx.u32_zero_value;
+    }
     const Id pointer{
         ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};
     return ctx.OpLoad(ctx.U32[1], pointer);
 }
 
 void EmitWriteLocal(EmitContext& ctx, Id word_offset, Id value) {
+    if (!Sirit::ValidId(ctx.local_memory)) {
+        LOG_ERROR(Shader_SPIRV, "Local memory store in a program without local memory, dropped");
+        return;
+    }
     const Id pointer{
         ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};
     ctx.OpStore(pointer, value);
