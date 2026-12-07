@@ -51,6 +51,12 @@ constexpr VkDeviceSize MAX_STREAM_BUFFER_SIZE = 128_MiB;
 constexpr VkDeviceSize STREAM_BUFFER_TAIL = 64_KiB;
 
 size_t GetStreamBufferSize(const Device& device) {
+    if (device.IsNvnDirect()) {
+        // NVN2 direct mode replays the game's commands itself and this renderer's stream buffer
+        // sits idle (128 MiB on the Steam Deck). A small one: requests that do not fit it take
+        // staging buffers, as they do when the ring is full.
+        return 4_MiB;
+    }
     if (!device.HasDebuggingToolAttached()) {
         if (device.IsIntegrated()) {
             // An integrated GPU's device-local host-visible heap can be no bigger than the stream
