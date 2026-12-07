@@ -2099,7 +2099,7 @@ enum { COMPACT_MB = 256 };
 static int compact_cmp(const void *a, const void *b) { double x = vka_imem_block_use((*(vka_img *const *)a)->m.blk), y = vka_imem_block_use((*(vka_img *const *)b)->m.blk); return x < y ? -1 : x > y; }
 static void blocks_compact(void) {
     uint64_t total, waste = vka_imem_block_free(&total);
-    if (waste < (uint64_t)COMPACT_MB << 20 || waste * 4 < total) return;
+    if (waste < (uint64_t)COMPACT_MB << 20 || (waste * 4 < total && !vka_mem_tight())) return;   // (Lichii: while tight from COMPACT_MB alone: 543 MiB free in 4288 MiB of blocks never compacted)
     pthread_mutex_lock(&g_tmu);
     vka_img **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nc = 0;
     for (int i = 0; c && i < g_nlive; i++) { vka_img *im = g_live[i];
@@ -2108,6 +2108,7 @@ static void blocks_compact(void) {
     qsort(c, (size_t)nc, sizeof *c, compact_cmp);
     uint64_t freed = 0; int n = 0;
     for (int k = 0; k < nc && freed < waste / 2; k++) { vka_img *im = c[k]; uint64_t bytes = im->bytes; int refs = im->refs;
+        redirty_ids(im);   // (Lichii: the pool slots that name it are written again, null until their next use, as the budget does: not left on its destroyed views)
         for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { map_del(g_map[i].serial); refs--; unref_locked(im); }
         freed += bytes; n++; }
     free(c);
