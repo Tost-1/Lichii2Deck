@@ -1639,6 +1639,10 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     return 1;
 }
 static uint64_t g_ev_gone[4096], g_ev_n, g_ev_b, g_ev_remade_n, g_ev_remade_b;   // Lichii: serials the budget let go of (hashed), and how many came back (the memory line)
+// Lichii (diagnostic): serials the game finalized (mtl_tex_release, hashed), and images made for one afterwards ([1]: for a pool-reading shader, [0]: another use) and their
+// MiB (the memory line). mtl_tex_release does not clear the registered texture ID, so a pool ID still pending at the finalize gets an image nothing releases again
+enum { RELN = 16384 };
+static uint64_t g_rel[RELN], g_rel_n[2], g_rel_b;
 vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (!t || !t->serial || !vka_ok()) return NULL;
     pthread_mutex_lock(&g_tmu);
@@ -1687,6 +1691,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (im && g_rt_gone[t->serial % 4096] == t->serial) { im->remade = 1; im->remade_after = g_tick - g_rt_gone_tick[t->serial % 4096]; im->remade_idle = g_rt_gone_idle[t->serial % 4096]; g_rt_gone[t->serial % 4096] = 0; }
     map_put(t->serial, im);
     if (made) { sb_frame(); g_sb_made++; g_sb_bytes += t->L.size; }
+    if (made && g_rel[t->serial % RELN] == t->serial) { g_rel_n[g_defer == 2]++; g_rel_b += im->bytes; }
     pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
     if (throttle) vka_up_throttle();
     if (made) atomic_fetch_add_explicit(&g_sb_ns, now_ns() - sb0, memory_order_relaxed);
@@ -2048,17 +2053,17 @@ void vka_tex_budget(void) {
         pthread_mutex_lock(&g_tmu);
         const uint64_t evn = g_ev_n, evb = g_ev_b, ern = g_ev_remade_n, erb = g_ev_remade_b, trn = g_trim_n, trb = g_trim_b, w0 = g_bc3_why[0], w1 = g_bc3_why[1], w2 = g_bc3_why[2], w3 = g_bc3_why[3], w4 = g_bc3_why[4];
         const uint64_t sbh = g_sb_held; const int tlh = g_tl_held;
-        uint64_t tw[6]; memcpy(tw, g_trim_why, sizeof tw);
+        uint64_t tw[6]; memcpy(tw, g_trim_why, sizeof tw); const uint64_t rn0 = g_rel_n[0], rn1 = g_rel_n[1], rb = g_rel_b;
         pthread_mutex_unlock(&g_tmu);
         pthread_mutex_lock(&g_pfmu); const uint64_t pfn = g_pf_n; pthread_mutex_unlock(&g_pfmu);
         VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made), kept it: content not "
              "from storage %llu, one level %llu, multisampled / no pool / sparse %llu, target %llu, linear / compressible / sparse flags %llu, under the size %llu; ASTC kept BC3 for alpha %llu, "
              "over 64 MiB %llu, no pool %llu, unmapped pages %llu, empty storage %llu; spare image blocks %.0f MiB; mesh emulation ring %.0f MiB; streaming budget: textures held back %llu times, "
-             "%d pool IDs held now, %llu storage read-aheads", pr, tight ? ", tight" : "", ps,
+             "%d pool IDs held now, %llu storage read-aheads; images made for finalized textures %llu for pool-reading shaders, %llu otherwise (%.0f MiB)", pr, tight ? ", tight" : "", ps,
              (unsigned long long)evn, evb / 1048576.0, (unsigned long long)ern, erb / 1048576.0, (unsigned long long)trn, trb / 1048576.0, (unsigned long long)tw[0], (unsigned long long)tw[1],
              (unsigned long long)tw[2], (unsigned long long)tw[3], (unsigned long long)tw[4], (unsigned long long)tw[5], (unsigned long long)w0, (unsigned long long)w1,
              (unsigned long long)w2, (unsigned long long)w3, (unsigned long long)w4, vka_imem_spare_bytes() / 1048576.0, vka_mesh_ring_bytes() / 1048576.0, (unsigned long long)sbh, tlh,
-             (unsigned long long)pfn);
+             (unsigned long long)pfn, (unsigned long long)rn1, (unsigned long long)rn0, rb / 1048576.0);
     }
     // Lichii: while memory is tight, every 16 ticks a wide pass: images in shared blocks too (their room goes to the next images instead of new blocks, and blocks_compact
     // gives back the blocks that empty), idle EDEN_NX2_NVN_IDLE_TICKS (default 2400) ticks, down to 10 % under the tight mark; while shaders read the texture pool by index
@@ -2120,6 +2125,7 @@ static void blocks_compact(void) {
 void mtl_tex_init(const tex_t *t) { (void)t; }
 void mtl_tex_release(tex_t *t) {
     pthread_mutex_lock(&g_tmu);
+    g_rel[t->serial % RELN] = t->serial;
     smap_ent *e = map_get(t->serial); vka_img *im = e ? e->im : NULL;
     if (e) map_del(t->serial);
     cpuw_take(t->serial, 0);
