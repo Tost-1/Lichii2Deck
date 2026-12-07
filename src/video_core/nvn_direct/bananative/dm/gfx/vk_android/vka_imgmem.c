@@ -23,10 +23,17 @@
 #define BIG_BLOCK ((uint64_t)VKA_ENV("FRITCHII_IMEM_BIG_MB", 256) << 20)   // (Fritchii: the large blocks' size, a test switch)
 #define VKA_IMEM_BIG (64ull << 20)           // Fritchii: images of at least 64 MiB keep their own allocation (a dedicated vkAllocateMemory per image blocked the replay thread ~12% of a camera turn in OoT)
 typedef struct iblock { struct iblock *next; VkDeviceMemory dm; uint32_t type, list; uint64_t size; vke_list free; } iblock;
-static iblock *g_blocks[2 * VK_MAX_MEMORY_TYPES];   // by memory type * 2 + size class (0: 64 MiB blocks, 1: 256 MiB blocks)
+// Lichii: images with attachment use (render targets, and the few uncompressed textures that may be drawn into) take blocks of their own (vka_imem_rt). Ocarina of
+// Time makes hundreds of targets at an area change and lets them go together, while its textures live on: in shared blocks the targets' room stayed allocated around
+// the textures left in each block (225-940 MiB free in blocks on the Steam Deck, blocks under half used holding idle targets beside live textures). Apart, the targets'
+// blocks empty together and go back to the driver. EDEN_NX2_NVN_IMEM_RT_BLOCKS=0 (read once): one set of blocks for all, as before
+static iblock *g_blocks[4 * VK_MAX_MEMORY_TYPES];   // by (memory type * 2 + size class (0: 64 MiB blocks, 1: 256 MiB blocks)) * 2 + kind (1: attachment use)
 static pthread_mutex_t g_imu = PTHREAD_MUTEX_INITIALIZER;
-// Stats (under g_imu): blocks, images in blocks (count, units' bytes, the images' own sizes), dedicated allocations (count, bytes), blocks freed, block allocations that failed
-static struct { uint64_t blocks, runs, run_bytes, req_bytes, ded, ded_bytes, freed, fail, block_bytes; } S;
+// Stats (under g_imu): blocks, images in blocks (count, units' bytes, the images' own sizes), dedicated allocations (count, bytes), blocks freed, block allocations that failed;
+// Lichii: blocks' and runs' bytes by kind
+static struct { uint64_t blocks, runs, run_bytes, req_bytes, ded, ded_bytes, freed, fail, block_bytes, kb[2], kr[2]; } S;
+_Thread_local int vka_imem_rt;
+static int rt_blocks(void) { static int v = -1; if (v < 0) v = VKA_ENV("EDEN_NX2_NVN_IMEM_RT_BLOCKS", 1) != 0; return v; }
 
 // Shared memory for the image (it fits a block): 1, or 0 (a dedicated allocation)
 static int sharable(VkImage img, uint32_t type, const VkMemoryRequirements *mr) {
@@ -53,7 +60,7 @@ static VkResult dedicated(VkImage img, uint32_t type, const VkMemoryRequirements
 static int take(iblock *b, uint32_t n, uint32_t al, const VkMemoryRequirements *mr, vka_imem *m) {   // n units of b (caller holds g_imu): 1, or 0 when they do not fit
     int64_t u = vke_alloc(&b->free, n, al);
     if (u < 0) return 0;
-    S.runs++; S.run_bytes += n * UNIT; S.req_bytes += mr->size;
+    S.runs++; S.run_bytes += n * UNIT; S.req_bytes += mr->size; S.kr[b->list & 1] += n * UNIT;
     m->dm = b->dm; m->off = (uint64_t)u * UNIT; m->blk = b; m->units = n; m->size = mr->size;
     return 1;
 }
@@ -156,13 +163,13 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
     if (al & (al - 1)) return dedicated(img, type, mr, m);   // (Vulkan alignments are powers of two)
     // (Lichii: large images take 64 MiB blocks too while memory is tight: a new 256 MiB block is mostly room no image uses yet. Also while the system's available
     // memory is low, vka_mem_sys_low: the Steam Deck's heaps stayed under the tight mark while it swapped, with a 256 MiB spare block and 256 MiB blocks)
-    const uint32_t list = type * 2 + (mr->size >= VKA_IMEM_MAX); const uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
+    const uint32_t sl = type * 2 + (mr->size >= VKA_IMEM_MAX), list = sl * 2 + (vka_imem_rt && rt_blocks()); const uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
     pthread_mutex_lock(&g_imu);
     int got = 0;
     got = take_best(list, n, al, mr, m);
     pthread_mutex_unlock(&g_imu);
     if (!got) {   // a new block, allocated without the lock; another thread may have added one meanwhile, which is tried first
-        int wait; iblock *nb = spare_take(list, bsize, &wait); int ok = nb != NULL;
+        int wait; iblock *nb = spare_take(sl, bsize, &wait); int ok = nb != NULL;   // (Lichii: the spares are by memory type and size class, either kind takes them)
         if (wait) { vka_imem_refused = 1; return VK_NOT_READY; }   // (nothing allocated: the texture waits for the spare)
         if (!nb) {
             nb = calloc(1, sizeof *nb);
@@ -177,7 +184,7 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
         }
         pthread_mutex_lock(&g_imu);
         got = take_best(list, n, al, mr, m);
-        if (!got && ok) { nb->type = type; nb->list = list; nb->next = g_blocks[list]; g_blocks[list] = nb; S.blocks++; S.block_bytes += nb->size; got = take(nb, n, al, mr, m); nb = NULL; }
+        if (!got && ok) { nb->type = type; nb->list = list; nb->next = g_blocks[list]; g_blocks[list] = nb; S.blocks++; S.block_bytes += nb->size; S.kb[list & 1] += nb->size; got = take(nb, n, al, mr, m); nb = NULL; }
         if (!ok) S.fail++;
         pthread_mutex_unlock(&g_imu);
         if (nb) { if (nb->dm) vk.vkFreeMemory(V.dev, nb->dm, NULL); vke_fini(&nb->free); free(nb); }   // not needed (another thread's block had room) or not allocated
@@ -244,12 +251,12 @@ void vka_imem_free(vka_imem *m) {
     int fr = vke_free(&b->free, (uint32_t)(m->off / UNIT), m->units);
     if (fr == -2) VRED_ONCE("image memory block: units %llu+%u given back twice or never given (left as they are)", (unsigned long long)(m->off / UNIT), m->units);
     else if (fr) { VRED_ONCE("image memory block: free extent list not grown, %u units lost to reuse until the block empties", m->units); b->free.used -= m->units; }   // still counted free: the block can be released
-    if (fr != -2) { S.runs--; S.run_bytes -= m->units * UNIT; S.req_bytes -= m->size; }   // a bad free was never a run
+    if (fr != -2) { S.runs--; S.run_bytes -= m->units * UNIT; S.req_bytes -= m->size; S.kr[b->list & 1] -= m->units * UNIT; }   // a bad free was never a run
     if (vke_empty(&b->free)) {   // freed unless it is the memory type's only empty block
-        int empties = 0; for (iblock *x = g_blocks[b->list]; x; x = x->next) empties += vke_empty(&x->free);
+        int empties = 0; for (int k = 0; k < 2; k++) for (iblock *x = g_blocks[b->list ^ (uint32_t)k]; x; x = x->next) empties += vke_empty(&x->free);   // (Lichii: one for both kinds)
         if (empties > 1) {
             for (iblock **p = &g_blocks[b->list]; *p; p = &(*p)->next) if (*p == b) { *p = b->next; break; }
-            gone = b; S.blocks--; S.freed++; S.block_bytes -= b->size;
+            gone = b; S.blocks--; S.freed++; S.block_bytes -= b->size; S.kb[b->list & 1] -= b->size;
         }
     }
     pthread_mutex_unlock(&g_imu);
@@ -267,6 +274,9 @@ void vka_imem_stats(char *o, size_t n) {
              (unsigned long long)S.blocks, S.block_bytes / 1048576.0, (unsigned long long)S.freed, S.req_bytes / 1048576.0, (unsigned long long)S.runs,
              (S.run_bytes - S.req_bytes) / 1048576.0, ((double)S.block_bytes - S.run_bytes) / 1048576.0, (unsigned long long)S.ded, S.ded_bytes / 1048576.0);
     if (S.fail) { size_t l = strlen(o); snprintf(o + l, n - l, "; %llu block allocations failed (those images dedicated)", (unsigned long long)S.fail); }
+    { size_t l = strlen(o);   // Lichii: by kind (EDEN_NX2_NVN_IMEM_RT_BLOCKS)
+      snprintf(o + l, n - l, "; blocks of attachable images %.0f MiB (%.1f free), of the others %.0f MiB (%.1f free)%s", S.kb[1] / 1048576.0, ((double)S.kb[1] - S.kr[1]) / 1048576.0,
+               S.kb[0] / 1048576.0, ((double)S.kb[0] - S.kr[0]) / 1048576.0, rt_blocks() ? "" : " (EDEN_NX2_NVN_IMEM_RT_BLOCKS=0: one set)"); }
     {   // Lichii: the blocks made ahead and the ones the replay waited for or made in line
         pthread_mutex_lock(&g_smu); size_t l = strlen(o);
         snprintf(o + l, n - l, "; spare blocks: %llu made ahead in %.0f ms (longest %.1f ms), %llu taken, %llu failed; textures held back for one %llu times; waited for one being made %llu times "
@@ -280,7 +290,7 @@ void vka_imem_stats(char *o, size_t n) {
 uint64_t vka_imem_allocations(void) { pthread_mutex_lock(&g_imu); uint64_t c = S.blocks + S.ded + (uint64_t)Z.n; pthread_mutex_unlock(&g_imu); return c; }
 // Lichii: the teardown (vka_dev.c vka_destroy, after every image went): the empty blocks the memory types kept, the zero-shared table
 void vka_imem_destroy(void) {
-    for (int t = 0; t < 2 * VK_MAX_MEMORY_TYPES; t++)
+    for (int t = 0; t < 4 * VK_MAX_MEMORY_TYPES; t++)
         for (iblock *b = g_blocks[t], *n; b; b = n) { n = b->next; vk.vkFreeMemory(V.dev, b->dm, NULL); vke_fini(&b->free); free(b); }
     for (int i = 0; i < Z.n; i++) vk.vkFreeMemory(V.dev, (VkDeviceMemory)(uintptr_t)Z.e[i].h, NULL);   // (none: freed with their last image)
     free(Z.e);

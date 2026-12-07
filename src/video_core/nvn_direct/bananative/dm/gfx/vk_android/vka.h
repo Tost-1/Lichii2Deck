@@ -309,6 +309,7 @@ int vka_integrated(void);                   // an integrated GPU: its memory is 
 int vka_small_device(void);                 // Lichii: an integrated GPU or small device-local heaps, decided once (vka_dev.c)
 void vka_mem_place_stats(char *o, size_t n);   // vka_mem.c: what placed the pools, what placing ahead held back
 void vka_imem_spares_drop(void);            // vka_imgmem.c: the spare image blocks given back (memory nearly gone)
+extern _Thread_local int vka_imem_rt;   // vka_imgmem.c (Lichii): set around vka_imem_bind for an image with attachment use (blocks of their own)
 extern _Thread_local int vka_imem_may_wait, vka_imem_refused;   // vka_imgmem.c: set around a texture's image creation when it may wait; refused: vka_imem_bind returned VK_NOT_READY (no block in line)
 int vka_imem_waiting(void);                 // a texture waits for a spare block now
 uint64_t vka_imem_spare_bytes(void);
