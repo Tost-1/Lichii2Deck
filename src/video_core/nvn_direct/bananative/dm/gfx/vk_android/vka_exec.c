@@ -542,8 +542,9 @@ static VkCommandBuffer g_pre_ph[NSLOT][NPRE][NPHASE]; static uint8_t g_pre_used;
 static PFN_vkCmdExecuteCommands g_exec_cmds;
 static VkQueryPool g_pqp; static uint32_t g_pre_q;   // (g_pre_q: g_pre's first timestamp + 1, 0 = none)
 static uint32_t g_pre_qn[NSLOT];   // the pre command buffers of the slot's submission with timestamps
-static uint64_t g_pre_gpu_ns, g_pre_gpu_n;
+static uint64_t g_pre_gpu_ns, g_pre_gpu_n, g_pre_empty;
 void vka_pre_gpu(uint64_t *ns, uint64_t *n) { *ns = g_pre_gpu_ns; *n = g_pre_gpu_n; }
+uint64_t vka_pre_empty(void) { return g_pre_empty; }   // (Lichii: pre command buffers nothing went to, not submitted: pre_end)
 static void pre_slot_done(unsigned k) {   // the slot's submission is done: its pre command buffers' GPU time
     uint32_t n = g_pre_qn[k]; g_pre_qn[k] = 0;
     if (!n || !g_pqp) return;
@@ -555,8 +556,15 @@ VkCommandBuffer vka_pre_phase(int ph) {   // the phase's command buffer of g_pre
     g_pre_used |= (uint8_t)(1u << ph);
     return g_pre_ph[(g_slot_i - 1) % NSLOT][g_npre - 1][ph];
 }
-static int pre_end(void) {   // (the replay thread) g_pre's phases in order, then its end; 0: not ended
+static int pre_end(void) {   // (the replay thread) g_pre's phases in order, then its end; 0: not to be submitted
     unsigned k = (g_slot_i - 1) % NSLOT; int first = 1;
+    if (!g_pre_used) {   // Lichii: nothing went to it (a pass foreseen with no emulated draw this time): ended and not submitted; its timestamps go to the next one
+        for (int ph = 0; ph < NPHASE; ph++) vk.vkEndCommandBuffer(g_pre_ph[k][g_npre - 1][ph]);
+        vk.vkEndCommandBuffer(g_pre);
+        if (g_pre_q && g_pre_qn[k]) g_pre_qn[k]--;
+        g_pre_empty++;
+        return 0;
+    }
     for (int ph = 0; ph < NPHASE; ph++) {
         VkCommandBuffer c = g_pre_ph[k][g_npre - 1][ph];
         vk.vkEndCommandBuffer(c);

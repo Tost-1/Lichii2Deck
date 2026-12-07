@@ -260,11 +260,12 @@ static VkDescriptorBufferInfo g_mesh_out;   // Fritchii: the mesh emulation draw
 static VkDescriptorBufferInfo g_mesh_aux[3];   // Lichii: with a task program, its payloads, each task's first mesh workgroup and the draw's arguments (VKA_R_MESH_AUX, mesh_fb_task)
 static uint64_t g_pre_want[16], g_pre_seen[16]; static uint32_t g_pre_done;   // Fritchii: SET_RT ordinals with emulated mesh draws (the frame before, this one)
 static int g_pre_pass;   // Lichii: the open pass is the first of a part with a pre command buffer (rp_begin): its emulated draws' compute goes there (mesh_fb_compute)
+static int g_pre_next, g_fb_mark, g_fb_reopen;   // Lichii (fb_where, for the pass the draw in progress opens): a pre command buffer made for it, its opening to be marked, an opening the emulation caused
 void vka_dyn_invalidate(void);
 static void drv_memo_reset(void);
 static void fsc_reset(void);
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
-    g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate();
+    g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate(); g_pre_next = g_fb_mark = g_fb_reopen = 0;
     { void vka_mesh_fb_sub_begin(unsigned); vka_mesh_fb_sub_begin(g_slot); }   // (Fritchii: the slot's mesh emulation output, given back with its fence)
     { void vka_mem_rec_thread(void); vka_mem_rec_thread(); }   // the address lookups' cache outside TLS for the recording thread (vka_mem.c)
     drv_memo_reset();   // the last submission's scratch spans go with its fence
@@ -336,7 +337,7 @@ static struct {
     VkExtent2D own;                                      // Lichii: the area in the targets' own texels (not scaled): the render area shaders read
     int again;                                           // Lichii: every target was drawn in the frames just before too (drawn_again): only such draws are skipped while their pipeline is made asynchronously
     int vrs; uint64_t vrs_serial; view_t vrs_view; uint8_t vrs_has_view, vrs_rate[16];   // Lichii: its shading-rate attachment's image and palette (vrs_key)
- uint32_t setrt; } R;
+ uint32_t setrt, pbit; } R;   // (setrt: DM_VK_MESH_PRE=1's key; pbit: the opening's bit, pk_bit)
 // Lichii: the render scale's push constants of the draw or dispatch being bound (nvn_direct.h NVN_DIRECT_SCALE_PUSH_SIZE: the scaled textures' bits, the
 // pixel stage's down factor; no image is scaled: vka_tex.c img_unscale), and the last pushed, which stays while every layout has the same push constant range (vka_dyn_invalidate forgets it)
 static struct { uint32_t tex[4], img[2]; float down, pad; } g_scale_push;
@@ -556,6 +557,41 @@ static VkImageView vrs_fill(const vrs_key *k, VkExtent2D area) {
                                           k->rate[4], k->rate[5], k->rate[6], k->rate[7], k->rate[8], k->rate[9], k->rate[10], k->rate[11]);
     return att;
 }
+// Lichii: which pass openings get a pre command buffer (DM_VK_MESH_PRE=2, the default). An opening is keyed by its targets and by how many openings of the same
+// targets came before it in the frame, not counting those the emulation caused (fb_where); one that had emulated mesh draws in either of the two frames before splits
+// its part where it begins. DM_VK_MESH_PRE=1's key was the SET_RT ordinal, from a counter that never restarted at a frame, so a pass almost never met its own bit
+// again: Ocarina of Time with grass on the Steam Deck had 0.3 pre-passes a frame for ~70 emulated draws, the rest in line, each ending its pass
+enum { PK_BITS = 4096, PK_SLOTS = 256 };
+static uint64_t g_pk_seen[3][PK_BITS / 64], g_pk_frame = ~0ull;   // the openings with emulated draws: this frame's, the two before
+static struct { uint64_t key; uint32_t n; } g_pk_n[PK_SLOTS];     // the openings of each set of targets in this frame
+static uint64_t g_pk_made, g_pk_miss, g_pk_miss_end;               // pre-passes made where foreseen, at an emulated draw not foreseen (of those, ending its pass)
+static uint64_t pk_mix(uint64_t h, uint64_t v) { h = (h ^ v) * 0x100000001b3ull; return h ^ (h >> 29); }
+static uint64_t rt_hash(const p_set_rt *rt, int has_rt) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    if (!has_rt) return h;
+    #define VH(v) (h = pk_mix(h, (uint64_t)(v).set_levels | (uint64_t)(v).set_layers << 1 | (uint64_t)(v).set_format << 2 | (uint64_t)(v).base_level << 8 | (uint64_t)(v).nlevels << 16 | \
+                                (uint64_t)(v).min_layer << 24 | (uint64_t)(v).nlayers << 40), h = pk_mix(h, (v).format))
+    h = pk_mix(h, (uint64_t)(uintptr_t)rt->depth); if (rt->has_dview) VH(rt->dview);
+    for (int i = 0; i < rt->n && i < 8; i++) { h = pk_mix(h, (uint64_t)(uintptr_t)rt->color[i] + (uint64_t)i); if (rt->color[i] && rt->has_cview[i]) VH(rt->cview[i]); }
+    #undef VH
+    return h;
+}
+static void pk_frame(void) {   // (the frame of the submission being replayed)
+    uint64_t vka_job_frame(void); const uint64_t f = vka_job_frame();
+    if (f == g_pk_frame) return;
+    g_pk_frame = f;
+    memcpy(g_pk_seen[2], g_pk_seen[1], sizeof g_pk_seen[0]); memcpy(g_pk_seen[1], g_pk_seen[0], sizeof g_pk_seen[0]);
+    memset(g_pk_seen[0], 0, sizeof g_pk_seen[0]); memset(g_pk_n, 0, sizeof g_pk_n);
+}
+// The bit of an opening of these targets: how 0 the next one (not counted), 1 a new one (counted), 2 the last one again (an opening the emulation caused)
+static uint32_t pk_bit(const p_set_rt *rt, int has_rt, int how) {
+    const uint64_t h = rt_hash(rt, has_rt); unsigned s = (unsigned)(h % PK_SLOTS), i = 0; uint32_t occ = 0;
+    while (i < PK_SLOTS && g_pk_n[s].n && g_pk_n[s].key != h) { s = (s + 1) % PK_SLOTS; i++; }
+    if (i < PK_SLOTS) { g_pk_n[s].key = h; occ = how == 2 && g_pk_n[s].n ? g_pk_n[s].n - 1 : g_pk_n[s].n; if (how == 1) g_pk_n[s].n++; }
+    return (uint32_t)(pk_mix(h, (uint64_t)(occ + 1) * 0x9E3779B97F4A7C15ull) >> 20) % PK_BITS;
+}
+static int pk_want(uint32_t b) { return (g_pk_seen[1][b >> 6] | g_pk_seen[2][b >> 6]) >> (b & 63) & 1; }
+static void pk_mark(uint32_t b) { g_pk_seen[0][b >> 6] |= 1ull << (b & 63); }
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
 static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
     vrs_key vk_; const int vrs = vrs_want(d, &vk_);
@@ -677,14 +713,24 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
     rts_note(w, h, d, dp || sp);
     {   // Fritchii: a pass whose SET_RT had emulated mesh draws in the frame before gets a part of its own with a pre command buffer (vka_exec.c vka_pre_split)
         extern uint32_t g_setrt_n; int vka_pre_split(void); uint64_t vka_frame(void);
-        static uint64_t fr = ~0ull; if (vka_frame() != fr) { fr = vka_frame(); memcpy(g_pre_want, g_pre_seen, sizeof g_pre_want); memset(g_pre_seen, 0, sizeof g_pre_seen); g_pre_done = ~0u; }
-        // Lichii: on by default (DM_VK_MESH_PRE=0: off), with the command encoder too; only this pass's draws use it, not those of a pass that opens again later in the
-        // part, after whatever ended this one (a game dispatch, an update of a buffer the emulation may read)
-        static int on = -1; if (on < 0) on = (int)VKA_ENV("DM_VK_MESH_PRE", 1);
-        const uint32_t o = g_setrt_n & 1023; R.setrt = o;
+        // Lichii: with the command encoder too; only this pass's draws use it, not those of a pass that opens again later in the part, after whatever ended this one (a game
+        // dispatch, an update of a buffer the emulation may read). DM_VK_MESH_PRE (live): 0 none, 1 keyed by the SET_RT ordinal, once per SET_RT (as 8b2aae6fab), 2 (default)
+        // every opening foreseen by pk_bit, or split at its first emulated draw when not foreseen (fb_where)
+        const int mode = VKA_ENV("DM_VK_MESH_PRE", 2);
         VkCommandBuffer vka_pre_cb(void);
         g_pre_pass = 0;
-        if (on && g_pre_done != o && (g_pre_want[o >> 6] >> (o & 63) & 1)) { g_pre_done = o; vka_pre_split(); g_pre_pass = vka_pre_cb() != VK_NULL_HANDLE; }
+        if (mode == 1) {
+            static uint64_t fr = ~0ull; if (vka_frame() != fr) { fr = vka_frame(); memcpy(g_pre_want, g_pre_seen, sizeof g_pre_want); memset(g_pre_seen, 0, sizeof g_pre_seen); g_pre_done = ~0u; }
+            const uint32_t o = g_setrt_n & 1023; R.setrt = o;
+            if (g_pre_done != o && (g_pre_want[o >> 6] >> (o & 63) & 1)) { g_pre_done = o; vka_pre_split(); g_pre_pass = vka_pre_cb() != VK_NULL_HANDLE; }
+        } else if (mode >= 2) {
+            pk_frame();
+            R.pbit = pk_bit(rt, has_rt, g_fb_reopen ? 2 : 1);
+            if (g_fb_mark) pk_mark(R.pbit);
+            if (g_pre_next) g_pre_pass = vka_pre_cb() != VK_NULL_HANDLE;   // (made for it at its first draw: fb_where)
+            else if (pk_want(R.pbit)) { if (vka_pre_split() && vka_pre_cb()) { g_pk_made++; g_pre_pass = 1; } }
+        }
+        g_pre_next = g_fb_mark = g_fb_reopen = 0;
     }
     vk.vkCmdBeginRendering(g_cb, &ri);
     { void vka_oq_pass_begin(VkCommandBuffer cb); vka_oq_pass_begin(g_cb); }   // Lichii: samples-passed counters (vka_exec.c)
@@ -1600,7 +1646,7 @@ static vka_span g_zargs;   // the arguments of a draw the CPU sizes: its output 
 // Lichii, the cost (the 600-submission line): draws whose compute went to their part's pre command buffer (vka_exec.c vka_pre_split) or in line, the passes ended for
 // those in line and the barriers between their steps, the replay thread's time in mesh_fb_compute
 static uint64_t g_fb_pre, g_fb_inl, g_fb_splits, g_fb_bars, g_fb_ns;
-void vka_pre_gpu(uint64_t *ns, uint64_t *n); VkCommandBuffer vka_pre_phase(int ph);
+void vka_pre_gpu(uint64_t *ns, uint64_t *n); VkCommandBuffer vka_pre_phase(int ph); uint64_t vka_pre_empty(void);
 enum { PH_ARGS, PH_TASK, PH_SUMS, PH_MESH };
 void vka_mesh_fb_sub_begin(unsigned slot) {
     if (g_mo_sub > g_mo_peak) g_mo_peak = g_mo_sub;
@@ -1625,15 +1671,17 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
         VLOG("mesh emulation: %llu draws emulated (%llu with a task program), %llu %s%s; output ring %llu MiB (%s), peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring",
              (unsigned long long)g_fb_draws, (unsigned long long)g_fb_tasks, (unsigned long long)g_fb_native, V.mesh ? "native" : "not emulated (skipped)", rs, (unsigned long long)(mesh_fb_cap() >> 20),
              g_mr.buf ? "made" : g_mr.failed ? "could not be made" : "not made yet", g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits);
-        uint64_t vka_frame(void); static uint64_t f0, gn0, gc0;
-        uint64_t gns = 0, gcn = 0, f = vka_frame(); vka_pre_gpu(&gns, &gcn);
+        uint64_t vka_frame(void); static uint64_t f0, gn0, gc0, ge0;
+        uint64_t gns = 0, gcn = 0, f = vka_frame(), ge = vka_pre_empty(); vka_pre_gpu(&gns, &gcn);
         const double fr = f > f0 && f0 ? (double)(f - f0) : 0;
+        // (Lichii: the pre-passes made where foreseen (rp_begin) and at a draw not foreseen (fb_where), those that ended its pass, and those left empty: not submitted)
         if (fr > 0 && (g_fb_pre || g_fb_inl))
-            VLOG("mesh emulation cost per frame: GPU %.2f ms in %.1f pre-passes (%.1f draws there), %.1f draws in line (%.1f passes ended for them, %.1f barriers between their steps), CPU %.2f ms recording; "
+            VLOG("mesh emulation cost per frame: GPU %.2f ms in %.1f pre-passes (%.1f draws there; made %.1f where foreseen, %.1f at a draw not foreseen, %.1f of those ending its pass, %.1f left empty), "
+                 "%.1f draws in line (%.1f passes ended for them, %.1f barriers between their steps), CPU %.2f ms recording; "
                  "arena %llu MiB (%.1f taken a frame), a submission asked for up to %.1f MiB, %llu workgroups not drawn",
-                 (gns - gn0) / 1e6 / fr, (gcn - gc0) / fr, g_fb_pre / fr, g_fb_inl / fr, g_fb_splits / fr, g_fb_bars / fr, g_fb_ns / 1e6 / fr,
+                 (gns - gn0) / 1e6 / fr, (gcn - gc0) / fr, g_fb_pre / fr, g_pk_made / fr, g_pk_miss / fr, g_pk_miss_end / fr, (ge - ge0) / fr, g_fb_inl / fr, g_fb_splits / fr, g_fb_bars / fr, g_fb_ns / 1e6 / fr,
                  (unsigned long long)(g_ar_size >> 20), g_ar_taken / fr, g_ar_peak / 1048576.0, (unsigned long long)g_ar_drop);
-        f0 = f; gn0 = gns; gc0 = gcn; g_fb_pre = g_fb_inl = g_fb_splits = g_fb_bars = g_fb_ns = 0; g_ar_peak = 0; g_ar_drop = g_ar_taken = 0;
+        f0 = f; gn0 = gns; gc0 = gcn; ge0 = ge; g_fb_pre = g_fb_inl = g_fb_splits = g_fb_bars = g_fb_ns = 0; g_pk_made = g_pk_miss = g_pk_miss_end = 0; g_ar_peak = 0; g_ar_drop = g_ar_taken = 0;
         g_mo_peak = 0;
     }
 }
@@ -1751,9 +1799,27 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
 static const char *g_fb_why;
 // Where a draw's steps go: the pass stays open and they go to the phases of the part's pre command buffer (g_pre_pass), or the pass ends and they go in line,
 // a barrier after each (fb_bar). 1 = the pre command buffer
+// Lichii, DM_VK_MESH_PRE=2: a draw whose pass has no pre command buffer (not foreseen, rp_begin) ends the pass if it is open and splits the part there: its compute
+// and that of the pass's next emulated draws go before the pass, which costs one pass end at most, not one a draw. DM_VK_MESH_PRE_MISS=0 (live): in line instead
+static const p_set_rt *g_fb_rt; static int g_fb_has_rt;   // the targets of the draw in progress (vka_draw)
 static int fb_where(void) {
+    VkCommandBuffer vka_pre_cb(void); int vka_pre_split(void);
+    if (VKA_ENV("DM_VK_MESH_PRE", 2) >= 2) {
+        const int open = R.on && (!g_pass_keep || rt_same(g_fb_rt, g_fb_has_rt, &R.rt, R.has_rt));   // (else the draw opens a pass of its own: rp_begin)
+        pk_frame();
+        if (open) pk_mark(R.pbit); else g_fb_mark = 1;
+        // (not after a game barrier taken inside the pass, DM_VK_BAR_KEEP: the compute may read what the pass's draws before it wrote)
+        if (open && g_pre_pass && !R.bar_pending && vka_pre_cb()) { g_fb_pre++; return 1; }
+        const int want = !open && pk_want(pk_bit(g_fb_rt, g_fb_has_rt, 0));
+        if (open) { g_fb_splits++; g_fb_reopen = 1; }
+        vka_rp_end();
+        if ((want || VKA_ENV("DM_VK_MESH_PRE_MISS", 1)) && vka_pre_split() && vka_pre_cb()) {
+            if (want) g_pk_made++; else { g_pk_miss++; g_pk_miss_end += open; }
+            g_pre_next = 1; g_fb_pre++; return 1;
+        }
+        g_fb_inl++; return 0;
+    }
     { extern uint32_t g_setrt_n; const uint32_t o = R.on ? R.setrt : g_setrt_n & 1023; g_pre_seen[o >> 6] |= 1ull << (o & 63); }
-    VkCommandBuffer vka_pre_cb(void);
     if (R.on && g_pre_pass && vka_pre_cb()) { g_fb_pre++; return 1; }
     if (R.on) g_fb_splits++;
     vka_rp_end(); g_fb_inl++;
@@ -1898,7 +1964,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
     if (!d->inited) vka_dstate_reset(d);
     // An NVN2 mesh draw (hle_nvn.c): a multi-draw of them is one record, drawn whole below
     int mesh = dw && (dw->prim == NVN_PRIM_MESH || dw->prim == NVN_PRIM_MESH_3D);
-    g_fbd.fb = NULL;
+    g_fbd.fb = NULL; g_pre_next = g_fb_mark = g_fb_reopen = 0;   // (Lichii: fb_where to rp_begin, within one draw)
     uint64_t mdi = mesh ? 0 : dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     // An indirect-count multi-draw (hle_nvn.c records one draw per possible record): on a device with drawIndirectCount the first record draws them all with the count the
     // GPU reads (vkCmdDraw*IndirectCount, at most mdi_max), and the other records are skipped; else each record reads the count on the CPU at replay
@@ -1951,7 +2017,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
             }
             const vka_mesh_fb *fb = no ? NULL : vka_prog_mesh_fb(mp);
             if (!no && !fb) no = "no emulation made";
-            if (!no) { const uint64_t t0 = cntvct(); if (!mesh_fb_compute(d, fb, dw)) no = g_fb_why; g_fb_ns += cntvct() - t0; }
+            if (!no) { const uint64_t t0 = cntvct(); g_fb_rt = rt; g_fb_has_rt = has_rt; if (!mesh_fb_compute(d, fb, dw)) no = g_fb_why; g_fb_ns += cntvct() - t0; }
             if (!no) { sh[0] = fb->vs; sh[6] = sh[7] = NULL; mesh = 0; g_fb_draws++; }
             else { g_fb_native++; fb_not(no); static uint64_t seen[128]; static int ns; const uint64_t sk = sh[7]->key ^ (uint64_t)(uintptr_t)no * 0x9E3779B97F4A7C15ull;   // (once per program and why)
                    int k2 = 0; for (; k2 < ns && seen[k2] != sk; k2++) {}
