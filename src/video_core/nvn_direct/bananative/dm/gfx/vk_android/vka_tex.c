@@ -1541,17 +1541,20 @@ int vka_tex_astc_copy(vka_img *s, vka_img *d, VkCommandBuffer cb) {
 // storage use (no BCn format has the storage feature), so a shader-image binding of one is refused either way. EDEN_NX2_NVN_TEX_TRIM: -1 (default) on a small device
 // (vka_small_device: decided once at setup, not from the pressure, which is stale during a load's long submission, when most images are made) and elsewhere while tight,
 // 1 always, 0 never. Made once: an image keeps its levels. g_trim_why: why ASTC textures kept level 0 (the memory line)
-static uint64_t g_trim_n, g_trim_b, g_trim_why[6];
+// Lichii: the BC textures the game ships (BC1-BC7: Ocarina of Time's RGTC1 and the like, 780 MiB on the Deck) the same way: they cannot be drawn into or bound as storage
+// either, and their content is their storage. EDEN_NX2_NVN_TEX_TRIM_BC=0: they keep every level (the A/B); [1]: their counters
+static uint64_t g_trim_n[2], g_trim_b[2], g_trim_why[2][6];
 static uint32_t trim_base(const tex_t *t, const vka_fmt *f, int mode) {
     const int on = VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1);
     if (!on || (on < 0 && !vka_small_device() && !vka_mem_tight())) return 0;
     const nvn_texdesc *d = &t->d;
-    if (!f->astc_bw || !vka_astc_gpu_on()) return 0;
+    const int bc = !f->astc_bw && compressed(f);
+    if (bc ? !VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_BC", 1) : !f->astc_bw || !vka_astc_gpu_on()) return 0;
     const int why = mode != ST_TRACK && mode != ST_FILL ? 0 : d->levels < 2 ? 1 : d->samples > 1 || !t->pool || pool_sparse(t->pool) ? 2
                   : d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY && d->target != NVN_TEXTURE_TARGET_CUBEMAP && d->target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ? 3
                   : d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE) ? 4
                   : (d->width > d->height ? d->width : d->height) < (uint32_t)VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_PX", 512) ? 5 : -1;
-    if (why >= 0) { g_trim_why[why]++; return 0; }
+    if (why >= 0) { g_trim_why[bc][why]++; return 0; }
     return 1;
 }
 // ---------- Streaming budget (Lichii) ----------
@@ -1715,7 +1718,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                 pthread_mutex_unlock(&g_tmu); nvn_pool_use(0); vka_fph_end(ff, VS_MAJF_TEX);
                 return NULL;
             }
-            if (im && tb && im->base) { g_trim_n++; g_trim_b += im->bytes; }
+            if (im && tb && im->base) { const int bc = !f.astc_bw; g_trim_n[bc]++; g_trim_b[bc] += im->bytes; }
             if (im && g_ev_gone[t->serial % 4096] == t->serial) { g_ev_gone[t->serial % 4096] = 0; g_ev_remade_n++; g_ev_remade_b += im->bytes; } }
         if (im && !im->inited) {
             im->vmin = view_vmin(im, vmin);
@@ -2190,18 +2193,22 @@ void vka_tex_budget(void) {
              img / 1048576.0, ni, scr / 1048576.0, vka_dpool_count(), im, cl, sp);
         char pr[1024], ps[1024]; vka_mem_pressure_line(pr, sizeof pr); vka_mem_place_stats(ps, sizeof ps);   // Lichii: what holds memory back, and what it gave
         vka_mutex_lock(&g_tmu);
-        const uint64_t evn = g_ev_n, evb = g_ev_b, ern = g_ev_remade_n, erb = g_ev_remade_b, trn = g_trim_n, trb = g_trim_b, w0 = g_bc3_why[0], w1 = g_bc3_why[1], w2 = g_bc3_why[2], w3 = g_bc3_why[3], w4 = g_bc3_why[4];
+        const uint64_t evn = g_ev_n, evb = g_ev_b, ern = g_ev_remade_n, erb = g_ev_remade_b, trn = g_trim_n[0], trb = g_trim_b[0], w0 = g_bc3_why[0], w1 = g_bc3_why[1], w2 = g_bc3_why[2], w3 = g_bc3_why[3], w4 = g_bc3_why[4];
         const uint64_t sbh = g_sb_held; const int tlh = g_tl_held;
-        uint64_t tw[6]; memcpy(tw, g_trim_why, sizeof tw); const uint64_t rn0 = g_rel_n[0], rn1 = g_rel_n[1], rb = g_rel_b;
+        uint64_t tw[6]; memcpy(tw, g_trim_why[0], sizeof tw); const uint64_t rn0 = g_rel_n[0], rn1 = g_rel_n[1], rb = g_rel_b;
         char lg[1024]; lg_line(lg, sizeof lg);
+        char bt[384]; { const uint64_t *b = g_trim_why[1];   // (Lichii: the game's own BC textures, trim_base)
+            snprintf(bt, sizeof bt, "BC textures without their finest level %llu (%.0f MiB as made, about three times that saved), kept it: content not from storage %llu, one level %llu, "
+                     "multisampled / no pool / sparse %llu, target %llu, flags %llu, under the size %llu", (unsigned long long)g_trim_n[1], g_trim_b[1] / 1048576.0, (unsigned long long)b[0],
+                     (unsigned long long)b[1], (unsigned long long)b[2], (unsigned long long)b[3], (unsigned long long)b[4], (unsigned long long)b[5]); }
         pthread_mutex_unlock(&g_tmu);
         pthread_mutex_lock(&g_pfmu); const uint64_t pfn = g_pf_n; pthread_mutex_unlock(&g_pfmu);
         VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made), kept it: content not "
-             "from storage %llu, one level %llu, multisampled / no pool / sparse %llu, target %llu, linear / compressible / sparse flags %llu, under the size %llu; ASTC kept BC3 for alpha %llu, "
+             "from storage %llu, one level %llu, multisampled / no pool / sparse %llu, target %llu, linear / compressible / sparse flags %llu, under the size %llu; %s; ASTC kept BC3 for alpha %llu, "
              "over 64 MiB %llu, no pool %llu, unmapped pages %llu, empty storage %llu; spare image blocks %.0f MiB; mesh emulation ring %.0f MiB; streaming budget: textures held back %llu times, "
              "%d pool IDs held now, %llu storage read-aheads; images made for finalized textures %llu for pool-reading shaders, %llu otherwise (%.0f MiB); %s", pr, tight ? ", tight" : "", ps,
              (unsigned long long)evn, evb / 1048576.0, (unsigned long long)ern, erb / 1048576.0, (unsigned long long)trn, trb / 1048576.0, (unsigned long long)tw[0], (unsigned long long)tw[1],
-             (unsigned long long)tw[2], (unsigned long long)tw[3], (unsigned long long)tw[4], (unsigned long long)tw[5], (unsigned long long)w0, (unsigned long long)w1,
+             (unsigned long long)tw[2], (unsigned long long)tw[3], (unsigned long long)tw[4], (unsigned long long)tw[5], bt, (unsigned long long)w0, (unsigned long long)w1,
              (unsigned long long)w2, (unsigned long long)w3, (unsigned long long)w4, vka_imem_spare_bytes() / 1048576.0, vka_mesh_ring_bytes() / 1048576.0, (unsigned long long)sbh, tlh,
              (unsigned long long)pfn, (unsigned long long)rn1, (unsigned long long)rn0, rb / 1048576.0, lg);
     }
