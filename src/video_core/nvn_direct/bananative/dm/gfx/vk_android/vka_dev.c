@@ -801,6 +801,17 @@ void vka_mem_pressure_line(char *o, size_t n) {
 }
 // An integrated GPU (or a CPU device): its memory is the system's, shared with the guest (Lichii: defaults that trade speed for memory there)
 int vka_integrated(void) { return V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
+// Lichii: a small device, decided once (the device is set up by the first call): an integrated GPU, or device-local heaps under EDEN_NX2_NVN_SMALL_MB (default 6144) in all
+int vka_small_device(void) {
+    static int s = -1;
+    if (s < 0) {
+        uint64_t dl = 0; for (uint32_t i = 0; i < V.memp.memoryHeapCount; i++) if (V.memp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) dl += V.memp.memoryHeaps[i].size;
+        s = vka_integrated() || dl < (uint64_t)VKA_ENV("EDEN_NX2_NVN_SMALL_MB", 6144) << 20;
+        VLOG("%s device (%s, device-local heaps %.0f MiB): %s", s ? "small" : "large", vka_integrated() ? "integrated" : "discrete", dl / 1048576.0,
+             s ? "large ASTC textures are made without their finest level (EDEN_NX2_NVN_TEX_TRIM)" : "ASTC textures keep every level unless memory is tight");
+    }
+    return s;
+}
 // No batch can be begun (a slot's batch still runs after the hang time): the upload goes on in the submission being recorded, with its staging (the batch before it was sent,
 // so its image's first barrier and copies come before; an upload stopped half-way would leave a tracked image with part of its content for good)
 static VkCommandBuffer up_fallback(void) { vka_scr_up = 0; return vka_rp_cb(); }

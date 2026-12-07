@@ -286,6 +286,7 @@ int vka_mem_tight(void);                    // at or over EDEN_NX2_NVN_TIGHT_PCT
 uint64_t vka_mem_over(int pct);             // bytes over pct % of either budget
 void vka_mem_pressure_line(char *o, size_t n);
 int vka_integrated(void);                   // an integrated GPU: its memory is the system's, shared with the guest
+int vka_small_device(void);                 // Lichii: an integrated GPU or small device-local heaps, decided once (vka_dev.c)
 void vka_mem_place_stats(char *o, size_t n);   // vka_mem.c: what placed the pools, what placing ahead held back
 void vka_imem_spares_drop(void);            // vka_imgmem.c: the spare image blocks given back (tight)
 uint64_t vka_imem_spare_bytes(void);

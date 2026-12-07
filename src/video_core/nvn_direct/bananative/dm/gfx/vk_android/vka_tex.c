@@ -1529,21 +1529,27 @@ int vka_tex_astc_copy(vka_img *s, vka_img *d, VkCommandBuffer cb) {
     pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
     return ok;
 }
-// Lichii: large ASTC textures without their finest level while memory is tight (vka_mem_tight). Decoded to BC3, an ASTC 8x8 texture takes four times its storage
+// Lichii: large ASTC textures without their finest level on a small device. Decoded to BC3, an ASTC 8x8 texture takes four times its storage
 // (twice as BC1), and Ocarina of Time's texture arrays and terrain textures are mostly ASTC 8x8: 1.5 GiB of its 3.8 GiB of images on the Deck when the device was lost.
 // The image starts at the texture's level 1, as a sparse texture's dense image starts at its first mapped level (img_create base, views and copies through vka_img_lv):
 // implicit level-of-detail sampling reads the same texels except that level 0 reads level 1, a quarter of the memory; an explicit level, a texel fetch or a size query
 // sees one level coarser. Only content from storage (no GPU writes or copies land in a level left out), 2D, array or cube, with levels, at least
-// EDEN_NX2_NVN_TEX_TRIM_PX (default 1024) on a side, not sparse. EDEN_NX2_NVN_TEX_TRIM: -1 (default) while tight, 1 always, 0 never. Made once: an image keeps its levels
-static uint64_t g_trim_n, g_trim_b;
+// EDEN_NX2_NVN_TEX_TRIM_PX (default 512) on a side, not sparse. The IMAGE flag does not refuse it: Ocarina of Time sets it on its asset textures, and a BC image never takes
+// storage use (no BCn format has the storage feature), so a shader-image binding of one is refused either way. EDEN_NX2_NVN_TEX_TRIM: -1 (default) on a small device
+// (vka_small_device: decided once at setup, not from the pressure, which is stale during a load's long submission, when most images are made) and elsewhere while tight,
+// 1 always, 0 never. Made once: an image keeps its levels. g_trim_why: why ASTC textures kept level 0 (the memory line)
+static uint64_t g_trim_n, g_trim_b, g_trim_why[6];
 static uint32_t trim_base(const tex_t *t, const vka_fmt *f, int mode) {
     const int on = VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1);
-    if (!on || (on < 0 && !vka_mem_tight())) return 0;
+    if (!on || (on < 0 && !vka_small_device() && !vka_mem_tight())) return 0;
     const nvn_texdesc *d = &t->d;
-    if (!f->astc_bw || !vka_astc_gpu_on() || (mode != ST_TRACK && mode != ST_FILL) || d->levels < 2 || d->samples > 1 || !t->pool || pool_sparse(t->pool)) return 0;
-    if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY && d->target != NVN_TEXTURE_TARGET_CUBEMAP && d->target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) return 0;
-    if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE)) return 0;
-    return (d->width > d->height ? d->width : d->height) >= (uint32_t)VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_PX", 1024);
+    if (!f->astc_bw || !vka_astc_gpu_on()) return 0;
+    const int why = mode != ST_TRACK && mode != ST_FILL ? 0 : d->levels < 2 ? 1 : d->samples > 1 || !t->pool || pool_sparse(t->pool) ? 2
+                  : d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY && d->target != NVN_TEXTURE_TARGET_CUBEMAP && d->target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ? 3
+                  : d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE) ? 4
+                  : (d->width > d->height ? d->width : d->height) < (uint32_t)VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_PX", 512) ? 5 : -1;
+    if (why >= 0) { g_trim_why[why]++; return 0; }
+    return 1;
 }
 // ---------- Streaming budget (Lichii) ----------
 // Turning the camera in Ocarina of Time on the Steam Deck brings ~130 new textures (~150 MiB) in within a second or two, and the replay made each one's image and first
@@ -2042,12 +2048,15 @@ void vka_tex_budget(void) {
         pthread_mutex_lock(&g_tmu);
         const uint64_t evn = g_ev_n, evb = g_ev_b, ern = g_ev_remade_n, erb = g_ev_remade_b, trn = g_trim_n, trb = g_trim_b, w0 = g_bc3_why[0], w1 = g_bc3_why[1], w2 = g_bc3_why[2], w3 = g_bc3_why[3], w4 = g_bc3_why[4];
         const uint64_t sbh = g_sb_held; const int tlh = g_tl_held;
+        uint64_t tw[6]; memcpy(tw, g_trim_why, sizeof tw);
         pthread_mutex_unlock(&g_tmu);
         pthread_mutex_lock(&g_pfmu); const uint64_t pfn = g_pf_n; pthread_mutex_unlock(&g_pfmu);
-        VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made); ASTC kept BC3 for alpha %llu, "
+        VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made), kept it: content not "
+             "from storage %llu, one level %llu, multisampled / no pool / sparse %llu, target %llu, linear / compressible / sparse flags %llu, under the size %llu; ASTC kept BC3 for alpha %llu, "
              "over 64 MiB %llu, no pool %llu, unmapped pages %llu, empty storage %llu; spare image blocks %.0f MiB; mesh emulation ring %.0f MiB; streaming budget: textures held back %llu times, "
              "%d pool IDs held now, %llu storage read-aheads", pr, tight ? ", tight" : "", ps,
-             (unsigned long long)evn, evb / 1048576.0, (unsigned long long)ern, erb / 1048576.0, (unsigned long long)trn, trb / 1048576.0, (unsigned long long)w0, (unsigned long long)w1,
+             (unsigned long long)evn, evb / 1048576.0, (unsigned long long)ern, erb / 1048576.0, (unsigned long long)trn, trb / 1048576.0, (unsigned long long)tw[0], (unsigned long long)tw[1],
+             (unsigned long long)tw[2], (unsigned long long)tw[3], (unsigned long long)tw[4], (unsigned long long)tw[5], (unsigned long long)w0, (unsigned long long)w1,
              (unsigned long long)w2, (unsigned long long)w3, (unsigned long long)w4, vka_imem_spare_bytes() / 1048576.0, vka_mesh_ring_bytes() / 1048576.0, (unsigned long long)sbh, tlh,
              (unsigned long long)pfn);
     }
