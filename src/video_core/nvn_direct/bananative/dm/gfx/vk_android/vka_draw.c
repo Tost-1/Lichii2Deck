@@ -310,7 +310,9 @@ static VkDescriptorSet set_alloc(VkDescriptorSetLayout l) {
                                          {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
                                          {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256}};
             VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1024, .poolSizeCount = sizeof ps / sizeof *ps, .pPoolSizes = ps};
-            if (vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &g_dp[g_slot][i])) { VRED_ONCE("descriptor pool not made"); return VK_NULL_HANDLE; }
+            const uint64_t t0 = now_ns(); const VkResult rp = vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &g_dp[g_slot][i]);
+            VKA_SC_RADD(VS_DPOOL_N, 1); VKA_SC_RADD(VS_DPOOL_NS, now_ns() - t0);   // (Lichii: the slow-frame line)
+            if (rp) { VRED_ONCE("descriptor pool not made"); return VK_NULL_HANDLE; }
             g_ndp[g_slot]++;
         }
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_dp[g_slot][i], .descriptorSetCount = 1, .pSetLayouts = &l};

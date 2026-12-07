@@ -19,7 +19,11 @@ vka_dev V = {.qmu = PTHREAD_MUTEX_INITIALIZER};
 // last of these queues too); V.qmu without one
 static nvn_direct_device g_adopt; static int g_adopted;
 static uint64_t g_uwait_ns;   // waits for upload batches; cumulative
-void vka_qlock(void) { if (g_adopt.queue_lock) g_adopt.queue_lock(g_adopt.queue_context); else pthread_mutex_lock(&V.qmu); }
+void vka_qlock(void) {   // (Lichii: the replay thread's wait for it counted, VS_QLOCK_NS: the host's own submissions hold it too)
+    const uint64_t t0 = vka_on_replay ? now_ns() : 0;
+    if (g_adopt.queue_lock) g_adopt.queue_lock(g_adopt.queue_context); else pthread_mutex_lock(&V.qmu);
+    if (t0) VKA_SC_ADD(VS_QLOCK_NS, now_ns() - t0);
+}
 void vka_qunlock(void) { if (g_adopt.queue_unlock) g_adopt.queue_unlock(g_adopt.queue_context); else pthread_mutex_unlock(&V.qmu); }
 int vka_async_pipelines(void) { return g_adopt.async_pipelines; }
 int vka_prewarm_all_pipelines(void) { return g_adopt.prewarm_all_pipelines; }
@@ -348,7 +352,9 @@ static uint64_t sub_ex(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwai
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nwait, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = sv};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nwait, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
                        .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
+    const uint64_t s0 = vka_on_replay ? now_ns() : 0; const long ff = vka_fph_begin();
     VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(host ? V.q : V.qs[q], 1, &si, VK_NULL_HANDLE);
+    vka_fph_end(ff, VS_MAJF_SUB); if (s0) { VKA_SC_ADD(VS_SUB_N, 1); VKA_SC_ADD(VS_SUB_NS, now_ns() - s0); }   // (Lichii: the slow-frame line)
     if (signal) { if (r && V.multi) V.qseq[q]--; g_fq[signal % FQ_RING].fence = signal; g_fq[signal % FQ_RING].q = r ? -1 : q; g_fq[signal % FQ_RING].qv = qv; }   // (Lichii: one queue too, for vka_fence_signal)
     if (!r && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
     vka_qunlock();
@@ -433,9 +439,11 @@ static int wait_fence(uint64_t fence, uint64_t timeout_ns, int own) {
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull);
+    const uint64_t t0 = now_ns();
     pthread_mutex_lock(&g_fmu);
     while (g_done < fence && !(own && g_fdone[fence % FQ_RING] == fence) && !vka_stopping()) if (pthread_cond_timedwait(&g_fcv, &g_fmu, &dl)) break;
     int ok = g_done >= fence || (own && g_fdone[fence % FQ_RING] == fence) || vka_stopping(); pthread_mutex_unlock(&g_fmu);
+    VKA_SC_RADD(VS_GPUW_N, 1); VKA_SC_RADD(VS_GPUW_NS, now_ns() - t0);   // (Lichii: the slow-frame line)
     return ok;
 }
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns) { return wait_fence(fence, timeout_ns, 0); }
@@ -878,7 +886,9 @@ void vka_up_flush(void) {
     if (!r) {
         vks_queue_locked(&nw, ws, wv, wst);
         ti.waitSemaphoreValueCount = nw; ti.pWaitSemaphoreValues = wv; si.waitSemaphoreCount = nw; si.pWaitSemaphores = ws; si.pWaitDstStageMask = wst;
+        const uint64_t s0 = vka_on_replay ? now_ns() : 0; const long ff = vka_fph_begin();
         r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, VK_NULL_HANDLE);
+        vka_fph_end(ff, VS_MAJF_SUB); if (s0) { VKA_SC_ADD(VS_SUB_N, 1); VKA_SC_ADD(VS_SUB_NS, now_ns() - s0); }
         g_uval_pub = v;
     }
     vka_qunlock();

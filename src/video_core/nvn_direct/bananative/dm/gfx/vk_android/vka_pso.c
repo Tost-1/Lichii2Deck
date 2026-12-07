@@ -1216,7 +1216,7 @@ static void async_claim(gval *g) {
     async_job *j = NULL;
     for (async_job **pp = &g_as_head; *pp; pp = &(*pp)->next) if ((*pp)->g == g) { j = *pp; *pp = j->next; if (!*pp) g_as_tail = pp; break; }
     pthread_mutex_unlock(&g_as_mu);
-    if (j) { gfx_make(g, &j->fk, j->len, j->fk.sh, &j->lay, &j->fk.k, MK_FRAME, 1); vka_pipeline_notify(1); free(j); return; }
+    if (j) { const long ff = vka_fph_begin(); gfx_make(g, &j->fk, j->len, j->fk.sh, &j->lay, &j->fk.k, MK_FRAME, 1); vka_fph_end(ff, VS_MAJF_PSO); vka_pipeline_notify(1); free(j); return; }
     pthread_mutex_lock(&g_mu); if (g->busy) busy_wait(g); pthread_mutex_unlock(&g_mu);
 }
 static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int prewarm, int wait, int *made) {
@@ -1236,7 +1236,7 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
     }
     g = calloc(1, sizeof *g); g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; km_put(&g_gfx, fk, h, g);
     pthread_mutex_unlock(&g_mu);
-    gfx_make(g, fk, len, sh, lay, k, prewarm ? MK_PREWARM : MK_FRAME, wait);
+    { const long ff = vka_fph_begin(); gfx_make(g, fk, len, sh, lay, k, prewarm ? MK_PREWARM : MK_FRAME, wait); vka_fph_end(ff, VS_MAJF_PSO); }   // (Lichii: the replay thread's faults in it)
     if (!prewarm && wait && pso_wait_ms() >= 0 && __atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) bounded_wait(g, pso_wait_ms());   // (queued: see async_claim)
     *made = 1;
     return g;
@@ -1316,7 +1316,7 @@ static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, 
     } else if (getenv("DM_VK_CS_SKIP") && ({ char kx[17]; snprintf(kx, sizeof kx, "%016llx", (unsigned long long)cs->key); strstr(getenv("DM_VK_CS_SKIP"), kx) != NULL; })) {
         r = VK_ERROR_FEATURE_NOT_PRESENT; over = 1;   // Lichii, DM_VK_CS_SKIP=<keys>: those compute programs are not made, their dispatches skipped (an A/B)
         VLOG("compute pipeline %016llx: skipped (DM_VK_CS_SKIP)", (unsigned long long)cs->key);
-    } else r = cs_create(cs, lay, "compute pipeline", &p);
+    } else { const long ff = vka_fph_begin(); r = cs_create(cs, lay, "compute pipeline", &p); vka_fph_end(ff, VS_MAJF_PSO); }
     pthread_mutex_lock(&g_mu);
     if (over) { p = VK_NULL_HANDLE; g_ncs_over++; } else if (r) { p = VK_NULL_HANDLE; g_nfail++; } else { g_ncs++; g_made++; if (!prewarm) g_frame_made++; }
     { uint64_t dns = now_ns() - t0; g_create_ms += dns / 1e6; if (!prewarm) { g_create_ns += dns; atomic_fetch_add(&vka_cat_ns[3], dns); } }

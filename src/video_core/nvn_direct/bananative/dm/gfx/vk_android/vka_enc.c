@@ -102,7 +102,7 @@ static void wait_tail(uint64_t want) {
             (unsigned long long)atomic_load(&g_tail), (unsigned long long)want, (unsigned long long)atomic_load(&g_head), atomic_load(&g_csleep) ? "asleep" : "awake", atomic_load(&g_running)); }
     }
     atomic_store(&g_pwait, 0);
-    { uint64_t w = mono_ns() - t0; g_wait_ns += w; atomic_fetch_add_explicit(&g_wait_all, w, memory_order_relaxed); }
+    { uint64_t w = mono_ns() - t0; g_wait_ns += w; atomic_fetch_add_explicit(&g_wait_all, w, memory_order_relaxed); VKA_SC_RADD(VS_ENC_NS, w); }
 }
 static inline void publish(void) {
     atomic_store(&g_head, g_ph);

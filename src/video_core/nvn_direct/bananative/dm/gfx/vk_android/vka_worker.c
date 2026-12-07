@@ -69,8 +69,20 @@ static void aff_check(void) {
     if (r != r_was) { r_was = r; if (r) { aff_set(0, r); VLOG("DM_VK_AFF_REPLAY=%#x", r); } }
 }
 void fritchii_hitch_add(int which, unsigned long long ns);   // Fritchii (common/nx2_hitch.cpp): 0 recording, 1 idle, 6 the game waiting for room
+_Thread_local int vka_on_replay;
+static _Thread_local int t_fdepth;
+long vka_fph_begin(void) {   // (-1: not counted here, an inner phase or another thread)
+    if (!vka_on_replay || t_fdepth) return -1;
+    struct rusage r; if (getrusage(RUSAGE_THREAD, &r)) return -1;
+    t_fdepth = 1; return r.ru_majflt;
+}
+void vka_fph_end(long f0, int k) {
+    if (f0 < 0) return;
+    t_fdepth = 0; struct rusage r;
+    if (!getrusage(RUSAGE_THREAD, &r) && r.ru_majflt > f0) VKA_SC_ADD(k, (uint64_t)(r.ru_majflt - f0));
+}
 static void *worker_main(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "vk-replay");
+    (void)arg; pthread_setname_np(pthread_self(), "vk-replay"); vka_on_replay = 1;
     for (;;) {
         uint64_t t0 = wns();
         pthread_mutex_lock(&g_mu);
@@ -81,6 +93,7 @@ static void *worker_main(void *arg) {
         uint64_t t1 = wns(), c1 = j.kind == J_SUB ? thread_cpu_ns() : 0; g_idle_ns += t1 - t0;
         extern _Atomic uint64_t vka_cat_ns[5], vka_img_create_ns, vka_up_total_ns, vka_up_total_bytes; uint64_t vka_exec_draws(void);
         uint64_t pso0 = 0, img0 = atomic_load(&vka_img_create_ns), up0 = atomic_load(&vka_up_total_ns), ub0 = atomic_load(&vka_up_total_bytes), dr0 = vka_exec_draws(); for (int k = 0; k < 5; k++) pso0 += atomic_load(&vka_cat_ns[k]);
+        const uint64_t psow0 = atomic_load(&vka_cat_ns[4]);
         uint64_t sc0[VS_N]; for (int k = 0; k < VS_N; k++) sc0[k] = atomic_load_explicit(&vka_stream_ctr[k], memory_order_relaxed);
         struct rusage ru0 = {0}; if (j.kind == J_SUB) getrusage(RUSAGE_THREAD, &ru0);   // (Lichii: the replay thread's page faults, for the slow-frame line)
         aff_check();
@@ -101,6 +114,13 @@ static void *worker_main(void *arg) {
             if (ru1.ru_majflt > ru0.ru_majflt) VKA_SC_ADD(VS_MAJF, ru1.ru_majflt - ru0.ru_majflt);
             if (ru1.ru_minflt > ru0.ru_minflt) VKA_SC_ADD(VS_MINF, ru1.ru_minflt - ru0.ru_minflt);
             uint64_t pso1 = 0, img1 = atomic_load(&vka_img_create_ns); for (int k = 0; k < 5; k++) pso1 += atomic_load(&vka_cat_ns[k]);
+            {   // Lichii: wall against CPU time (the rest blocked in the kernel), context switches, frame-path pipelines made and waited for (the slow-frame line)
+                const uint64_t psow1 = atomic_load(&vka_cat_ns[4]), w = psow1 - psow0;
+                VKA_SC_ADD(VS_WALL_NS, t2 - t1); VKA_SC_ADD(VS_CPU_NS, thread_cpu_ns() - c1);
+                if (ru1.ru_nvcsw > ru0.ru_nvcsw) VKA_SC_ADD(VS_VCSW, ru1.ru_nvcsw - ru0.ru_nvcsw);
+                if (ru1.ru_nivcsw > ru0.ru_nivcsw) VKA_SC_ADD(VS_IVCSW, ru1.ru_nivcsw - ru0.ru_nivcsw);
+                if (pso1 - pso0 > w) VKA_SC_ADD(VS_PSO_NS, pso1 - pso0 - w);
+                VKA_SC_ADD(VS_PSOW_NS, w); }
             if (pso1 > pso0) fritchii_hitch_add(4, pso1 - pso0);
             if (img1 > img0) fritchii_hitch_add(5, img1 - img0);
             // Fritchii: what a heavy submission's recording went to. Lichii: the first 2000 over 16 ms, and every one over 100 ms (the stalls late in a session), with the texture split

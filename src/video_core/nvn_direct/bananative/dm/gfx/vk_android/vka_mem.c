@@ -1230,7 +1230,7 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
             if (skip || parts_placed(&g_pool[i], a, e)) continue;
             if (g_pool[i].lazy == 2) busy = 1; else { k = i; break; }
         }
-        if (k < 0 && busy) { pthread_cond_wait(&g_lzcv, &g_pmu); pthread_mutex_unlock(&g_pmu); continue; }
+        if (k < 0 && busy) { const uint64_t w0 = now_ns(); pthread_cond_wait(&g_lzcv, &g_pmu); pthread_mutex_unlock(&g_pmu); VKA_SC_RADD(VS_PLACE_NS, now_ns() - w0); continue; }
         if (k < 0) { *ng = (negent){gen, a, e}; pthread_mutex_unlock(&g_pmu); return; }   // (gen read before the scan: a pool added since bumped it)
         if (ndone == NDONE) { pthread_mutex_unlock(&g_pmu); static _Atomic int nr; if (!atomic_fetch_add(&nr, 1)) VRED("the GPU is given %#lx+%#lx across more than %d memory pools placed by parts: the rest is not placed", (unsigned long)a, (unsigned long)(e - a), NDONE); return; }
         pool_ent pe = g_pool[k]; g_pool[k].lazy = 2;
@@ -1238,10 +1238,12 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
         uint64_t plo = pe.mem, phi = pe.mem + pe.size;
         int whole = !(pe.part && vkp_part(pe.mem, pe.size, a, e, part_gran(), &plo, &phi));
         seglist l = pe.segs; int lg = 0, span = 0; uint64_t tot = 0, t0 = mono_ns(), mine = 0;   // (l: the parts it holds already)
+        const long ff = vka_fph_begin();
         pthread_mutex_lock(&g_pl);
         int placed = place_pool(plo, phi - plo, &l, &lg, &tot, &mine);
         if (placed && !whole) { uintptr_t sa = a > pe.mem ? a : pe.mem, se = e < pe.mem + pe.size ? e : pe.mem + pe.size; span = !vka_addr(sa, se - sa, NULL, NULL, NULL); }
         pthread_mutex_unlock(&g_pl);
+        vka_fph_end(ff, VS_MAJF_PLACE); VKA_SC_RADD(VS_PLACE_N, 1); VKA_SC_RADD(VS_PLACE_NS, mono_ns() - t0);   // (Lichii: the slow-frame line)
         pthread_mutex_lock(&g_pmu);   // (mtl_pool_del waits while the pool is being placed: it is still in the table)
         uint32_t nparts = 0, nspan = 0; int was_held = 0;
         for (int i = 0; i < g_npool; i++) if (g_pool[i].id == pe.id) {

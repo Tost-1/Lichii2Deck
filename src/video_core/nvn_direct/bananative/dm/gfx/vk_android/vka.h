@@ -217,9 +217,20 @@ void vka_up_stats(uint64_t *batches, uint64_t *waits, double *wait_ms);
 // batch waits (n, ns), and the replay thread's page faults (major: read from swap or disk; minor)
 enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, VS_UP_NS, VS_UP_BYTES, VS_READ_NS, VS_SCAN_NS, VS_DEFER_N, VS_WAIT_N, VS_WAIT_NS, VS_MAJF, VS_MINF,
        VS_DED_N, VS_DED_NS, VS_SPW_N, VS_SPW_NS, VS_MEMW_N,   // Lichii: dedicated image allocations, waits for a spare block being made, textures held back for one
+       // Lichii: the replay thread's submissions: wall and CPU time, context switches, frame-path pipelines made and waited for, waits for the encoder thread, for the
+       // queue lock, vkQueueSubmit, GPU waits, contended texture lock, descriptor pools made, pools placed, and its major faults by phase (VS_MAJF: all of them)
+       VS_WALL_NS, VS_CPU_NS, VS_VCSW, VS_IVCSW, VS_PSO_NS, VS_PSOW_NS, VS_ENC_NS, VS_QLOCK_NS, VS_SUB_N, VS_SUB_NS, VS_GPUW_N, VS_GPUW_NS, VS_LOCK_NS,
+       VS_DPOOL_N, VS_DPOOL_NS, VS_PLACE_N, VS_PLACE_NS, VS_MAJF_TEX, VS_MAJF_PSO, VS_MAJF_SUB, VS_MAJF_PLACE,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
+extern _Thread_local int vka_on_replay;   // vka_worker.c: this is the replay thread (Lichii: what only it adds to the counters)
+#define VKA_SC_RADD(k, v) do { if (vka_on_replay) VKA_SC_ADD(k, v); } while (0)
+long vka_fph_begin(void); void vka_fph_end(long f0, int k);   // the replay thread's major faults in a phase, added to k (VS_MAJF_*); the outermost phase only
+static inline void vka_mutex_lock(pthread_mutex_t *m) {   // pthread_mutex_lock, the replay thread's wait counted when it was taken (VS_LOCK_NS)
+    if (!pthread_mutex_trylock(m)) return;
+    const uint64_t t0 = now_ns(); pthread_mutex_lock(m); VKA_SC_RADD(VS_LOCK_NS, now_ns() - t0);
+}
 int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n);   // vka_tex.c: the split between two snapshots, "" (0) when nothing happened
 uint64_t vka_job_frame(void);                       // vka_exec.c: the frame of the submission being replayed
 VkCommandBuffer vka_rp_cb(void);                    // the replay's command buffer being recorded (vka_exec.c; NULL: none)
