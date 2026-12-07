@@ -225,12 +225,25 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        // Lichii: the replay thread's kernel time in its submissions (reclaim and compaction run in the thread that allocates), images made: vkCreateImage and memory,
        // spare image blocks the spare thread made (n, ns: a block allocation takes locks a submission needs)
        VS_SYS_NS, VS_ICR_NS, VS_IMB_NS, VS_SPM_N, VS_SPM_NS,
+       // Lichii: of the storage checks, the write protection (nvn_dirty_protect) and the ASTC opacity scan; the submissions that ran beside an image memory allocation
+       VS_PROT_NS, VS_OPQ_NS, VS_SUBA_N, VS_SUBA_NS,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
 extern _Thread_local int vka_on_replay;   // vka_worker.c: this is the replay thread (Lichii: what only it adds to the counters)
 #define VKA_SC_RADD(k, v) do { if (vka_on_replay) VKA_SC_ADD(k, v); } while (0)
 long vka_fph_begin(void); void vka_fph_end(long f0, int k);   // the replay thread's major faults in a phase, added to k (VS_MAJF_*); the outermost phase only
+// Lichii: image memory allocations (blocks, dedicated) begun and ended (vka_imgmem.c). amdgpu makes a block under a lock its command submission takes, so a submission
+// beside a slow allocation waits for all of it: vka_sub_mark before vkQueueSubmit, vka_sub_note after (VS_SUB_*, and VS_SUBA_* when an allocation ran meanwhile)
+extern _Atomic uint64_t vka_imem_allocs[2];
+static inline uint64_t vka_sub_mark(void) {
+    const uint64_t b = atomic_load_explicit(&vka_imem_allocs[0], memory_order_relaxed), e = atomic_load_explicit(&vka_imem_allocs[1], memory_order_relaxed);
+    return b << 1 | (b != e);
+}
+static inline void vka_sub_note(uint64_t s0, uint64_t mark) {
+    const uint64_t dt = now_ns() - s0; VKA_SC_ADD(VS_SUB_N, 1); VKA_SC_ADD(VS_SUB_NS, dt);
+    if ((mark & 1) || atomic_load_explicit(&vka_imem_allocs[0], memory_order_relaxed) != mark >> 1) { VKA_SC_ADD(VS_SUBA_N, 1); VKA_SC_ADD(VS_SUBA_NS, dt); }
+}
 static inline void vka_mutex_lock(pthread_mutex_t *m) {   // pthread_mutex_lock, the replay thread's wait counted when it was taken (VS_LOCK_NS)
     if (!pthread_mutex_trylock(m)) return;
     const uint64_t t0 = now_ns(); pthread_mutex_lock(m); VKA_SC_RADD(VS_LOCK_NS, now_ns() - t0);
@@ -313,6 +326,9 @@ extern _Thread_local int vka_imem_rt;   // vka_imgmem.c (Lichii): set around vka
 extern _Thread_local int vka_imem_may_wait, vka_imem_refused;   // vka_imgmem.c: set around a texture's image creation when it may wait; refused: vka_imem_bind returned VK_NOT_READY (no block in line)
 int vka_imem_waiting(void);                 // a texture waits for a spare block now
 uint64_t vka_imem_spare_bytes(void);
+uint64_t vka_imem_ahead_bytes(void);        // Lichii: image memory made ahead and not taken yet (EDEN_NX2_NVN_IMEM_AHEAD_MB)
+void vka_imem_ahead_check(void);            // Lichii: the budget clock: the blocks made ahead given back when the switch went to 0 (live)
+uint64_t vka_mem_sys_avail(void);           // Lichii: the system's available memory now (vka_dev.c)
 uint64_t vka_mesh_ring_bytes(void);         // vka_draw.c: the mesh emulation's output ring (0 until its first draw)
 void vka_tex_pool_read(void);               // vka_tex.c: a draw or dispatch reads the texture pool by index (every registered ID may be sampled)
 void vka_tex_budget(void);   // images let go of when the device-local use nears the budget (vka_tex.c; the replay thread, between submissions)

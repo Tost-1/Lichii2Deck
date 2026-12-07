@@ -354,9 +354,9 @@ static uint64_t sub_ex(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwai
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nwait, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = sv};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nwait, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
                        .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
-    const uint64_t s0 = vka_on_replay ? now_ns() : 0; const long ff = vka_fph_begin();
+    const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0; const long ff = vka_fph_begin();
     VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(host ? V.q : V.qs[q], 1, &si, VK_NULL_HANDLE);
-    vka_fph_end(ff, VS_MAJF_SUB); if (s0) { VKA_SC_ADD(VS_SUB_N, 1); VKA_SC_ADD(VS_SUB_NS, now_ns() - s0); }   // (Lichii: the slow-frame line)
+    vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);   // (Lichii: the slow-frame line)
     if (signal) { if (r && V.multi) V.qseq[q]--; g_fq[signal % FQ_RING].fence = signal; g_fq[signal % FQ_RING].q = r ? -1 : q; g_fq[signal % FQ_RING].qv = qv; }   // (Lichii: one queue too, for vka_fence_signal)
     if (!r && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
     vka_qunlock();
@@ -807,6 +807,7 @@ void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget) {   // (th
     VkPhysicalDeviceMemoryBudgetPropertiesEXT b; VkPhysicalDeviceMemoryProperties2 p; heaps_read(&p, &b);
     uint64_t hu = 0, hb = 0; int pc = 0;
     for (uint32_t i = 0; i < p.memoryProperties.memoryHeapCount; i++) { hu += b.heapUsage[i]; hb += b.heapBudget[i]; }
+    { const uint64_t ah = vka_imem_ahead_bytes(); hu = hu > ah ? hu - ah : 0; }   // (Lichii: image memory made ahead and not taken yet counts once images take it)
     if (hb) pc = (int)(hu * 100 / hb);
     const int sp = host_budget ? (int)(host_use * 100 / host_budget) : 0;
     if (host_counts(hb) && sp > pc) pc = sp;
@@ -850,6 +851,11 @@ int vka_mem_sys_low(void) {   // MemAvailable under EDEN_NX2_NVN_SYS_LOW_MB (liv
     if (t - atomic_load(&g_avail_at) > 250000000ull) { atomic_store(&g_avail_at, t); atomic_store(&g_avail, read_kb(&g_avail_fd, "/proc/meminfo", "MemAvailable")); }
     const uint64_t a = atomic_load(&g_avail);
     return a && a < (uint64_t)lim << 20;
+}
+uint64_t vka_mem_sys_avail(void) {   // Lichii: MemAvailable now, bytes (0 without /proc/meminfo)
+    const uint64_t a = read_kb(&g_avail_fd, "/proc/meminfo", "MemAvailable");
+    atomic_store(&g_avail_at, now_ns()); atomic_store(&g_avail, a);
+    return a;
 }
 int vka_psi_mem(uint64_t *some_us, uint64_t *full_us) {
     const int fd = proc_fd(&g_psi_fd, "/proc/pressure/memory");
@@ -940,9 +946,9 @@ void vka_up_flush(void) {
     if (!r) {
         vks_queue_locked(&nw, ws, wv, wst);
         ti.waitSemaphoreValueCount = nw; ti.pWaitSemaphoreValues = wv; si.waitSemaphoreCount = nw; si.pWaitSemaphores = ws; si.pWaitDstStageMask = wst;
-        const uint64_t s0 = vka_on_replay ? now_ns() : 0; const long ff = vka_fph_begin();
+        const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0; const long ff = vka_fph_begin();
         r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, VK_NULL_HANDLE);
-        vka_fph_end(ff, VS_MAJF_SUB); if (s0) { VKA_SC_ADD(VS_SUB_N, 1); VKA_SC_ADD(VS_SUB_NS, now_ns() - s0); }
+        vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);
         g_uval_pub = v;
     }
     vka_qunlock();

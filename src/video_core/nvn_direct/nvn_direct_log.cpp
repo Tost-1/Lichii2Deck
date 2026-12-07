@@ -64,6 +64,11 @@ extern "C" int fritchii_oot_movie_bilinear(void) {
     return copy == nullptr || copy[0] != '0';
 }
 
+// Ocarina of Time is running (the replay's defaults for it, such as vka_imgmem.c's image memory made ahead)
+extern "C" int fritchii_oot_title(void) {
+    return Settings::GetCurrentProgramID() == VideoCommon::OotNetwork::ProgramId;
+}
+
 // Ocarina of Time's fog: its readers' light colours as the game submitted them (vka_draw.c fog_bind);
 // EDEN_NX2_OOT_FOG_SNAPSHOT=0 turns it off
 extern "C" int fritchii_oot_fog_snapshot(void) {

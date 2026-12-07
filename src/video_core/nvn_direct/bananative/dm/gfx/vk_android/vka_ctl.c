@@ -73,6 +73,7 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "EDEN_NX2_NVN_RT_COVER_PCT", "EDEN_NX2_NVN_RT_KEEP_MB", "EDEN_NX2_NVN_RT_PARK", "EDEN_NX2_NVN_RT_PARK_IDLE", "EDEN_NX2_NVN_RT_PARK_COVER_PCT",
                                      "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_BC", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
                                      "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_WAIT_SPIN_US", "EDEN_NX2_NVN_TINY_WATCH",
+                                     "EDEN_NX2_NVN_IMEM_AHEAD_MB", "EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB", "EDEN_NX2_NVN_IMEM_ROOM", "EDEN_NX2_NVN_STREAM_WARM",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 
@@ -239,7 +240,7 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
         if (lim > 0 && f >= 10) { const frec *a = &g_rec[(f - 9) % NREC], *b = &g_rec[(f - 8) % NREC];
             double vka_gpu_span_ms(uint64_t);
             if (a->frame == f - 9 && b->frame == f - 8 && (b->t - a->t) / 1e6 > lim) {
-                char sl[1600]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
+                char sl[2048]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
                 // (Lichii: and how long the whole system stalled on memory meanwhile: reclaim, compaction, refaults of any thread)
                 VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions; system memory stall (PSI) %.1f ms, all tasks %.1f ms%s%s", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
                      (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f - 9), vka_gpu_span_ms(f - 9), (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->disp - a->disp), (unsigned long long)(b->subs - a->subs),

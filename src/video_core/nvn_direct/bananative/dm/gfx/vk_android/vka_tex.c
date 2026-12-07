@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include "vka_zshare.h"
 
@@ -973,9 +975,11 @@ static uint8_t *unmapped_content(const tex_t *t) {
                                                               (unsigned long long)u, (unsigned long long)((t->L.size + 4095) >> 12), (const void *)t->mem);
     return c;
 }
+static void pf_used(const tex_t *t);
 static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // stamp, protect, then read (nvn_mtl.m pkg_upload): a write during the copy is seen at the next check
     const uint64_t s0 = now_ns();
-    im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);
+    im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size); VKA_SC_ADD(VS_PROT_NS, now_ns() - s0);
+    pf_used(t);
     if (vka_nan_on()) im->hash = mem_hash(t->mem, t->L.size);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);   // (a sparse pool's storage is read through its page table: upload_)
     if (!c && !im->vpool) c = unmapped_content(t);
@@ -986,6 +990,7 @@ static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   
 }
 static void upload_fill(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // the same without tracking (ST_FILL)
     const uint64_t s0 = now_ns();
+    pf_used(t);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);
     if (!c && !im->vpool) c = unmapped_content(t);
     VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0);
@@ -1632,19 +1637,58 @@ static void sb_hold(const tex_t *t) {   // caller holds g_tmu
 }
 // Storage the replay will read soon (a texture that may wait, at its registration: treg), read ahead on a thread of its own: madvise(MADV_WILLNEED) starts the reads of
 // what is in swap and never faults, whatever the guest maps or unmaps meanwhile (an error for a range that is not mapped is ignored). EDEN_NX2_NVN_STREAM_PREFETCH=0: off
-enum { PF_N = 1024 };
-static struct { uintptr_t a; size_t n; } g_pf[PF_N]; static uint64_t g_pf_in, g_pf_out, g_pf_n; static int g_pf_up;
+// Lichii: and warmed (EDEN_NX2_NVN_STREAM_WARM, live, default 1; 0: the read-ahead alone, as before): MADV_POPULATE_READ then maps the pages into the process in
+// 256 KiB steps (the address space lock is held one step at a time), so the replay's first read of the storage takes no fault: in Ocarina of Time's first turn
+// after its load on the Steam Deck the replay thread took 588 major faults making textures. Only reads: nothing is copied or decided ahead, the content is read at the
+// upload as before, and the guest's writes after it are caught by the write tracking armed there (nvn_dirty_protect). The thread runs at nice 10, beside the guest's
+// cores. The ring holds 8192 textures (1024 before: a load registers thousands at once); at each tracked upload from storage, its storage counts as warmed ahead,
+// still waiting in the ring, or never queued (the memory line)
+enum { PF_N = 8192, PF_SEEN = 16384, PF_STEP = 256 << 10 };
+static struct { uintptr_t a; size_t n; } g_pf[PF_N]; static uint64_t g_pf_in, g_pf_out, g_pf_n, g_pf_drop; static int g_pf_up;
 static pthread_mutex_t g_pfmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pfcv = PTHREAD_COND_INITIALIZER;
+static struct { uintptr_t a; int st; } g_pfs[PF_SEEN];   // (under g_pfmu) storage start -> 1 queued, 2 warmed
+static struct { uint64_t warmed, bytes, ns, at_use[3]; } PFS;   // (under g_pfmu) at_use: warmed ahead, still queued, never queued (from 64 KiB)
+// (a diagnostic's table: a slot whose storage was used keeps its address with state 0, so later lookups probe past it; full, the first slot is overwritten)
+static void pf_mark(uintptr_t a, int st) {   // caller holds g_pfmu; st 2 only marks storage still queued
+    const unsigned h = (unsigned)((a >> 12) * 0x9E3779B97F4A7C15ull >> 50);
+    for (unsigned k = 0; k < 8; k++) { typeof(g_pfs[0]) *s = &g_pfs[(h + k) % PF_SEEN];
+        if (s->a == a) { if (st == 1 || s->st == 1) s->st = st; return; }
+        if (st == 1 && (!s->a || !s->st)) { s->a = a; s->st = st; return; }
+        if (!s->a) return; }
+    if (st == 1) { g_pfs[h % PF_SEEN].a = a; g_pfs[h % PF_SEEN].st = st; }
+}
+static void pf_used(const tex_t *t) {   // a tracked upload reads t's storage now
+    if (!t->mem || t->L.size < 65536) return;
+    const uintptr_t a = (uintptr_t)t->mem & ~(uintptr_t)4095; const unsigned h = (unsigned)((a >> 12) * 0x9E3779B97F4A7C15ull >> 50); int st = 0;
+    pthread_mutex_lock(&g_pfmu);
+    for (unsigned k = 0; k < 8; k++) { typeof(g_pfs[0]) *s = &g_pfs[(h + k) % PF_SEEN]; if (s->a == a && s->st) { st = s->st; s->st = 0; break; } if (!s->a) break; }
+    PFS.at_use[st == 2 ? 0 : st == 1 ? 1 : 2]++;
+    pthread_mutex_unlock(&g_pfmu);
+}
 static void pf_wake(void) { pthread_mutex_lock(&g_pfmu); pthread_cond_broadcast(&g_pfcv); pthread_mutex_unlock(&g_pfmu); }
 static void *pf_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-prefetch");
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);   // (Lichii: below the guest's cores and the replay)
+    int populate = 0;   // (a kernel without MADV_POPULATE_READ: the read-ahead alone)
+    { void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p != MAP_FAILED) { populate = !madvise(p, 4096, 22 /* MADV_POPULATE_READ, Linux 5.14 */); munmap(p, 4096); }
+      if (!populate) VLOG("texture storage read ahead without warming: no MADV_POPULATE_READ (%s)", strerror(errno)); }
     for (;;) {
         pthread_mutex_lock(&g_pfmu);
         while (g_pf_in == g_pf_out && !vka_leaving()) pthread_cond_wait(&g_pfcv, &g_pfmu);
         if (vka_leaving()) { pthread_mutex_unlock(&g_pfmu); break; }
         const uintptr_t a = g_pf[g_pf_out % PF_N].a; const size_t n = g_pf[g_pf_out % PF_N].n; g_pf_out++;
         pthread_mutex_unlock(&g_pfmu);
+        const uint64_t t0 = now_ns();
         madvise((void *)a, n, MADV_WILLNEED);
+        const int warm = populate && VKA_ENV("EDEN_NX2_NVN_STREAM_WARM", 1) > 0;
+        int ok = warm;
+        for (size_t o = 0; ok && o < n; o += PF_STEP)
+            ok = !madvise((void *)(a + o), n - o < PF_STEP ? n - o : PF_STEP, 22 /* MADV_POPULATE_READ */);   // (an error: part of it not mapped or not readable now, left)
+        pthread_mutex_lock(&g_pfmu);
+        if (ok) { PFS.warmed++; PFS.bytes += n; pf_mark(a, 2); }
+        PFS.ns += now_ns() - t0;
+        pthread_mutex_unlock(&g_pfmu);
     }
     return NULL;
 }
@@ -1653,7 +1697,8 @@ static void stream_prefetch(const tex_t *t) {
     const uintptr_t a = (uintptr_t)t->mem & ~(uintptr_t)4095, e = ((uintptr_t)t->mem + t->L.size + 4095) & ~(uintptr_t)4095;
     pthread_mutex_lock(&g_pfmu);
     if (!g_pf_up) g_pf_up = vka_thread(pf_main, NULL, pf_wake) ? -1 : 1;
-    if (g_pf_up > 0 && g_pf_in - g_pf_out < PF_N) { g_pf[g_pf_in % PF_N].a = a; g_pf[g_pf_in % PF_N].n = e - a; g_pf_in++; g_pf_n++; pthread_cond_signal(&g_pfcv); }
+    if (g_pf_up > 0 && g_pf_in - g_pf_out < PF_N) { g_pf[g_pf_in % PF_N].a = a; g_pf[g_pf_in % PF_N].n = e - a; g_pf_in++; g_pf_n++; pf_mark(a, 1); pthread_cond_signal(&g_pfcv); }
+    else if (g_pf_up > 0) g_pf_drop++;
     pthread_mutex_unlock(&g_pfmu);
 }
 _Atomic uint64_t vka_stream_ctr[VS_N];
@@ -1665,21 +1710,21 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     if (d[VS_IMG_N] || d[VS_MEM_N] || d[VS_DED_N] || d[VS_SPW_N] || d[VS_MEMW_N] || d[VS_SPM_N] || d[VS_SCR_N] || d[VS_UP_N] || d[VS_READ_NS] || d[VS_SCAN_NS] || d[VS_DEFER_N] || d[VS_WAIT_N])
         k = snprintf(o, n, "textures: %llu images made in %.1f ms (vkCreateImage %.1f ms, memory %.1f ms; image blocks allocated in line %llu times in %.1f ms, dedicated %llu in %.1f ms, waited for a spare block %llu times in %.1f ms, "
                            "%llu textures held back for one; spare blocks made meanwhile %llu in %.1f ms; staging %llu times in %.1f ms), %llu uploads in %.1f ms (%.1f MiB; reading / converting "
-                           "storage %.1f ms), storage checks %.1f ms, %llu waiting for the budget (%d pool IDs held now); upload waits %llu in %.1f ms",
+                           "storage %.1f ms), storage checks %.1f ms (write protection %.1f ms, ASTC opacity %.1f ms), %llu waiting for the budget (%d pool IDs held now); upload waits %llu in %.1f ms",
                      (unsigned long long)d[VS_IMG_N], d[VS_IMG_NS] / 1e6, d[VS_ICR_NS] / 1e6, d[VS_IMB_NS] / 1e6, (unsigned long long)d[VS_MEM_N], d[VS_MEM_NS] / 1e6, (unsigned long long)d[VS_DED_N], d[VS_DED_NS] / 1e6,
                      (unsigned long long)d[VS_SPW_N], d[VS_SPW_NS] / 1e6, (unsigned long long)d[VS_MEMW_N], (unsigned long long)d[VS_SPM_N], d[VS_SPM_NS] / 1e6, (unsigned long long)d[VS_SCR_N], d[VS_SCR_NS] / 1e6,
-                     (unsigned long long)d[VS_UP_N], d[VS_UP_NS] / 1e6, d[VS_UP_BYTES] / 1048576.0, d[VS_READ_NS] / 1e6, d[VS_SCAN_NS] / 1e6, (unsigned long long)d[VS_DEFER_N], g_tl_held,
+                     (unsigned long long)d[VS_UP_N], d[VS_UP_NS] / 1e6, d[VS_UP_BYTES] / 1048576.0, d[VS_READ_NS] / 1e6, d[VS_SCAN_NS] / 1e6, d[VS_PROT_NS] / 1e6, d[VS_OPQ_NS] / 1e6, (unsigned long long)d[VS_DEFER_N], g_tl_held,
                      (unsigned long long)d[VS_WAIT_N], d[VS_WAIT_NS] / 1e6);
     if (k < 0) k = 0;
     if ((size_t)k >= n) return 1;
     // Lichii: the rest of the replay thread's time in its submissions: CPU against wall (blocked = in the kernel: faults, locks, waits), and what it waited for
     const uint64_t ph = d[VS_MAJF_TEX] + d[VS_MAJF_PSO] + d[VS_MAJF_SUB] + d[VS_MAJF_PLACE];
     snprintf(o + k, n - (size_t)k, "%sreplay thread: CPU %.1f of %.1f ms (kernel %.1f ms; blocked %.1f ms; %llu voluntary, %llu involuntary switches); pipelines made %.1f ms, waited for %.1f ms; encoder waits %.1f ms; "
-                                   "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms; GPU waits %llu in %.1f ms; texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
+                                   "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms; texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
                                    "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor",
              k ? "; " : "", d[VS_CPU_NS] / 1e6, d[VS_WALL_NS] / 1e6, d[VS_SYS_NS] / 1e6, d[VS_WALL_NS] > d[VS_CPU_NS] ? (d[VS_WALL_NS] - d[VS_CPU_NS]) / 1e6 : 0.0, (unsigned long long)d[VS_VCSW],
              (unsigned long long)d[VS_IVCSW], d[VS_PSO_NS] / 1e6, d[VS_PSOW_NS] / 1e6, d[VS_ENC_NS] / 1e6, d[VS_QLOCK_NS] / 1e6, (unsigned long long)d[VS_SUB_N], d[VS_SUB_NS] / 1e6,
-             (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
+             (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
              d[VS_PLACE_NS] / 1e6, (unsigned long long)d[VS_MAJF], (unsigned long long)d[VS_MAJF_TEX], (unsigned long long)d[VS_MAJF_PSO], (unsigned long long)d[VS_MAJF_SUB],
              (unsigned long long)d[VS_MAJF_PLACE], (unsigned long long)(d[VS_MAJF] > ph ? d[VS_MAJF] - ph : 0), (unsigned long long)d[VS_MINF]);
     return 1;
@@ -1710,7 +1755,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             return NULL;
         }
         ff = vka_fph_begin();   // (Lichii: the replay thread's faults while it makes the texture: the slow-frame line)
-        int bc1x; { const uint64_t s0 = now_ns(); bc1x = astc_bc1(t, &f); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); }
+        int bc1x; { const uint64_t s0 = now_ns(); bc1x = astc_bc1(t, &f); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); VKA_SC_ADD(VS_OPQ_NS, now_ns() - s0); }
         // (not an image whose pool was finalized: a new pool over the same memory has new content. Shared with a texture of another live pool, the image follows the newest one's)
         for (int i = t->mem ? memidx_first((uintptr_t)t->mem) : g_nidx; i < g_nidx && g_idx[i].lo == (uintptr_t)t->mem && !im; i++) { vka_img *o = g_idx[i].im;
             if (!same_shape(o, t, &f, 1) || img_pool_dead(o) || (o->base && sparse_gpu(t, &f))) continue;   // (drawn into at level 0)
@@ -2243,6 +2288,7 @@ void vka_tex_budget(void) {
     vka_mem_pressure_update(have ? usage : 0, have ? budget : 0);
     const int tight = vka_mem_tight();
     if (vka_mem_pressure() >= VKA_ENV("EDEN_NX2_NVN_SPARE_DROP_PCT", 95) && g_tick % 64 == 32) vka_imem_spares_drop();   // (Lichii: kept while tight, given back only when memory is nearly gone)
+    if (g_tick % 64 == 48) vka_imem_ahead_check();
     if (g_tick % 64 == 0) blocks_compact();
     if (g_tick % 16 == 8) superseded_targets(tight);
     static uint64_t vram_at; uint64_t vnow = now_ns();
@@ -2267,15 +2313,17 @@ void vka_tex_budget(void) {
           const size_t l = strlen(bt);   // (Lichii: BC1 by the exact alpha test; as BC3 they would take twice their bytes)
           snprintf(bt + l, sizeof bt - l, "; ASTC made BC1 by the exact alpha test %llu (%.0f MiB as made, as much saved), opaque scans %.0f ms", (unsigned long long)g_bc1x_n, g_bc1x_b / 1048576.0, g_bc1x_ns / 1e6); }
         pthread_mutex_unlock(&g_tmu);
-        pthread_mutex_lock(&g_pfmu); const uint64_t pfn = g_pf_n; pthread_mutex_unlock(&g_pfmu);
+        pthread_mutex_lock(&g_pfmu); const uint64_t pfn = g_pf_n, pfd = g_pf_drop; const typeof(PFS) pfs = PFS; pthread_mutex_unlock(&g_pfmu);
         VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made), kept it: content not "
              "from storage %llu, one level %llu, multisampled / no pool / sparse %llu, target %llu, linear / compressible / sparse flags %llu, under the size %llu; %s; ASTC kept BC3 for alpha %llu, "
              "over 64 MiB %llu, no pool %llu, unmapped pages %llu, empty storage %llu; spare image blocks %.0f MiB; mesh emulation ring %.0f MiB; streaming budget: textures held back %llu times, "
-             "%d pool IDs held now, %llu storage read-aheads; images made for finalized textures %llu for pool-reading shaders, %llu otherwise (%.0f MiB); %s", pr, tight ? ", tight" : "", ps,
+             "%d pool IDs held now, %llu storage read-aheads (%llu dropped, the ring full), warmed ahead %llu (%.0f MiB) in %.0f ms off the frame path (EDEN_NX2_NVN_STREAM_WARM), "
+             "at the first upload %llu warmed, %llu not yet, %llu never queued; images made for finalized textures %llu for pool-reading shaders, %llu otherwise (%.0f MiB); %s", pr, tight ? ", tight" : "", ps,
              (unsigned long long)evn, evb / 1048576.0, (unsigned long long)ern, erb / 1048576.0, (unsigned long long)trn, trb / 1048576.0, (unsigned long long)tw[0], (unsigned long long)tw[1],
              (unsigned long long)tw[2], (unsigned long long)tw[3], (unsigned long long)tw[4], (unsigned long long)tw[5], bt, (unsigned long long)w0, (unsigned long long)w1,
              (unsigned long long)w2, (unsigned long long)w3, (unsigned long long)w4, vka_imem_spare_bytes() / 1048576.0, vka_mesh_ring_bytes() / 1048576.0, (unsigned long long)sbh, tlh,
-             (unsigned long long)pfn, (unsigned long long)rn1, (unsigned long long)rn0, rb / 1048576.0, lg);
+             (unsigned long long)pfn, (unsigned long long)pfd, (unsigned long long)pfs.warmed, pfs.bytes / 1048576.0, pfs.ns / 1e6, (unsigned long long)pfs.at_use[0],
+             (unsigned long long)pfs.at_use[1], (unsigned long long)pfs.at_use[2], (unsigned long long)rn1, (unsigned long long)rn0, rb / 1048576.0, lg);
     }
     // Lichii: while memory is tight, every 16 ticks a wide pass: images in shared blocks too (their room goes to the next images instead of new blocks, and blocks_compact
     // gives back the blocks that empty), idle EDEN_NX2_NVN_IDLE_TICKS (default 2400) ticks, down to 10 % under the tight mark; while shaders read the texture pool by index

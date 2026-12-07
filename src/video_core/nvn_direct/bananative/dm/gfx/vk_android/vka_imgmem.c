@@ -16,6 +16,7 @@
 #include "vka_extents.h"
 #include "vka_zshare.h"
 #include <stdlib.h>
+#include <sys/mman.h>
 
 #define UNIT 256ull
 #define BLOCK (64ull << 20)
@@ -34,6 +35,13 @@ static pthread_mutex_t g_imu = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t blocks, runs, run_bytes, req_bytes, ded, ded_bytes, freed, fail, block_bytes, kb[2], kr[2]; } S;
 _Thread_local int vka_imem_rt;
 static int rt_blocks(void) { return VKA_ENV("EDEN_NX2_NVN_IMEM_RT_BLOCKS", 1) != 0; }   // (a block keeps its list: one made before a change is freed into it)
+_Atomic uint64_t vka_imem_allocs[2];   // Lichii: allocations begun, ended (vka_sub_mark)
+static VkResult alloc_mem(const VkMemoryAllocateInfo *ai, VkDeviceMemory *dm) {
+    atomic_fetch_add_explicit(&vka_imem_allocs[0], 1, memory_order_relaxed);
+    const VkResult r = vk.vkAllocateMemory(V.dev, ai, NULL, dm);
+    atomic_fetch_add_explicit(&vka_imem_allocs[1], 1, memory_order_relaxed);
+    return r;
+}
 
 // Shared memory for the image (it fits a block): 1, or 0 (a dedicated allocation)
 static int sharable(VkImage img, uint32_t type, const VkMemoryRequirements *mr) {
@@ -50,7 +58,7 @@ static VkResult dedicated(VkImage img, uint32_t type, const VkMemoryRequirements
     VkMemoryDedicatedAllocateInfo dai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = img};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &dai, .allocationSize = mr->size, .memoryTypeIndex = type};
     VkResult r; const uint64_t t0 = now_ns();
-    r = vk.vkAllocateMemory(V.dev, &ai, NULL, &m->dm); VKA_SC_ADD(VS_DED_N, 1); VKA_SC_ADD(VS_DED_NS, now_ns() - t0);   // (Lichii: the slow-frame line)
+    r = alloc_mem(&ai, &m->dm); VKA_SC_ADD(VS_DED_N, 1); VKA_SC_ADD(VS_DED_NS, now_ns() - t0);   // (Lichii: the slow-frame line)
     if (r) { m->dm = VK_NULL_HANDLE; return r; }
     if ((r = vk.vkBindImageMemory(V.dev, img, m->dm, 0))) { vk.vkFreeMemory(V.dev, m->dm, NULL); m->dm = VK_NULL_HANDLE; return r; }
     m->size = mr->size;
@@ -95,22 +103,65 @@ static struct { uint64_t made, made_ns, made_max, taken, failed, inl, inl_ns, in
 _Thread_local int vka_imem_may_wait, vka_imem_refused;
 static int spares_want(void) { int n = VKA_ENV("EDEN_NX2_NVN_IMEM_SPARES", 1); return n < 0 ? 0 : n > NSPARE ? NSPARE : n; }
 static void mw_clear(int l) { if (g_spare_mw[l]) { g_spare_mw[l] = 0; atomic_fetch_sub(&g_mwait, 1); } }   // (caller holds g_smu)
+// Lichii: image memory made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB, live; default 3072 for Ocarina of Time on a small device, else 0): 64 MiB blocks of the memory type of the
+// first block asked for, made by the spare thread from then on while the system has more than EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB (live, default 2048) available, and taken
+// before any spare. Ocarina of Time's first turn after its load made 2.6 GiB of blocks in 20 s on the Steam Deck while the system swapped; amdgpu makes a block under a
+// lock its command submission takes, so every vkQueueSubmit over 50 ms in that turn (29, 7.1 s in all) waited exactly as long as a spare block being made (up to 0.8 s).
+// Made at the start, they are allocated while memory is free. Until taken they do not count in the pressure (vka_mem_pressure_update). 0 live: the untaken ones given back
+static iblock *g_ahead; static uint32_t g_ahead_type = UINT32_MAX; static _Atomic uint64_t g_ahead_held;
+static struct { uint64_t made, bytes, ns, max, taken, back, stop_avail; int stop; } AH;   // (under g_smu) stop: 1 the floor, 2 memory tight, 3 an allocation failed
+static uint64_t ahead_target(void) {
+    static int def = -1; if (def < 0) { int fritchii_oot_title(void); def = fritchii_oot_title() && vka_small_device() ? 3072 : 0; }
+    const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_MB", def); return mb > 0 ? (uint64_t)mb << 20 : 0;
+}
+static int ahead_want(void) { return g_ahead_type != UINT32_MAX && !AH.stop && AH.bytes + BLOCK <= ahead_target(); }   // (caller holds g_smu)
+// Lichii: room made before a block allocation of the spare thread while the system's available memory is low (EDEN_NX2_NVN_IMEM_ROOM, live, default 1): the block's size of
+// anonymous memory written and given back, so the kernel reclaims for it here, before amdgpu takes the lock its submissions wait for, and finds the block's pages free
+static struct { uint64_t n, ns; } RM;   // (under g_smu)
+static uint64_t room_make(uint64_t bytes) {   // the time it took (0: not made)
+    if (VKA_ENV("EDEN_NX2_NVN_IMEM_ROOM", 1) <= 0 || !vka_mem_sys_low()) return 0;
+    const uint64_t t0 = now_ns();
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    madvise(p, bytes, MADV_NOHUGEPAGE);   // (no compaction for huge pages)
+    if (madvise(p, bytes, 23 /* MADV_POPULATE_WRITE, Linux 5.14 */)) for (uint64_t o = 0; o < bytes; o += 4096) ((volatile uint8_t *)p)[o] = 1;
+    munmap(p, bytes);
+    return now_ns() - t0;
+}
+static iblock *block_new(uint32_t type, uint64_t bsize, uint64_t *ns, uint64_t *room) {   // a block allocated here (the spare thread), NULL when it could not be
+    *room = room_make(bsize);
+    iblock *nb = calloc(1, sizeof *nb);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bsize, .memoryTypeIndex = type};
+    const uint64_t t0 = now_ns();
+    int ok = nb && vke_init(&nb->free, (uint32_t)(bsize / UNIT)) && !alloc_mem(&ai, &nb->dm);
+    *ns = now_ns() - t0;
+    if (nb && !ok) { vke_fini(&nb->free); free(nb); nb = NULL; }
+    if (nb) nb->size = bsize;   // (its own size: the list's may change with the pressure meanwhile)
+    return nb;
+}
 static void *spare_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-imem-spare");
     pthread_mutex_lock(&g_smu);
     for (;;) {
         int l = 0; for (; l < NLIST && !(g_spare_want[l] && g_nspare[l] < spares_want()); l++) {}
+        if (l == NLIST && ahead_want()) {   // (Lichii: no spare asked for: the next block ahead)
+            const uint32_t type = g_ahead_type;
+            pthread_mutex_unlock(&g_smu);
+            const uint64_t av = vka_mem_sys_avail(), fl = (uint64_t)VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB", 2048) << 20;
+            const int stop = av && av < fl + BLOCK ? 1 : vka_mem_tight() ? 2 : 0;
+            uint64_t dt = 0, rm = 0; iblock *nb = stop ? NULL : block_new(type, BLOCK, &dt, &rm);
+            pthread_mutex_lock(&g_smu);
+            if (rm) { RM.n++; RM.ns += rm; }
+            if (nb) { nb->type = type; nb->next = g_ahead; g_ahead = nb; AH.made++; AH.bytes += BLOCK; AH.ns += dt; if (dt > AH.max) AH.max = dt; atomic_fetch_add(&g_ahead_held, BLOCK); }
+            else { AH.stop = stop ? stop : 3; AH.stop_avail = av; }
+            continue;
+        }
         if (l == NLIST) { pthread_cond_wait(&g_scv, &g_smu); continue; }
         const uint64_t bsize = g_spare_size[l]; g_spare_busy[l] = 1;
         pthread_mutex_unlock(&g_smu);
-        iblock *nb = calloc(1, sizeof *nb);
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bsize, .memoryTypeIndex = (uint32_t)l / 2};
-        const uint64_t t0 = now_ns();
-        int ok = nb && vke_init(&nb->free, (uint32_t)(bsize / UNIT)) && !vk.vkAllocateMemory(V.dev, &ai, NULL, &nb->dm);
-        const uint64_t dt = now_ns() - t0;
-        if (nb && !ok) { vke_fini(&nb->free); free(nb); nb = NULL; }
-        if (nb) nb->size = bsize;   // (its own size: the list's may change with the pressure meanwhile)
+        uint64_t dt = 0, rm = 0; iblock *nb = block_new((uint32_t)l / 2, bsize, &dt, &rm);
         pthread_mutex_lock(&g_smu);
+        if (rm) { RM.n++; RM.ns += rm; }
         g_spare_busy[l] = 0;
         if (nb) { g_spare[l][g_nspare[l]++] = nb; SP.made++; SP.made_ns += dt; if (dt > SP.made_max) SP.made_max = dt; VKA_SC_ADD(VS_SPM_N, 1); VKA_SC_ADD(VS_SPM_NS, dt); }
         else { SP.failed++; g_spare_want[l] = 0; }   // (asked for again at the next take)
@@ -120,13 +171,24 @@ static void *spare_main(void *arg) {
     return NULL;
 }
 // The list's spare (NULL: none ready), and a request for the next. *wait: 1 = none ready and the caller may wait for it (vka_imem_may_wait)
+static void spare_thread(void) { if (!g_spare_thr) { pthread_t t; g_spare_thr = pthread_create(&t, NULL, spare_main, NULL) ? -1 : 1; if (g_spare_thr > 0) pthread_detach(t); } }   // (caller holds g_smu)
+static iblock *ahead_take(uint32_t type) {   // Lichii: a block made ahead of the memory type (NULL: none); the first call starts making them
+    if (!atomic_load_explicit(&g_ahead_held, memory_order_relaxed) && (g_ahead_type != UINT32_MAX || !ahead_target())) return NULL;   // (a racy look: a block made meanwhile waits for the next call)
+    pthread_mutex_lock(&g_smu);
+    if (g_ahead_type == UINT32_MAX && ahead_target()) { g_ahead_type = type; spare_thread(); pthread_cond_signal(&g_scv); }
+    iblock *b = NULL;
+    if (g_ahead && type == g_ahead_type) { b = g_ahead; g_ahead = b->next; b->next = NULL; AH.taken++; atomic_fetch_sub(&g_ahead_held, b->size); }
+    pthread_mutex_unlock(&g_smu);
+    return b;
+}
 static iblock *spare_take(uint32_t list, uint64_t bsize, int *wait) {
     static int on = -1; if (on < 0) on = (int)VKA_ENV("FRITCHII_IMEM_SPARE", 1);
     *wait = 0;
+    { iblock *a = ahead_take(list / 2); if (a) return a; }
     if (!on || !spares_want() || (vka_mem_tight() && !VKA_ENV("EDEN_NX2_NVN_SPARES_TIGHT", 1))) return NULL;
     const int wait_on = VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1) != 0;
     pthread_mutex_lock(&g_smu);
-    if (!g_spare_thr) { pthread_t t; g_spare_thr = pthread_create(&t, NULL, spare_main, NULL) ? -1 : 1; if (g_spare_thr > 0) pthread_detach(t); }
+    spare_thread();
     g_spare_size[list] = bsize; g_spare_want[list] = 1; pthread_cond_signal(&g_scv);
     iblock *b = NULL;
     if (!g_nspare[list] && g_spare_thr > 0 && vka_imem_may_wait && !SP.failed) {   // (after a failed spare, in line as before)
@@ -148,8 +210,19 @@ void vka_imem_spares_drop(void) {
     iblock *gone[NLIST * NSPARE]; int n = 0;
     pthread_mutex_lock(&g_smu);
     for (int l = 0; l < NLIST; l++) { while (g_nspare[l]) gone[n++] = g_spare[l][--g_nspare[l]]; g_spare_want[l] = 0; mw_clear(l); }   // (Lichii: no texture waits for a spare no longer asked for)
+    iblock *ah = g_ahead; g_ahead = NULL; for (iblock *b = ah; b; b = b->next) { AH.back++; atomic_fetch_sub(&g_ahead_held, b->size); }   // (Lichii: and the blocks made ahead)
     pthread_mutex_unlock(&g_smu);
     for (int i = 0; i < n; i++) { vk.vkFreeMemory(V.dev, gone[i]->dm, NULL); vke_fini(&gone[i]->free); free(gone[i]); }
+    for (iblock *b = ah, *nx; b; b = nx) { nx = b->next; vk.vkFreeMemory(V.dev, b->dm, NULL); vke_fini(&b->free); free(b); }
+}
+uint64_t vka_imem_ahead_bytes(void) { return atomic_load_explicit(&g_ahead_held, memory_order_relaxed); }
+void vka_imem_ahead_check(void) {   // (Lichii: EDEN_NX2_NVN_IMEM_AHEAD_MB=0 live: the untaken blocks given back)
+    if (!vka_imem_ahead_bytes() || ahead_target()) return;
+    pthread_mutex_lock(&g_smu);
+    iblock *ah = g_ahead; g_ahead = NULL; uint64_t n = 0; for (iblock *b = ah; b; b = b->next) { n++; AH.back++; atomic_fetch_sub(&g_ahead_held, b->size); }
+    pthread_mutex_unlock(&g_smu);
+    for (iblock *b = ah, *nx; b; b = nx) { nx = b->next; vk.vkFreeMemory(V.dev, b->dm, NULL); vke_fini(&b->free); free(b); }
+    if (n) VLOG("image memory made ahead: %llu untaken blocks given back (EDEN_NX2_NVN_IMEM_AHEAD_MB=0)", (unsigned long long)n);
 }
 uint64_t vka_imem_spare_bytes(void) {
     uint64_t b = 0; pthread_mutex_lock(&g_smu); for (int l = 0; l < NLIST; l++) for (int i = 0; i < g_nspare[l]; i++) b += g_spare[l][i]->size; pthread_mutex_unlock(&g_smu); return b;
@@ -179,7 +252,7 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
             nb = calloc(1, sizeof *nb);
             VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bsize, .memoryTypeIndex = type};
             const uint64_t t0 = now_ns();
-            ok = nb && vke_init(&nb->free, (uint32_t)(bsize / UNIT)) && !vk.vkAllocateMemory(V.dev, &ai, NULL, &nb->dm);
+            ok = nb && vke_init(&nb->free, (uint32_t)(bsize / UNIT)) && !alloc_mem(&ai, &nb->dm);
             const uint64_t dt = now_ns() - t0;
             VKA_SC_ADD(VS_MEM_N, 1); VKA_SC_ADD(VS_MEM_NS, dt);
             pthread_mutex_lock(&g_smu); SP.inl++; SP.inl_ns += dt; if (dt > SP.inl_max) SP.inl_max = dt; pthread_mutex_unlock(&g_smu);
@@ -220,7 +293,7 @@ VkResult vka_imem_bind_zero(VkImage img, uint32_t type, const VkMemoryRequiremen
     VkResult r;
     if (i < 0) {   // the key's first image: its allocation (callers hold vka_tex.c's table lock, so no other image of the key comes meanwhile)
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr->size, .memoryTypeIndex = type};
-        if ((r = vk.vkAllocateMemory(V.dev, &ai, NULL, &dm))) return r;
+        if ((r = alloc_mem(&ai, &dm))) return r;
         if ((r = vk.vkBindImageMemory(V.dev, img, dm, 0))) { vk.vkFreeMemory(V.dev, dm, NULL); return r; }
         pthread_mutex_lock(&g_imu); int k = vkz_add(&Z, key, klen, (uint64_t)(uintptr_t)dm, mr->size); pthread_mutex_unlock(&g_imu);
         if (k < 0) { m->dm = dm; return VK_SUCCESS; }   // no room in the table: the allocation is this image's own (size 0: freed outside the stats)
@@ -286,6 +359,12 @@ void vka_imem_stats(char *o, size_t n) {
         snprintf(o + l, n - l, "; spare blocks: %llu made ahead in %.0f ms (longest %.1f ms), %llu taken, %llu failed; textures held back for one %llu times; waited for one being made %llu times "
                                "(%.1f ms); blocks allocated in line %llu (%.1f ms, longest %.1f ms)", (unsigned long long)SP.made, SP.made_ns / 1e6, SP.made_max / 1e6, (unsigned long long)SP.taken,
                  (unsigned long long)SP.failed, (unsigned long long)SP.held, (unsigned long long)SP.waits, SP.wait_ns / 1e6, (unsigned long long)SP.inl, SP.inl_ns / 1e6, SP.inl_max / 1e6);
+        static const char *const stop[] = {"", "; stopped at the floor (EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB), ", "; stopped: memory tight", "; stopped: an allocation failed"};
+        char sa[64] = ""; if (AH.stop == 1) snprintf(sa, sizeof sa, "%.0f MiB available", AH.stop_avail / 1048576.0);
+        l = strlen(o);   // Lichii: the blocks made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB) and the room made before blocks (EDEN_NX2_NVN_IMEM_ROOM)
+        snprintf(o + l, n - l, "; made ahead: %llu blocks (%.0f MiB of %.0f) in %.0f ms (longest %.1f ms), taken %llu, %.0f MiB untaken, given back %llu%s%s; room made before a block %llu times in %.0f ms",
+                 (unsigned long long)AH.made, AH.bytes / 1048576.0, ahead_target() / 1048576.0, AH.ns / 1e6, AH.max / 1e6, (unsigned long long)AH.taken, vka_imem_ahead_bytes() / 1048576.0,
+                 (unsigned long long)AH.back, stop[AH.stop & 3], sa, (unsigned long long)RM.n, RM.ns / 1e6);
         pthread_mutex_unlock(&g_smu); }
     if (Z.made) { uint64_t zi, za, zb, zs; vkz_stats(&Z, &zi, &za, &zb, &zs); size_t l = strlen(o);
         snprintf(o + l, n - l, "; zero-shared: %llu images in %llu allocations (%.0f MiB, %.0f MiB saved), %llu made their own", (unsigned long long)zi, (unsigned long long)za, zb / 1048576.0, zs / 1048576.0, (unsigned long long)Z.owned); }
@@ -296,6 +375,8 @@ uint64_t vka_imem_allocations(void) { pthread_mutex_lock(&g_imu); uint64_t c = S
 void vka_imem_destroy(void) {
     for (int t = 0; t < 4 * VK_MAX_MEMORY_TYPES; t++)
         for (iblock *b = g_blocks[t], *n; b; b = n) { n = b->next; vk.vkFreeMemory(V.dev, b->dm, NULL); vke_fini(&b->free); free(b); }
+    for (iblock *b = g_ahead, *n; b; b = n) { n = b->next; vk.vkFreeMemory(V.dev, b->dm, NULL); vke_fini(&b->free); free(b); }   // (Lichii: untaken blocks made ahead)
+    g_ahead = NULL; atomic_store(&g_ahead_held, 0);
     for (int i = 0; i < Z.n; i++) vk.vkFreeMemory(V.dev, (VkDeviceMemory)(uintptr_t)Z.e[i].h, NULL);   // (none: freed with their last image)
     free(Z.e);
 }

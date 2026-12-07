@@ -128,7 +128,7 @@ static void *worker_main(void *arg) {
             // Fritchii: what a heavy submission's recording went to. Lichii: the first 2000 over 16 ms, and every one over 100 ms (the stalls late in a session), with the texture split
             if (t2 - t1 > 16000000ull) { static _Atomic int nh; if (atomic_fetch_add(&nh, 1) < 2000 || t2 - t1 > 100000000ull) {
                 uint64_t sc1[VS_N]; for (int k = 0; k < VS_N; k++) sc1[k] = atomic_load_explicit(&vka_stream_ctr[k], memory_order_relaxed);
-                char sl[1600]; vka_stream_line(sc0, sc1, sl, sizeof sl);
+                char sl[2048]; vka_stream_line(sc0, sc1, sl, sizeof sl);
                 VLOG("heavy submission (fence %llu, %d command buffers): recorded in %.1f ms: %llu draws, texture uploads %.1f ms (%.1f MiB), pipelines %.1f ms, image creates %.1f ms%s%s",
                      (unsigned long long)j.fence, j.nh, (t2 - t1) / 1e6, (unsigned long long)(vka_exec_draws() - dr0), (atomic_load(&vka_up_total_ns) - up0) / 1e6,
                      (atomic_load(&vka_up_total_bytes) - ub0) / 1048576.0, (pso1 - pso0) / 1e6, (img1 - img0) / 1e6, sl[0] ? "; " : "", sl); } } }
