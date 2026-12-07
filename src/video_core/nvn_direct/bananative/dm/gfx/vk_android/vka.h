@@ -281,9 +281,10 @@ int vka_astc_opaque(const void *blocks, size_t n);   // the ASTC blocks decode w
 int vka_mem_budget(uint64_t *usage, uint64_t *budget);   // the host's device-local memory use and budget (vka_dev.c; 0 = none given)
 // Lichii: memory pressure (vka_dev.c): the share used of the driver's heaps and of the host's budget, read again by vka_mem_pressure_update (the budget clock)
 void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget);
-int vka_mem_pressure(void);                 // percent, the larger share
+int vka_mem_pressure(void);                 // percent, the larger share of those that count (an integrated GPU: the heaps only)
 int vka_mem_tight(void);                    // at or over EDEN_NX2_NVN_TIGHT_PCT (default 80)
-uint64_t vka_mem_over(int pct);             // bytes over pct % of either budget
+uint64_t vka_mem_over(int pct);             // bytes over pct % of the budgets that count
+int vka_mem_host_counts(void);              // the host's budget counts in the pressure (EDEN_NX2_NVN_TIGHT_HOST)
 void vka_mem_pressure_line(char *o, size_t n);
 int vka_integrated(void);                   // an integrated GPU: its memory is the system's, shared with the guest
 int vka_small_device(void);                 // Lichii: an integrated GPU or small device-local heaps, decided once (vka_dev.c)

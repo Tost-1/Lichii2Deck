@@ -776,9 +776,16 @@ int vka_mem_budget(uint64_t *usage, uint64_t *budget) {   // the host's device-l
 // system memory, the Steam Deck's 1 GiB carve-out and 8 GiB of GTT that RADV splits into a host heap, where the placed pools are, and a device heap, where the images are)
 // and the host's budget (vka_mem_budget: Lichii caps an integrated GPU's at 4 GiB, 6 GiB with aggressive VRAM use). Read by the budget clock (vka_tex_budget, about once a
 // frame), read anywhere through vka_mem_pressure. The first Deck run of Ocarina of Time grew to 105 % of the heaps and 195 % of the host's budget with nothing holding back,
-// until the kernel had no memory for a submission and the device was lost. Over EDEN_NX2_NVN_TIGHT_PCT (default 80) the replay is tight (vka_mem_tight): no spare or 256 MiB
+// until the kernel had no memory for a submission and the device was lost. Over EDEN_NX2_NVN_TIGHT_PCT (default 80) the replay is tight (vka_mem_tight): no 256 MiB
 // image blocks, superseded targets and idle images let go of sooner, large ASTC textures without their finest level (vka_tex.c, vka_imgmem.c)
-static _Atomic int g_press; static _Atomic uint64_t g_heap_use, g_heap_bud, g_host_use, g_host_bud;
+// On an integrated GPU only the heaps count (EDEN_NX2_NVN_TIGHT_HOST, default -1: 1 also the host's budget, 0 only the heaps on any GPU): the host's fixed 4 GiB cap
+// kept the Steam Deck tight for good (134 % of it with the heaps at 67 %), and with it every saving that costs time. A discrete GPU's heaps include system memory, so
+// there the host's budget (its device-local heap) counts too
+static _Atomic int g_press, g_press_host; static _Atomic uint64_t g_heap_use, g_heap_bud, g_host_use, g_host_bud;
+static int host_counts(uint64_t heap_budget) {
+    const int h = VKA_ENV("EDEN_NX2_NVN_TIGHT_HOST", -1);
+    return !heap_budget || h > 0 || (h < 0 && !vka_integrated());
+}
 static void heaps_read(VkPhysicalDeviceMemoryProperties2 *p, VkPhysicalDeviceMemoryBudgetPropertiesEXT *b) {   // (no budget: zeros)
     static PFN_vkGetPhysicalDeviceMemoryProperties2 get; if (!get && g_adopt.get_instance_proc_addr) get = (PFN_vkGetPhysicalDeviceMemoryProperties2)g_adopt.get_instance_proc_addr(g_adopt.instance, "vkGetPhysicalDeviceMemoryProperties2");
     *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT}; *p = (VkPhysicalDeviceMemoryProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, b};
@@ -789,21 +796,35 @@ void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget) {   // (th
     uint64_t hu = 0, hb = 0; int pc = 0;
     for (uint32_t i = 0; i < p.memoryProperties.memoryHeapCount; i++) { hu += b.heapUsage[i]; hb += b.heapBudget[i]; }
     if (hb) pc = (int)(hu * 100 / hb);
-    if (host_budget && (int)(host_use * 100 / host_budget) > pc) pc = (int)(host_use * 100 / host_budget);
-    atomic_store(&g_heap_use, hu); atomic_store(&g_heap_bud, hb); atomic_store(&g_host_use, host_budget ? host_use : 0); atomic_store(&g_host_bud, host_budget);
+    const int sp = host_budget ? (int)(host_use * 100 / host_budget) : 0;
+    if (host_counts(hb) && sp > pc) pc = sp;
+    atomic_store(&g_press_host, sp); atomic_store(&g_heap_use, hu); atomic_store(&g_heap_bud, hb); atomic_store(&g_host_use, host_budget ? host_use : 0); atomic_store(&g_host_bud, host_budget);
     atomic_store_explicit(&g_press, pc, memory_order_relaxed);
 }
 int vka_mem_pressure(void) { return atomic_load_explicit(&g_press, memory_order_relaxed); }
 int vka_mem_tight(void) { return vka_mem_pressure() >= VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80); }
-uint64_t vka_mem_over(int pct) {   // bytes over pct % of either budget (the larger)
-    uint64_t hu = atomic_load(&g_heap_use), hb = atomic_load(&g_heap_bud) / 100 * (uint64_t)pct, u = atomic_load(&g_host_use), b = atomic_load(&g_host_bud) / 100 * (uint64_t)pct;
-    uint64_t x = hu > hb ? hu - hb : 0, y = b && u > b ? u - b : 0;
+uint64_t vka_mem_over(int pct) {   // bytes over pct % of the budgets that count (the larger)
+    uint64_t hu = atomic_load(&g_heap_use), hb0 = atomic_load(&g_heap_bud), hb = hb0 / 100 * (uint64_t)pct, u = atomic_load(&g_host_use), b = atomic_load(&g_host_bud) / 100 * (uint64_t)pct;
+    uint64_t x = hu > hb ? hu - hb : 0, y = b && u > b && host_counts(hb0) ? u - b : 0;
     return x > y ? x : y;
 }
-void vka_mem_pressure_line(char *o, size_t n) {
-    snprintf(o, n, "memory pressure %d%% (heaps %.0f of %.0f MiB, host %.0f of %.0f MiB; tight from %d%%)", vka_mem_pressure(), atomic_load(&g_heap_use) / 1048576.0, atomic_load(&g_heap_bud) / 1048576.0,
-             atomic_load(&g_host_use) / 1048576.0, atomic_load(&g_host_bud) / 1048576.0, VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80));
+static void sys_mem(uint64_t *avail, uint64_t *swap) {   // the system's available memory and swap in use, bytes (0, 0 without /proc/meminfo)
+    *avail = *swap = 0; FILE *f = fopen("/proc/meminfo", "r"); if (!f) return;
+    char l[128]; unsigned long long v, st = 0, sf = 0;
+    while (fgets(l, sizeof l, f)) {
+        if (sscanf(l, "MemAvailable: %llu kB", &v) == 1) *avail = v << 10;
+        else if (sscanf(l, "SwapTotal: %llu kB", &v) == 1) st = v;
+        else if (sscanf(l, "SwapFree: %llu kB", &v) == 1) sf = v; }
+    fclose(f); *swap = (st > sf ? st - sf : 0) << 10;
 }
+void vka_mem_pressure_line(char *o, size_t n) {   // (the 10 s line: also what the system has left, which neither budget sees)
+    uint64_t av, sw; sys_mem(&av, &sw);
+    const uint64_t hb = atomic_load(&g_heap_bud);
+    snprintf(o, n, "memory pressure %d%% (heaps %.0f of %.0f MiB, host %.0f of %.0f MiB = %d%%%s; tight from %d%%; system: %.0f MiB available, %.0f MiB of swap used)", vka_mem_pressure(),
+             atomic_load(&g_heap_use) / 1048576.0, hb / 1048576.0, atomic_load(&g_host_use) / 1048576.0, atomic_load(&g_host_bud) / 1048576.0, atomic_load(&g_press_host),
+             host_counts(hb) ? "" : ", not counted", VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80), av / 1048576.0, sw / 1048576.0);
+}
+int vka_mem_host_counts(void) { return host_counts(atomic_load(&g_heap_bud)); }
 // An integrated GPU (or a CPU device): its memory is the system's, shared with the guest (Lichii: defaults that trade speed for memory there)
 int vka_integrated(void) { return V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || V.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
 // Lichii: a small device, decided once (the device is set up by the first call): an integrated GPU, or device-local heaps under EDEN_NX2_NVN_SMALL_MB (default 6144) in all
