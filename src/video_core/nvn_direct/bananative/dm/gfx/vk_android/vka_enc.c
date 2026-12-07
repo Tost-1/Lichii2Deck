@@ -11,11 +11,18 @@
 //   buffer is then complete and the pool is free. vka_enc_sync does that in the middle of recording, for a direct call that must land in order (the GPU profiler's
 //   timestamps).
 // Single producer (the replay thread), single consumer (the encoder thread); the consumer spins for a short while when the ring runs empty and then sleeps on a futex.
+// Lichii: it spins for 10 us, not 200, and then naps (Linux): 50 us futex waits with a 1 us timer slack, which no call of the replay thread's ends, for 2 ms after its last
+// call; after that it sleeps until the replay thread wakes it. While it naps or sleeps it does not hold the ring (g_own): a replay thread that would wait for it (a sync,
+// the stop, a full ring) or hands it a part's submit makes the calls itself instead (try_drain), so a submission never waits for the encoder thread to wake.
+// EDEN_NX2_NVN_ENC_SPIN_US, EDEN_NX2_NVN_ENC_NAP_US (0: no naps) and EDEN_NX2_NVN_ENC_DRAIN (0: never, 1: where the replay thread waits, 2: and at a part's submit) are
+// live, from the next submission; 200 / 0 / 0 is the encoder as it was.
 #if defined(__ANDROID__)
 #include "vka.h"
 #if !defined(_WIN32)
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
+#include <pthread.h>
 #endif
 #include <unistd.h>
 #include <stdlib.h>
@@ -51,6 +58,15 @@ static _Atomic(VkCommandBuffer) g_ecb;
 static _Atomic int g_running = -1;        // the record the encoder thread is in (-1: none), for the stall line    // the command buffer whose calls are deferred (NULL: none)
 static int g_up;                           // 1 thread running, -1 failed
 static uint64_t g_n_calls, g_n_direct, g_n_waits, g_wait_ns; static _Atomic uint64_t g_busy_ns;   // statistics (vka_enc_stats)
+// Lichii: the ring's consumer (1: a thread makes its calls: the encoder thread while awake, the replay thread while it drains), the spin and nap, and their statistics
+static _Atomic int g_own;
+static _Atomic uint64_t g_spin_ns = 10000, g_nap_ns = 50000;
+static int g_drain = 2;
+enum { NAP_WINDOW_NS = 2000000 };   // naps this long after the encoder's last call, then sleeps until woken
+static _Atomic uint64_t g_n_sleep, g_n_nap; static uint64_t g_n_wake, g_n_drain, g_drain_ns;
+#if !defined(_WIN32)
+static clockid_t g_enc_clk; static _Atomic int g_enc_clk_ok; static uint64_t g_enc_cpu0;   // the encoder thread's CPU clock
+#endif
 static _Atomic uint64_t g_wait_all;   // cumulative: the replay thread's waits for the encoder (vka_enc_waits, the [longframe] line)
 uint64_t vka_enc_waits(void) { return atomic_load(&g_wait_all); }
 
@@ -59,9 +75,11 @@ typedef struct { uint32_t id, size; } hdr;   // size: the whole record, 8-byte m
 
 #if defined(_WIN32)   // Lichii: an address wait (plat_windows.c), with the futex's results
 static long fwait(_Atomic uint32_t *a, uint32_t v) { return plat_addr_wait(a, v, 1000); }
+static long fwait_ns(_Atomic uint32_t *a, uint32_t v, uint64_t ns) { return plat_addr_wait(a, v, (uint32_t)((ns + 999999) / 1000000)); }   // (unused: no naps here)
 static void fwake(_Atomic uint32_t *a) { plat_addr_wake_one(a); }
 #else
 static long fwait(_Atomic uint32_t *a, uint32_t v) { struct timespec t = {1, 0}; return syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_PRIVATE, v, &t, NULL, 0); }   // (bounded: the waits check again)   // (bounded: the waits check again)
+static long fwait_ns(_Atomic uint32_t *a, uint32_t v, uint64_t ns) { struct timespec t = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)}; return syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_PRIVATE, v, &t, NULL, 0); }
 static void fwake(_Atomic uint32_t *a) { syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
 #endif
 // Waits (low power) until *a may have changed from old: the exclusive monitor on its cache line wakes WFE when another core writes it (the event stream bounds the wait)
@@ -79,8 +97,11 @@ static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC
 
 // The producer waits until the consumer's tail reaches at least `want` (spinning a little, then on the futex)
 static inline void flush_pub(void);
+static inline void wake_check(void);
+static int try_drain(void);
 static void wait_tail(uint64_t want) {
-    flush_pub();   // what it waits for must be handed over
+    if (g_drain >= 1 && try_drain()) return;   // the encoder thread did not hold the ring: every call made here
+    flush_pub(); wake_check();   // what it waits for must be handed over
     uint64_t t0_ = 0;
     for (int i = 0;; i++) {   // the encoder is usually close behind: wait on its tail for up to ~0.2 ms
         uint64_t t = atomic_load_explicit(&g_tail, memory_order_acquire); if (t >= want) return;
@@ -104,10 +125,13 @@ static void wait_tail(uint64_t want) {
     atomic_store(&g_pwait, 0);
     { uint64_t w = mono_ns() - t0; g_wait_ns += w; atomic_fetch_add_explicit(&g_wait_all, w, memory_order_relaxed); VKA_SC_RADD(VS_ENC_NS, w); }
 }
+static inline void wake_check(void) {   // one wake a sleep (clearing a flag of the encoder's next sleep is safe: it read the sequence before setting it, and the bump follows)
+    if (atomic_load(&g_csleep) && atomic_exchange(&g_csleep, 0)) { g_n_wake++; atomic_fetch_add(&g_cseq, 1); fwake(&g_cseq); }
+}
 static inline void publish(void) {
     atomic_store(&g_head, g_ph);
     atomic_thread_fence(memory_order_seq_cst);   // the head before the encoder's sleep flag is read
-    if (atomic_load(&g_csleep) && atomic_exchange(&g_csleep, 0)) { atomic_fetch_add(&g_cseq, 1); fwake(&g_cseq); }   // one wake a sleep (clearing a flag of the encoder's next sleep is safe: it read the sequence before setting it, and the bump follows)
+    wake_check();
 }
 // Room for a record of n bytes (8-byte multiple), contiguous in the ring
 static void *rec_alloc(uint32_t id, size_t n) {
@@ -447,32 +471,75 @@ static void run(const hdr *h) {
     }
     #undef C
 }
+// Lichii: the replay thread makes the published calls itself when the encoder thread does not hold the ring (it naps or sleeps, or was woken and has not run yet), so it
+// never waits for the encoder to wake. Everything is published first (without a wake: the encoder that takes the ring back finds the tail moved); 1 = every call made.
+// (g_head's store and the exchange on g_own are both sequentially consistent, as the encoder's release of g_own and its read of g_head after it: when the exchange here
+// fails, the encoder still held the ring and reads the new head before it naps or sleeps)
+static int try_drain(void) {
+    if (g_pub != g_ph) { g_pub = g_ph; atomic_store(&g_head, g_ph); }
+    int z = 0; if (!atomic_compare_exchange_strong(&g_own, &z, 1)) return 0;
+    uint64_t t = atomic_load(&g_tail);
+    const uint64_t h = atomic_load(&g_head);
+    if (t != h) {
+        const uint64_t b0 = mono_ns();
+        while (t != h) {
+            const hdr *r = (const hdr *)(g_ring + t % RING);
+            if (r->id != E_WRAP) { atomic_store_explicit(&g_running, (int)r->id, memory_order_relaxed); run(r); atomic_store_explicit(&g_running, -1, memory_order_relaxed); }
+            t += r->size;
+        }
+        atomic_store(&g_tail, t);
+        g_n_drain++; g_drain_ns += mono_ns() - b0;
+    }
+    atomic_store(&g_own, 0);
+    return 1;
+}
+static int own(void) {   // the encoder thread takes the ring (the replay thread drains it for a moment at most); 0 = the shutdown
+    for (int z = 0; !atomic_compare_exchange_weak(&g_own, &z, 1); z = 0) { if (vka_leaving()) return 0; wait_change(&g_tail, atomic_load_explicit(&g_tail, memory_order_relaxed)); }
+    return 1;
+}
 void vka_perf_thread(int nice);
 static void *enc_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-enc");
     vka_perf_thread(-8);   // the ADPF session and the replay thread's priority
-    uint64_t t = 0;
+#if !defined(_WIN32)
+    { clockid_t c; if (!pthread_getcpuclockid(pthread_self(), &c)) { g_enc_clk = c; atomic_store(&g_enc_clk_ok, 1); } }
+    prctl(PR_SET_TIMERSLACK, 1000ul);   // (Lichii: a nap ends within ~1 us of its time, not the default 50 us)
+#endif
+    if (!own()) return NULL;
+    uint64_t t = atomic_load(&g_tail), last = mono_ns(); int quiet = 0;   // (last: the end of its last calls; quiet: woken from a nap that found nothing)
     for (;;) {
         uint64_t h = atomic_load_explicit(&g_head, memory_order_acquire);
         if (t == h) {
-            // Empty: spin while the replay thread is recording (its next call comes within microseconds), then sleep until a call comes
+            // Empty: spin while the replay thread is recording (its next call comes within microseconds), then nap or sleep until a call comes
+            const uint64_t spin = quiet ? 0 : atomic_load_explicit(&g_spin_ns, memory_order_relaxed);
             uint64_t t0 = 0; int i = 0;
-            for (;;) {
+            for (; spin;) {
                 h = atomic_load_explicit(&g_head, memory_order_acquire); if (h != t) break;
                 wait_change(&g_head, t);
-                if (++i % 64 == 0) { uint64_t n = mono_ns(); if (!t0) t0 = n; else if (n - t0 > 200000) break; }
+                if (++i % 64 == 0) { uint64_t n = mono_ns(); if (!t0) t0 = n; else if (n - t0 > spin) break; }
             }
             if (h == t) {
                 if (vka_leaving()) break;   // Lichii: the shutdown
+                const uint64_t nap = atomic_load_explicit(&g_nap_ns, memory_order_relaxed);
+                const int deep = !nap || mono_ns() - last > NAP_WINDOW_NS;
                 uint32_t s = atomic_load(&g_cseq);   // (an event count, as wait_tail's)
-                atomic_store(&g_csleep, 1);
+                atomic_store(&g_own, 0);   // (the replay thread may make the calls itself meanwhile: try_drain)
+                if (deep) atomic_store(&g_csleep, 1);
                 atomic_thread_fence(memory_order_seq_cst);
-                if (atomic_load(&g_head) == t && fwait(&g_cseq, s) && errno == ETIMEDOUT && atomic_load(&g_head) != t) {
-                    static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("command encoder: woke by its timeout with calls waiting (head %llu, tail %llu, sleep flag %d)", (unsigned long long)atomic_load(&g_head), (unsigned long long)t, atomic_load(&g_csleep)); }
+                if (atomic_load(&g_head) == t) {
+                    if (!deep) { atomic_fetch_add_explicit(&g_n_nap, 1, memory_order_relaxed); fwait_ns(&g_cseq, s, nap); }
+                    else { atomic_fetch_add_explicit(&g_n_sleep, 1, memory_order_relaxed);
+                        if (fwait(&g_cseq, s) && errno == ETIMEDOUT && atomic_load(&g_head) != atomic_load(&g_tail)) {
+                            static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("command encoder: woke by its timeout with calls waiting (head %llu, tail %llu, sleep flag %d)", (unsigned long long)atomic_load(&g_head), (unsigned long long)atomic_load(&g_tail), atomic_load(&g_csleep)); } }
+                }
                 atomic_store(&g_csleep, 0);
+                if (!own()) return NULL;
+                const uint64_t t1 = atomic_load(&g_tail); if (t1 != t) last = mono_ns();   // (calls the replay thread made meanwhile count as recent ones)
+                t = t1; quiet = 1;
                 continue;
             }
         }
+        quiet = 0;
         uint64_t b0 = mono_ns();
         while (t != h) {
             const hdr *r = (const hdr *)(g_ring + t % RING);
@@ -483,8 +550,9 @@ static void *enc_main(void *arg) {
             if (atomic_load(&g_pwait) && t >= atomic_load(&g_pwant)) { atomic_fetch_add(&g_pseq, 1); fwake(&g_pseq); }
             if (t == h) h = atomic_load_explicit(&g_head, memory_order_acquire);   // more came meanwhile
         }
-        atomic_fetch_add_explicit(&g_busy_ns, mono_ns() - b0, memory_order_relaxed);
+        last = mono_ns(); atomic_fetch_add_explicit(&g_busy_ns, last - b0, memory_order_relaxed);
     }
+    atomic_store(&g_own, 0);
     return NULL;
 }
 
@@ -525,8 +593,7 @@ static int up(void) {
 }
 void vka_enc_destroy(void) { free(g_ring); }   // Lichii: the teardown (vka_dev.c vka_destroy), after the thread left
 void vka_enc_sync(void) {
-    flush_pub();
-    if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire)) wait_tail(g_ph);
+    if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire)) wait_tail(g_ph);   // (it hands everything over first; with the tail at g_ph nothing is left to hand over)
     g_fb = 0;   // (the encoder is idle: calls made directly from here on are not seen by the barrier dedup)
 }
 // The replay thread starts recording cb (after vkBeginCommandBuffer): its calls go through the ring when DM_VK_ENC is on
@@ -538,6 +605,15 @@ void vka_enc_start(VkCommandBuffer cb) {
     // turning (65.8 against 63.6). DM_VK_ENC=0 turns it off
     if (!VKA_ENV("DM_VK_ENC", 1) || vka_gp_active || vka_nan_on() || !up()) { atomic_store(&g_ecb, VK_NULL_HANDLE); return; }
     { int bt = VKA_ENV("DM_VK_ENC_BATCH", 4096); g_batch = bt < 0 ? 0 : bt > (1 << 20) ? (1 << 20) : (uint32_t)bt; }   // live: from this submission
+    {   // Lichii: the spin, the naps and where the replay thread makes the calls itself (see the top), live from this submission
+        int sp = VKA_ENV("EDEN_NX2_NVN_ENC_SPIN_US", 10), np = VKA_ENV("EDEN_NX2_NVN_ENC_NAP_US", 50);
+#if defined(_WIN32)
+        np = 0;   // (the address wait counts milliseconds)
+#endif
+        atomic_store_explicit(&g_spin_ns, (uint64_t)(sp < 0 ? 0 : sp > 100000 ? 100000 : sp) * 1000, memory_order_relaxed);
+        atomic_store_explicit(&g_nap_ns, (uint64_t)(np < 0 ? 0 : np > 1000 ? 1000 : np) * 1000, memory_order_relaxed);
+        g_drain = VKA_ENV("EDEN_NX2_NVN_ENC_DRAIN", 2);
+    }
     atomic_store(&g_ecb, cb);
 }
 // Before vkEndCommandBuffer, a submit, or any other use of the command buffer or its pool: every call made
@@ -554,11 +630,23 @@ int vka_enc_call(void (*fn)(const void *), const void *arg, size_t n) {
     return 1;
 }
 // The replay thread goes on in another command buffer (a part of the submission, vka_exec.c chunk) whose reset and begin it queued with vka_enc_call
-void vka_enc_switch(VkCommandBuffer cb) { atomic_store(&g_ecb, cb); flush_pub(); }   // (the part's submit handed over at once)
+// (Lichii, EDEN_NX2_NVN_ENC_DRAIN=2: or made here at once when the encoder thread naps or sleeps, so the part goes to the GPU without waiting for it to wake)
+void vka_enc_switch(VkCommandBuffer cb) {
+    atomic_store(&g_ecb, cb);
+    if (g_drain >= 2 && g_ph != atomic_load_explicit(&g_tail, memory_order_acquire) && try_drain()) return;
+    flush_pub(); wake_check();
+}
 void vka_enc_stats(char *b, size_t n, double frames) {   // per frame
     if (!g_n_calls || frames <= 0) { if (n) b[0] = 0; return; }
-    snprintf(b, n, "command encoder per frame: %.0f calls (%.0f made directly to keep order), busy %.2f ms; the replay thread waited %.2f ms (%.1f times)", g_n_calls / frames, g_n_direct / frames,
-             atomic_exchange(&g_busy_ns, 0) / 1e6 / frames, g_wait_ns / 1e6 / frames, g_n_waits / frames);
-    g_n_calls = g_n_direct = g_n_waits = g_wait_ns = 0;
+    // (Lichii: and the encoder thread's CPU time against its busy time, its naps and sleeps, the replay thread's wakes of it and the calls it made itself)
+    double cpu = -1;
+#if !defined(_WIN32)
+    if (atomic_load(&g_enc_clk_ok)) { struct timespec ts; if (!clock_gettime(g_enc_clk, &ts)) { uint64_t c = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; if (g_enc_cpu0) cpu = (c - g_enc_cpu0) / 1e6 / frames; g_enc_cpu0 = c; } }
+#endif
+    snprintf(b, n, "command encoder per frame: %.0f calls (%.0f made directly to keep order), busy %.2f ms, on a CPU %.2f ms (%.0f naps, %.0f sleeps, %.0f wakes by the replay thread); "
+             "the replay thread waited %.2f ms (%.1f times) and made the calls itself %.1f times (%.2f ms)", g_n_calls / frames, g_n_direct / frames,
+             atomic_exchange(&g_busy_ns, 0) / 1e6 / frames, cpu, atomic_exchange(&g_n_nap, 0) / frames, atomic_exchange(&g_n_sleep, 0) / frames, g_n_wake / frames,
+             g_wait_ns / 1e6 / frames, g_n_waits / frames, g_n_drain / frames, g_drain_ns / 1e6 / frames);
+    g_n_calls = g_n_direct = g_n_waits = g_wait_ns = 0; g_n_wake = g_n_drain = g_drain_ns = 0;
 }
 #endif
