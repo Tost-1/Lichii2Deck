@@ -976,6 +976,7 @@ static VkImageAspectFlags copy_aspect(const vka_img *im, const char *what) {
 }
 // Buffer ↔ texture: c->src is the buffer's guest address. Rows are SetCopyRowStride bytes apart (tightly packed without it), layers / slices SetCopyImageStride
 static void cp_note(const vka_img *d, unsigned lv_tex, int dropped);
+static void cp_src_note(const vka_img *s, unsigned lv_tex, const char *what);
 static uint64_t g_cp_astc_raw;   // (Lichii: buffer copies of ASTC textures, copy_bt)
 static void copy_bt(const p_copy_b2t *c, int to_tex) {
     if (!c->tex) return;
@@ -992,7 +993,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     if (im->samples > 1) { VRED_ONCE("buffer copy of a multisampled texture"); return; }
     const vka_fmt *f = &im->f;
     unsigned lv = c->has_view && c->view.set_levels ? c->view.base_level : 0, l0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
-    { unsigned lvt = lv; int ok = vka_img_lv(im, &lv); if (to_tex) cp_note(im, lvt, !ok); if (!ok) return; }
+    { unsigned lvt = lv; int ok = vka_img_lv(im, &lv); if (to_tex) cp_note(im, lvt, !ok); else if (!ok) cp_src_note(im, lvt, "texture → buffer copy"); if (!ok) return; }
     if (c->r.width <= 0 || c->r.height <= 0) return;
     size_t row = S.copy_stride ? (size_t)S.copy_stride : (size_t)((c->r.width + f->bw - 1) / f->bw) * f->bpb, rows = (size_t)(c->r.height + f->bh - 1) / f->bh;
     size_t img = S.copy_img_stride ? (size_t)S.copy_img_stride : row * rows;
@@ -1037,6 +1038,14 @@ static void cp_note(const vka_img *d, unsigned lv_tex, int dropped) {
     static int n; if (n++ < 16) VLOG("copy into texture serial %llu %ux%u layers %u format %#x level %u: its image starts at level %u, the copy is dropped", (unsigned long long)d->serial,
                                       d->d.width, d->d.height, d->layers, d->d.format, lv_tex, d->base);
 }
+// Lichii: copies out of a level the image leaves out (a sparse texture made dense from a coarser level, an ASTC texture without its finest level), counted and logged
+static uint64_t g_cp_src_drop;
+static void cp_src_note(const vka_img *s, unsigned lv_tex, const char *what) {
+    g_cp_src_drop++;
+    static int n; if (n++ < 16 || !(g_cp_src_drop & (g_cp_src_drop - 1)))
+        VLOG("%s out of texture serial %llu %ux%u layers %u format %#x level %u: its image starts at level %u, the copy is dropped (%llu so far)", what, (unsigned long long)s->serial,
+             s->d.width, s->d.height, s->layers, s->d.format, lv_tex, s->base, (unsigned long long)g_cp_src_drop);
+}
 static void copy_t2t(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return;
     vka_img *s = vka_tex_get(c->src, g_cb), *d = vka_tex_get(c->dst, g_cb);
@@ -1046,7 +1055,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
     unsigned sz0 = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, dz0 = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
     { unsigned dlt = dl; int ok = vka_img_lv(d, &dl); cp_note(d, dlt, !ok); if (!ok) return; }
-    if (!vka_img_lv(s, &sl)) return;
+    { unsigned slt = sl; if (!vka_img_lv(s, &sl)) { cp_src_note(s, slt, "texture copy"); return; } }
     VkImageAspectFlags sa = s->aspect & (s->f.kind >= 3 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT), da = d->aspect;
     if ((sa == VK_IMAGE_ASPECT_COLOR_BIT) != (da == VK_IMAGE_ASPECT_COLOR_BIT)) { VRED_ONCE("texture copy between a color and a depth texture (formats %#x → %#x)", c->src->d.format, c->dst->d.format); return; }
     sa &= da;
