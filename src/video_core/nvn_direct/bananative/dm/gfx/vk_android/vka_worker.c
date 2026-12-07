@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 uint64_t vka_frame(void);
 void vka_exec_sub_frame(uint64_t f);
 static uint64_t wns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -80,6 +81,8 @@ static void *worker_main(void *arg) {
         uint64_t t1 = wns(), c1 = j.kind == J_SUB ? thread_cpu_ns() : 0; g_idle_ns += t1 - t0;
         extern _Atomic uint64_t vka_cat_ns[5], vka_img_create_ns, vka_up_total_ns, vka_up_total_bytes; uint64_t vka_exec_draws(void);
         uint64_t pso0 = 0, img0 = atomic_load(&vka_img_create_ns), up0 = atomic_load(&vka_up_total_ns), ub0 = atomic_load(&vka_up_total_bytes), dr0 = vka_exec_draws(); for (int k = 0; k < 5; k++) pso0 += atomic_load(&vka_cat_ns[k]);
+        uint64_t sc0[VS_N]; for (int k = 0; k < VS_N; k++) sc0[k] = atomic_load_explicit(&vka_stream_ctr[k], memory_order_relaxed);
+        struct rusage ru0 = {0}; if (j.kind == J_SUB) getrusage(RUSAGE_THREAD, &ru0);   // (Lichii: the replay thread's page faults, for the slow-frame line)
         aff_check();
         if (j.kind == J_SUB) {
             vka_rp_queue_activate(j.serial); vka_rp_set_queue_origin(j.origin_ll);
@@ -94,13 +97,19 @@ static void *worker_main(void *arg) {
         uint64_t t2 = wns(); g_busy_ns += t2 - t1;
         fritchii_hitch_add(1, t1 - t0);
         if (j.kind == J_SUB) { fritchii_hitch_add(0, t2 - t1);   // (and the pipelines and images it made or waited for: other threads add to them too, rarely)
+            struct rusage ru1; getrusage(RUSAGE_THREAD, &ru1);
+            if (ru1.ru_majflt > ru0.ru_majflt) VKA_SC_ADD(VS_MAJF, ru1.ru_majflt - ru0.ru_majflt);
+            if (ru1.ru_minflt > ru0.ru_minflt) VKA_SC_ADD(VS_MINF, ru1.ru_minflt - ru0.ru_minflt);
             uint64_t pso1 = 0, img1 = atomic_load(&vka_img_create_ns); for (int k = 0; k < 5; k++) pso1 += atomic_load(&vka_cat_ns[k]);
             if (pso1 > pso0) fritchii_hitch_add(4, pso1 - pso0);
             if (img1 > img0) fritchii_hitch_add(5, img1 - img0);
-            if (t2 - t1 > 16000000ull) { static _Atomic int nh; if (atomic_fetch_add(&nh, 1) < 2000)   // Fritchii: what a heavy submission's recording went to
-                VLOG("heavy submission (fence %llu, %d command buffers): recorded in %.1f ms: %llu draws, texture uploads %.1f ms (%.1f MiB), pipelines %.1f ms, image creates %.1f ms",
+            // Fritchii: what a heavy submission's recording went to. Lichii: the first 2000 over 16 ms, and every one over 100 ms (the stalls late in a session), with the texture split
+            if (t2 - t1 > 16000000ull) { static _Atomic int nh; if (atomic_fetch_add(&nh, 1) < 2000 || t2 - t1 > 100000000ull) {
+                uint64_t sc1[VS_N]; for (int k = 0; k < VS_N; k++) sc1[k] = atomic_load_explicit(&vka_stream_ctr[k], memory_order_relaxed);
+                char sl[600]; vka_stream_line(sc0, sc1, sl, sizeof sl);
+                VLOG("heavy submission (fence %llu, %d command buffers): recorded in %.1f ms: %llu draws, texture uploads %.1f ms (%.1f MiB), pipelines %.1f ms, image creates %.1f ms%s%s",
                      (unsigned long long)j.fence, j.nh, (t2 - t1) / 1e6, (unsigned long long)(vka_exec_draws() - dr0), (atomic_load(&vka_up_total_ns) - up0) / 1e6,
-                     (atomic_load(&vka_up_total_bytes) - ub0) / 1048576.0, (pso1 - pso0) / 1e6, (img1 - img0) / 1e6); } }
+                     (atomic_load(&vka_up_total_bytes) - ub0) / 1048576.0, (pso1 - pso0) / 1e6, (img1 - img0) / 1e6, sl[0] ? "; " : "", sl); } } }
         if (j.kind == J_SUB) { g_sub_ns += t2 - t1; atomic_fetch_add_explicit(&g_sub_all, t2 - t1, memory_order_relaxed); atomic_fetch_add_explicit(&g_sub_cpu_all, thread_cpu_ns() - c1, memory_order_relaxed); }
         if (j.kind == J_PRESENT && j.ticket % 300 == 0) {
             static uint64_t pcpu; const uint64_t cpu = atomic_load(&g_sub_cpu_all);   // (Fritchii: its CPU time in them: far below the wall time = blocked, not busy)

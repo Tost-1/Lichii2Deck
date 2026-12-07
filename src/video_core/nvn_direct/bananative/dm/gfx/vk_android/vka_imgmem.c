@@ -42,8 +42,9 @@ static int sharable(VkImage img, uint32_t type, const VkMemoryRequirements *mr) 
 static VkResult dedicated(VkImage img, uint32_t type, const VkMemoryRequirements *mr, vka_imem *m) {   // as before: one allocation for the image
     VkMemoryDedicatedAllocateInfo dai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = img};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &dai, .allocationSize = mr->size, .memoryTypeIndex = type};
-    VkResult r;
-    if ((r = vk.vkAllocateMemory(V.dev, &ai, NULL, &m->dm))) { m->dm = VK_NULL_HANDLE; return r; }
+    VkResult r; const uint64_t t0 = now_ns();
+    r = vk.vkAllocateMemory(V.dev, &ai, NULL, &m->dm); VKA_SC_ADD(VS_MEM_N, 1); VKA_SC_ADD(VS_MEM_NS, now_ns() - t0);   // (Lichii: the slow-frame line)
+    if (r) { m->dm = VK_NULL_HANDLE; return r; }
     if ((r = vk.vkBindImageMemory(V.dev, img, m->dm, 0))) { vk.vkFreeMemory(V.dev, m->dm, NULL); m->dm = VK_NULL_HANDLE; return r; }
     m->size = mr->size;
     pthread_mutex_lock(&g_imu); S.ded++; S.ded_bytes += mr->size; pthread_mutex_unlock(&g_imu);
@@ -130,7 +131,9 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
         if (!nb) {
             nb = calloc(1, sizeof *nb);
             VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bsize, .memoryTypeIndex = type};
+            const uint64_t t0 = now_ns();
             ok = nb && vke_init(&nb->free, (uint32_t)(bsize / UNIT)) && !vk.vkAllocateMemory(V.dev, &ai, NULL, &nb->dm);
+            VKA_SC_ADD(VS_MEM_N, 1); VKA_SC_ADD(VS_MEM_NS, now_ns() - t0);
             if (nb && !ok) nb->dm = VK_NULL_HANDLE;
         }
         pthread_mutex_lock(&g_imu);

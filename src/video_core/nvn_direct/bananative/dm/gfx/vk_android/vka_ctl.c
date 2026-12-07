@@ -111,12 +111,13 @@ extern uint64_t vka_n_rp, vka_n_bar;   // vka_draw.c, vka_tex.c
 void vka_exec_counts(uint64_t *ops, uint64_t *subs, uint64_t *rec_ns);   // vka_exec.c
 double mtl_gpu_ms(uint64_t f);
 enum { NREC = 128 };
-typedef struct { uint64_t frame, t, draws, skipped, disp, rp, bar, ops, subs, rec_ns; } frec;   // counters at the start of frame
+typedef struct { uint64_t frame, t, draws, skipped, disp, rp, bar, ops, subs, rec_ns, sc[VS_N]; } frec;   // counters at the start of frame (sc: vka_stream_ctr)
 static frec g_rec[NREC];
 static _Atomic long g_capture; static uint64_t g_cap_from, g_cap_to; static _Atomic int g_stats;
 static void snap(frec *r, uint64_t f) {
     r->frame = f; r->t = now_ns(); uint64_t pipes; vka_draw_stats(&r->draws, &r->skipped, &r->disp, &pipes);
     r->rp = vka_n_rp; r->bar = vka_n_bar; vka_exec_counts(&r->ops, &r->subs, &r->rec_ns);
+    for (int k = 0; k < VS_N; k++) r->sc[k] = atomic_load_explicit(&vka_stream_ctr[k], memory_order_relaxed);
 }
 static void cap_line(uint64_t f) {   // frame f, once its GPU time is in (8 frames on)
     const frec *a = &g_rec[f % NREC], *b = &g_rec[(f + 1) % NREC];
@@ -153,13 +154,16 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
         if (f - 9 + 1 >= g_cap_to) { VLOG("ctl: capture done"); g_cap_from = g_cap_to = 0; }
     }
     if (atomic_exchange_explicit(&g_stats, 0, memory_order_relaxed)) stats_line(f);
-    {   // Fritchii, FRITCHII_SLOW_FRAME=<ms>: each replayed frame over that long, once its GPU time is in: recording, GPU busy and span, draws
+    {   // Fritchii, FRITCHII_SLOW_FRAME=<ms>: each replayed frame over that long, once its GPU time is in: recording, GPU busy and span, draws.
+        // Lichii: and what its recording spent bringing textures in (vka_stream_line; the counters move as the replay records, up to a frame after the game's present)
         int lim = VKA_ENV("FRITCHII_SLOW_FRAME", 0);
         if (lim > 0 && f >= 10) { const frec *a = &g_rec[(f - 9) % NREC], *b = &g_rec[(f - 8) % NREC];
             double vka_gpu_span_ms(uint64_t);
-            if (a->frame == f - 9 && b->frame == f - 8 && (b->t - a->t) / 1e6 > lim)
-                VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
-                     (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f - 9), vka_gpu_span_ms(f - 9), (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->disp - a->disp), (unsigned long long)(b->subs - a->subs)); }
+            if (a->frame == f - 9 && b->frame == f - 8 && (b->t - a->t) / 1e6 > lim) {
+                char sl[600]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
+                VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions%s%s", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
+                     (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f - 9), vka_gpu_span_ms(f - 9), (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->disp - a->disp), (unsigned long long)(b->subs - a->subs),
+                     sl[0] ? "; " : "", sl); } }
     }
 }
 

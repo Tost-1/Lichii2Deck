@@ -610,7 +610,13 @@ static uint64_t up_done(void) {   // the upload timeline's value (every batch co
     uint64_t v = 0; if (g_utl) vk.vkGetSemaphoreCounterValue(V.dev, g_utl, &v); return v;
 }
 static int sblk_idle(const sblk *b, uint64_t done, uint64_t udone) { return b->fence <= (b->up ? udone : done); }
-static sblk *sblk_new(VkDeviceSize n) {
+static sblk *sblk_new_(VkDeviceSize n);
+static sblk *sblk_new(VkDeviceSize n) {   // (Lichii: timed for the slow-frame line)
+    const uint64_t t0 = now_ns(); sblk *b = sblk_new_(n);
+    VKA_SC_ADD(VS_SCR_N, 1); VKA_SC_ADD(VS_SCR_NS, now_ns() - t0);
+    return b;
+}
+static sblk *sblk_new_(VkDeviceSize n) {
     sblk *b = calloc(1, sizeof *b); b->size = n;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                                                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};   // (Lichii: indirect mesh draws' converted records, vka_draw.c mesh_records)
@@ -698,7 +704,7 @@ static int up_wait(uint64_t v) {   // 1 = the upload timeline reached v
     if (up_done() >= v) return 1;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_utl, .pValues = &v};
     uint64_t t0 = now_ns(); VkResult r = vk.vkWaitSemaphores(V.dev, &wi, vka_hang_ns());
-    g_n_uwait++; g_uwait_ns += now_ns() - t0;
+    g_n_uwait++; g_uwait_ns += now_ns() - t0; VKA_SC_ADD(VS_WAIT_N, 1); VKA_SC_ADD(VS_WAIT_NS, now_ns() - t0);
     if (r && !vka_hung()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("upload batch %llu not done in %.1f s (%d)", (unsigned long long)v, vka_hang_ns() / 1e9, r); }
     return !r || vka_hung();
 }

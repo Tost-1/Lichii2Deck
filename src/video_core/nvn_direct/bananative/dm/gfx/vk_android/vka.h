@@ -211,6 +211,15 @@ int vka_up_is(VkCommandBuffer cb);   // cb is an upload batch's
 void vka_up_flush(void);
 void vka_up_throttle(void);                         // waits while more than DM_VK_UPLOAD_INFLIGHT_MB of batch staging is in flight (no lock held)
 void vka_up_stats(uint64_t *batches, uint64_t *waits, double *wait_ms);
+// Lichii: what bringing textures in cost, cumulative (the FRITCHII_SLOW_FRAME and heavy-submission lines take differences): images made (n, ns), image memory allocated
+// (vkAllocateMemory of blocks and dedicated images: n, ns), staging blocks allocated (n, ns), uploads (n, ns, bytes), of the uploads the CPU's reading and converting of the
+// storage (ns), the storage scans that decide an image (ASTC opacity, content checks: ns), textures that waited for a later frame (vka_tex.c "Streaming budget"), upload
+// batch waits (n, ns), and the replay thread's page faults (major: read from swap or disk; minor)
+enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, VS_UP_NS, VS_UP_BYTES, VS_READ_NS, VS_SCAN_NS, VS_DEFER_N, VS_WAIT_N, VS_WAIT_NS, VS_MAJF, VS_MINF, VS_N };
+extern _Atomic uint64_t vka_stream_ctr[VS_N];
+#define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
+int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n);   // vka_tex.c: the split between two snapshots, "" (0) when nothing happened
+uint64_t vka_job_frame(void);                       // vka_exec.c: the frame of the submission being replayed
 VkCommandBuffer vka_rp_cb(void);                    // the replay's command buffer being recorded (vka_exec.c; NULL: none)
 // One "memory" line each time the replay's own memory (placed pools, images, scratch) has taken DM_VK_MEMLOG MiB more (allocations counted, frees not) (default 512, 0: none) since the last one: where the memory
 // went in a game that the system stops before its first frame (Mario Kart World 1.8.0 on a 16 GB phone). Values read without the owners' locks (a log line, called under them)
