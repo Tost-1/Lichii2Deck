@@ -489,11 +489,14 @@ static void tiny_report(void *arg) {   // the submission is done (the completion
              (unsigned long long)r->frame, r->pass ? "a pass with fragment shader" : "compute shader", (unsigned long long)r->key, (unsigned long long)r->serial, r->fmt, r->w, r->h, r->lv,
              r->rows < r->h ? " (first rows only)" : "", nan, inf, lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3], first);
     }
+    b->n = 0;   // (read: emptied, so no later submission commits it again)
     atomic_store_explicit(&b->pending, 0, memory_order_release);
 }
+// Only a batch this submission filled: before, a batch kept its records after it was read, so once a capture had used every batch, each submission for the rest
+// of the session committed one again and the completion thread hashed up to 256 KiB of the read back memory per submission (the Steam Deck: 30 to 11 fps after "tiny")
 void vka_tiny_commit(uint64_t fence) {   // the submission's copies are read when fence is done
     tiny_batch *b = &g_tb[g_tbi % TINY_NB];
-    if (!b->n) return;
+    if (!b->n || b->gen != g_tbi + 1 || atomic_load_explicit(&b->pending, memory_order_acquire)) return;
     atomic_store_explicit(&b->pending, 1, memory_order_release);
     vka_after(fence, tiny_report, b);
     g_tbi++;
