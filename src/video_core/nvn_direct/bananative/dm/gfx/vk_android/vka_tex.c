@@ -171,6 +171,7 @@ static uint64_t *g_cpuw; static size_t g_cpuwcap, g_cpuwn;   // serials the CPU 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_img_bytes;
 static uint64_t g_rt_gone[4096], g_rt_gone_tick[4096], g_rt_gone_idle[4096]; static char g_rt_gone_why[4096][160];   // serials superseded_targets let go of (FRITCHII_RT_REMADE_LOG), hashed
+static uint64_t g_rt_park[4096];   // Lichii: serials of superseded targets let go of past EDEN_NX2_NVN_RT_KEEP_MB, hashed: their texture IDs get the null view (park_hit)
 static uint64_t g_tick_frame[1024];   // Fritchii: the frame (vka_draw.c drawn_again's) at each budget tick / 4; a slot written again holds a later frame
 static uint64_t g_tick;   // the VRAM budget's clock (vka_tex_budget): one tick a submission
 static int g_zwant;   // (under g_tmu) img_create_ may make a zero-shared image: vka_tex_get's new image whose content is ST_ZERO ("Zero-shared images" below)
@@ -1671,8 +1672,10 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     return 1;
 }
 // Lichii: superseded targets made again (vka_tex_get) and sampled again before a pass drew into them (vka_tex_id_view_rec: content from storage, not what was drawn), and the
-// ones kept because a registered texture ID names them (superseded_targets), since the last memory line
-static uint64_t g_rt_back_n, g_rt_back_b, g_rt_back_pool, g_rt_sampled, g_rt_nodraw, g_rt_named_n, g_rt_named_b;
+// ones kept because a registered texture ID names them (superseded_targets), since the last memory line: new ones (each image once), and how many at the last check
+// (g_rt_kept_now: not reset). Past EDEN_NX2_NVN_RT_KEEP_MB: let go of, their IDs given the null view, and made again by another use (unparked)
+static uint64_t g_rt_back_n, g_rt_back_b, g_rt_back_pool, g_rt_sampled, g_rt_nodraw, g_rt_named_n, g_rt_named_b, g_rt_kept_now_n, g_rt_kept_now_b, g_rt_over_n, g_rt_over_b, g_rt_park_null, g_rt_unpark;
+static uint64_t g_stale_n[2];   // Lichii: EDEN_NX2_NVN_STALE_LOG's finds since the last memory line ([0] over another image of its storage, [1] superseded target)
 static uint64_t g_ev_gone[4096], g_ev_n, g_ev_b, g_ev_remade_n, g_ev_remade_b;   // Lichii: serials the budget let go of (hashed), and how many came back (the memory line)
 // Lichii (diagnostic): serials the game finalized (mtl_tex_release, hashed), and images made for one afterwards ([1]: for a pool-reading shader, [0]: another use) and their
 // MiB (the memory line). mtl_tex_release does not clear the registered texture ID, so a pool ID still pending at the finalize gets an image nothing releases again
@@ -1733,6 +1736,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (im) im->used = g_tick;
     if (im && g_rt_gone[t->serial % 4096] == t->serial) { g_rt_back_n++; g_rt_back_b += im->bytes; g_rt_back_pool += g_defer == 2; im->remade = 1; im->remade_after = g_tick - g_rt_gone_tick[t->serial % 4096]; im->remade_idle = g_rt_gone_idle[t->serial % 4096]; g_rt_gone[t->serial % 4096] = 0; }
     map_put(t->serial, im);
+    if (im && g_rt_park[t->serial % 4096] == t->serial) { g_rt_park[t->serial % 4096] = 0; g_rt_unpark++; redirty_ids(im); }   // (Lichii: a parked target's other use: its IDs name it again)
     if (made) { sb_frame(); g_sb_made++; g_sb_bytes += t->L.size; }
     if (made && g_rel[t->serial % RELN] == t->serial) { g_rel_n[g_defer == 2]++; g_rel_b += im->bytes; }
     pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
@@ -2020,15 +2024,27 @@ static void img_classes(char *o, size_t n) {
     if (nfd && k < n) { k += (size_t)snprintf(o + k, n - k, "; over another image's storage by format: "); if (k < n) k += ft_line(o + k, n - k, fd, nfd, 4); }
     {   // Fritchii: render targets' guest storage: the union of their ranges (what the game's pools hold for them), and the targets idle for 60 ticks
         typedef struct { uintptr_t lo, hi; } rng; rng *r = malloc(sizeof *r * (size_t)(g_nlive + 1)); int nr = 0; uint64_t rt = 0, idle = 0;
+        // (Lichii: by format and size, the largest first, how many shapes; drawn in the last 60 frames; at the address of an older image)
+        typedef struct { int fmt; uint32_t w, h, n; uint64_t b; } shp; shp sh[64]; int nsh = 0, nshapes = 0; uint64_t dr_b = 0, dup_b = 0; int dr_n = 0, dup_n = 0;
+        const uint64_t fnow = vka_present_filled() + 1;
         for (int i = 0; r && i < g_nlive; i++) { const vka_img *im = g_live[i];
             if (!im->bytes || !im->mem || !im->gpu_owned || !(im->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) continue;
             rt += im->bytes; if (im->used + 60 < g_tick) idle += im->bytes;
+            if (im->drawn[0] && im->drawn[0] + 60 >= fnow) { dr_n++; dr_b += im->bytes; }
+            { int j = memidx_first((uintptr_t)im->mem); if (j < g_nidx && g_idx[j].lo == (uintptr_t)im->mem && g_idx[j].im != im) { dup_n++; dup_b += im->bytes; } }
+            { int j = 0; while (j < nsh && !(sh[j].fmt == (int)im->d.format && sh[j].w == im->w && sh[j].h == im->h)) j++;
+              if (j == nsh) { nshapes++; if (nsh < 64) sh[nsh++] = (shp){(int)im->d.format, im->w, im->h, 0, 0}; else j = 63; }
+              sh[j].n++; sh[j].b += im->bytes; }
             r[nr++] = (rng){(uintptr_t)im->mem, (uintptr_t)im->mem + (im->L.size ? im->L.size : im->bytes)}; }
         for (int i = 1; i < nr; i++) { rng x = r[i]; int j = i - 1; while (j >= 0 && r[j].lo > x.lo) { r[j + 1] = r[j]; j--; } r[j + 1] = x; }
         uint64_t uni = 0; uintptr_t lo = 0, hi = 0;
         for (int i = 0; i < nr; i++) { if (r[i].lo > hi) { uni += hi - lo; lo = r[i].lo; hi = r[i].hi; } else if (r[i].hi > hi) hi = r[i].hi; }
         uni += hi - lo; free(r);
         if (k < n) k += (size_t)snprintf(o + k, n - k, "; targets %.0f MiB over %.0f MiB of guest storage, %.0f MiB idle 60 ticks", rt / 1048576.0, uni / 1048576.0, idle / 1048576.0);
+        if (k < n) k += (size_t)snprintf(o + k, n - k, "; of them drawn in the last 60 frames %d (%.0f MiB), at an older image's address %d (%.0f MiB), superseded and kept for texture IDs %llu (%.0f MiB); %d shapes, the largest:",
+                                         dr_n, dr_b / 1048576.0, dup_n, dup_b / 1048576.0, (unsigned long long)g_rt_kept_now_n, g_rt_kept_now_b / 1048576.0, nshapes);
+        for (int q = 0; q < 6 && q < nsh && k < n; q++) { int b = q; for (int j = q + 1; j < nsh; j++) if (sh[j].b > sh[b].b) b = j; shp x = sh[q]; sh[q] = sh[b]; sh[b] = x;
+            k += (size_t)snprintf(o + k, n - k, "%s %#x %ux%u %.0f MiB (%u)", q ? "," : "", sh[q].fmt, sh[q].w, sh[q].h, sh[q].b / 1048576.0, sh[q].n); }
     }
     {   // Fritchii: the image blocks under half used: use, then targets / other images in them (idle BUDGET_IDLE ticks)
         const void *bl[64]; int nb = 0;
@@ -2059,10 +2075,15 @@ static size_t lg_line(char *o, size_t n) {   // caller holds g_tmu; the tallies 
     if (g_lg.nf && k < n) { k += (size_t)snprintf(o + k, n - k, " [");
         for (int i = 0, f = 0; i < IC_N && k < n; i++) if (g_lg.cb[i]) k += (size_t)snprintf(o + k, n - k, "%s%s %.0f MiB", f++ ? ", " : "", g_ic_name[i], g_lg.cb[i] / 1048576.0);
         if (k < n) k += (size_t)snprintf(o + k, n - k, "; by format: "); if (k < n) k += ft_line(o + k, n - k, g_lg.f, g_lg.nf, 4); if (k < n) k += (size_t)snprintf(o + k, n - k, "]"); }
-    if (k < n) k += (size_t)snprintf(o + k, n - k, "; superseded targets made again %llu (%.0f MiB; %llu for pool-reading shaders), sampled again %llu (before a draw %llu), kept as a texture ID names them %llu (%.0f MiB)%s",
-                                     (unsigned long long)g_rt_back_n, g_rt_back_b / 1048576.0, (unsigned long long)g_rt_back_pool, (unsigned long long)g_rt_sampled, (unsigned long long)g_rt_nodraw, (unsigned long long)g_rt_named_n,
-                                     g_rt_named_b / 1048576.0, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
-    memset(&g_lg, 0, sizeof g_lg); g_rt_back_n = g_rt_back_b = g_rt_back_pool = g_rt_sampled = g_rt_nodraw = g_rt_named_n = g_rt_named_b = 0;
+    if (k < n) k += (size_t)snprintf(o + k, n - k, "; superseded targets made again %llu (%.0f MiB; %llu for pool-reading shaders), sampled again %llu (before a draw %llu), kept as a texture ID names them "
+                                     "%llu now (%.0f MiB), %llu new (%.0f MiB); idle and past EDEN_NX2_NVN_RT_KEEP_MB %d let go of %llu (%.0f MiB), their IDs given the null view %llu times, made again by another use %llu%s",
+                                     (unsigned long long)g_rt_back_n, g_rt_back_b / 1048576.0, (unsigned long long)g_rt_back_pool, (unsigned long long)g_rt_sampled, (unsigned long long)g_rt_nodraw,
+                                     (unsigned long long)g_rt_kept_now_n, g_rt_kept_now_b / 1048576.0, (unsigned long long)g_rt_named_n, g_rt_named_b / 1048576.0, VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256),
+                                     (unsigned long long)g_rt_over_n, g_rt_over_b / 1048576.0, (unsigned long long)g_rt_park_null, (unsigned long long)g_rt_unpark, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
+    if (VKA_ENV("EDEN_NX2_NVN_STALE_LOG", 0) && k < n) k += (size_t)snprintf(o + k, n - k, "; stale samples: texture IDs over another image of their storage drawn since %llu, superseded targets %llu",
+                                                                              (unsigned long long)g_stale_n[0], (unsigned long long)g_stale_n[1]);
+    memset(&g_lg, 0, sizeof g_lg); g_rt_back_n = g_rt_back_b = g_rt_back_pool = g_rt_sampled = g_rt_nodraw = g_rt_named_n = g_rt_named_b = g_rt_over_n = g_rt_over_b = g_rt_park_null = g_rt_unpark = 0;
+    g_stale_n[0] = g_stale_n[1] = 0;
     return k;
 }
 static int named_mark(vka_img **c, int nc);
@@ -2071,6 +2092,7 @@ static uint64_t g_pread_tick;
 // targets, 4.3 GB, over 745 MB of guest storage), and on hardware the newer one overwrites the older one's memory. A target idle for
 // FRITCHII_RT_SUPERSEDE_IDLE ticks (default 64, about a quarter second) whose storage a target was drawn over in a later frame is let go of (its content is gone on
 // hardware too), as the budget lets images go: made again at its next use. FRITCHII_RT_SUPERSEDE=0 keeps them
+static int used_desc_cmp(const void *a, const void *b) { uint64_t x = (*(vka_img *const *)a)->used, y = (*(vka_img *const *)b)->used; return x > y ? -1 : x < y; }
 static int rt_lo_cmp(const void *a, const void *b) { uintptr_t x = (uintptr_t)(*(vka_img *const *)a)->mem, y = (uintptr_t)(*(vka_img *const *)b)->mem; return x < y ? -1 : x > y; }
 static int rt_target(const vka_img *im) { return im->bytes && im->mem && im->gpu_owned && (im->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)); }
 static uintptr_t rt_hi(const vka_img *im) { return (uintptr_t)im->mem + (im->L.size ? im->L.size : im->bytes); }
@@ -2098,17 +2120,38 @@ static void superseded_targets(int tight) {
     // Lichii: not one a registered texture ID still names while shaders read the pool by index (EDEN_NX2_NVN_RT_SUPERSEDE_NAMED=0: as before). Let go of, the next
     // pool-reading draw made it again at once (vka_tex_lazy_make) from its storage, which holds none of what was drawn: zeros where the game's shaders read the target
     // (and the memory came straight back, as an uncompressed image the GPU never wrote)
+    // Lichii: kept without a bound, they held 1.1-1.6 GB in Ocarina of Time's walk: its game keeps a texture ID for each target of its pools, and a new area makes
+    // hundreds of new targets over the same pools. On the console a newer target's draw overwrote their memory, so a shader reading one there reads that target's bits,
+    // not the kept content. Kept: every one used in the last EDEN_NX2_NVN_RT_PARK_IDLE ticks (default 2400, about 13 s at 30 fps), and of the older ones the most
+    // recently used up to EDEN_NX2_NVN_RT_KEEP_MB (default 256; 0: all, as before). The rest are let go of and parked: their IDs get the null view and are not made
+    // again for pool-reading shaders (EDEN_NX2_NVN_RT_PARK=0: made again from storage, zeros); a draw into one or a bound use makes it again and its IDs name it (vka_tex_get)
     if (nc && VKA_ENV("EDEN_NX2_NVN_RT_SUPERSEDE_NAMED", 1) && g_pread_tick + (uint64_t)VKA_ENV("EDEN_NX2_NVN_IDLE_TICKS", 2400) >= g_tick) {
-        uint64_t before = 0; for (int k = 0; k < nc; k++) before += c[k]->bytes;
-        const int m = named_mark(c, nc); uint64_t after = 0; for (int k = 0; k < m; k++) after += c[k]->bytes;
-        g_rt_named_n += (uint64_t)(nc - m); g_rt_named_b += before - after; nc = m;
-    }
+        vka_img **nm = malloc((size_t)nc * sizeof *nm); if (nm) memcpy(nm, c, (size_t)nc * sizeof *nm);
+        const int m = named_mark(c, nc); int nn = 0;
+        for (int k = 0; k < m; k++) c[k]->evmark = 3;
+        for (int k = 0; nm && k < nc; k++) if (nm[k]->evmark != 3) nm[nn++] = nm[k];   // (the named ones)
+        for (int k = 0; k < m; k++) c[k]->evmark = 0;
+        nc = m;
+        const uint64_t keep = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256) << 20, pidle = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_PARK_IDLE", 2400); uint64_t kb = 0;
+        if (keep && nn) qsort(nm, (size_t)nn, sizeof *nm, used_desc_cmp);
+        g_rt_kept_now_n = g_rt_kept_now_b = 0;
+        for (int k = 0; k < nn; k++) { vka_img *a = nm[k];
+            const int old = a->used + pidle < g_tick;
+            if (keep && old && kb + a->bytes > keep) { a->rt_park = 1; c[nc++] = a; g_rt_over_n++; g_rt_over_b += a->bytes; continue; }
+            if (old) kb += a->bytes;
+            g_rt_kept_now_n++; g_rt_kept_now_b += a->bytes;
+            if (!a->rt_kept) { a->rt_kept = 1; g_rt_named_n++; g_rt_named_b += a->bytes; } }
+        free(nm);
+    } else g_rt_kept_now_n = g_rt_kept_now_b = 0;
     uint64_t freed = 0;
     if (nc) {   // (the pool slots that name them are written again, then their serials' references dropped: as the budget does)
         for (int id = 1; id < g_ntreg; id++) { smap_ent *e = g_treg[id].t.serial ? map_get(g_treg[id].t.serial) : NULL;
             for (int k = 0; e && e->im && k < nc; k++) if (e->im == c[k]) { dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id); break; } }
+        const int park = VKA_ENV("EDEN_NX2_NVN_RT_PARK", 1) != 0;
         for (int k = 0; k < nc; k++) { vka_img *im = c[k]; freed += im->bytes; int refs = im->refs; lg_note(LG_RT, im);
-            for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { g_rt_gone[g_map[i].serial % 4096] = g_map[i].serial; g_rt_gone_tick[g_map[i].serial % 4096] = g_tick; g_rt_gone_idle[g_map[i].serial % 4096] = g_tick - im->used; map_del(g_map[i].serial); refs--; unref_locked(im); } }
+            for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { const uint64_t s = g_map[i].serial;
+                g_rt_gone[s % 4096] = s; g_rt_gone_tick[s % 4096] = g_tick; g_rt_gone_idle[s % 4096] = g_tick - im->used; if (park && im->rt_park) g_rt_park[s % 4096] = s;
+                map_del(s); refs--; unref_locked(im); } }
     }
     free(t); free(c);
     pthread_mutex_unlock(&g_tmu);
@@ -2174,10 +2217,13 @@ void vka_tex_budget(void) {
     uint64_t want = over ? (vka_mem_host_counts() ? usage - budget / 100 * BUDGET_LOW : vka_mem_over(BUDGET_LOW)) : 0, freed = 0;
     const uint64_t idle_wide = (uint64_t)VKA_ENV("EDEN_NX2_NVN_IDLE_TICKS", 2400);
     if (wide) { uint64_t w = vka_mem_over(VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80) - 10); if (w > want) want = w; }
+    // (Lichii: not an image made as zeros rather than from its storage: what made it so, a GPU write or a pool it could not read then, may not hold when it is made
+    // again. EDEN_NX2_NVN_LET_GO_ZERO=1: those too, as before)
+    const int zero_ok = VKA_ENV("EDEN_NX2_NVN_LET_GO_ZERO", 0) != 0;
     vka_mutex_lock(&g_tmu);
     vka_img **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nc = 0;
     for (int i = 0; c && i < g_nlive; i++) { vka_img *im = g_live[i];
-        if (!im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead
+        if (!im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead && (im->mode != ST_ZERO || zero_ok)
             && ((!im->m.blk && im->m.dm && im->used + BUDGET_IDLE < g_tick) || (wide && im->m.dm && im->used + idle_wide < g_tick))) c[nc++] = im; }
     if (nc && g_pread_tick + (wide ? idle_wide : BUDGET_IDLE) >= g_tick) nc = named_mark(c, nc);   // (Lichii: also for the host's budget alone: let go of, they came back at the next such draw)
     qsort(c, (size_t)nc, sizeof *c, budget_cmp);
@@ -2208,10 +2254,11 @@ static int compact_cmp(const void *a, const void *b) { double x = vka_imem_block
 static void blocks_compact(void) {
     uint64_t total, waste = vka_imem_block_free(&total);
     if (waste < (uint64_t)COMPACT_MB << 20 || (waste * 4 < total && !vka_mem_tight()) || !let_go_on()) return;   // (Lichii: while tight from COMPACT_MB alone: 543 MiB free in 4288 MiB of blocks never compacted)
+    const int zero_ok = VKA_ENV("EDEN_NX2_NVN_LET_GO_ZERO", 0) != 0;   // (as the budget)
     vka_mutex_lock(&g_tmu);
     vka_img **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nc = 0;
     for (int i = 0; c && i < g_nlive; i++) { vka_img *im = g_live[i];
-        if (im->m.blk && !im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead && im->used + BUDGET_IDLE < g_tick
+        if (im->m.blk && !im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead && im->used + BUDGET_IDLE < g_tick && (im->mode != ST_ZERO || zero_ok)
             && vka_imem_block_use(im->m.blk) < 0.5) c[nc++] = im; }
     // (a texture sampled only through the pool does not move its used tick: while shaders read the pool by index, the images an ID names stay, as for the budget)
     if (nc && g_pread_tick + BUDGET_IDLE >= g_tick) nc = named_mark(c, nc);
@@ -2220,7 +2267,7 @@ static void blocks_compact(void) {
     for (int k = 0; k < nc && freed < waste / 2; k++) { vka_img *im = c[k]; uint64_t bytes = im->bytes; int refs = im->refs;
         redirty_ids(im);   // (Lichii: the pool slots that name it are written again, null until their next use, as the budget does: not left on its destroyed views)
         lg_note(LG_COMPACT, im);
-        for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { map_del(g_map[i].serial); refs--; unref_locked(im); }
+        for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { g_ev_gone[g_map[i].serial % 4096] = g_map[i].serial; map_del(g_map[i].serial); refs--; unref_locked(im); }
         freed += bytes; n++; }
     free(c);
     pthread_mutex_unlock(&g_tmu);
@@ -2706,8 +2753,24 @@ static int treg_dead(int id, const treg_ent *e) {
     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
     return dead;
 }
+// Lichii: a superseded target let go of past EDEN_NX2_NVN_RT_KEEP_MB (superseded_targets) with no image of its storage and shape left (one would be shared: what the
+// console shows there): a pool-reading shader's make leaves its ID on the null view instead of making it again from storage (caller holds g_tmu)
+static int park_hit(const tex_t *t) {
+    if (!t->serial || g_rt_park[t->serial % 4096] != t->serial || map_get(t->serial)) return 0;
+    if (!VKA_ENV("EDEN_NX2_NVN_RT_PARK", 1)) { g_rt_park[t->serial % 4096] = 0; return 0; }
+    vka_fmt f; if (!t->mem || !vka_fmt_of(t->d.format, &f)) return 0;
+    for (int i = memidx_first((uintptr_t)t->mem); i < g_nidx && g_idx[i].lo == (uintptr_t)t->mem; i++) if (same_shape(g_idx[i].im, t, &f, 0) && !img_pool_dead(g_idx[i].im)) return 0;
+    return 1;
+}
 static int write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, int make) {   // caller holds g_tmu; it is let go while the image is made. 1: the image waits for the streaming budget (*w unset)
     treg_ent ent = g_treg[id], *e = &ent;
+    if (make && !e->img && park_hit(&e->t)) {   // (Lichii: a parked target: not made for a pool-reading shader)
+        g_rt_park_null++;
+        *ii = (VkDescriptorImageInfo){VK_NULL_HANDLE, g_null_view, VK_IMAGE_LAYOUT_GENERAL};
+        *w = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = 0, .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
+                                    .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii};
+        return 0;
+    }
     if (!make && !map_get(e->t.serial)) {   // (no image yet: made at its first use)
         if (!g_tlflag || !g_tlflag[id]) { dirty(&g_tlazy, &g_ntl, &g_tlcap, &g_tlflag, 1 << 20, id); g_tl_pending++; g_tl_deferred++; }
         *ii = (VkDescriptorImageInfo){VK_NULL_HANDLE, g_null_view, VK_IMAGE_LAYOUT_GENERAL};
@@ -2806,6 +2869,35 @@ VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int sto
     if (v && im && g_tver && !in_fb(im)) *m = (vmemo){id, dim, ver, gen, im, v};
     *scaled = v && im && im->scaled;
     return v;
+}
+// Lichii (diagnostic, EDEN_NX2_NVN_STALE_LOG=1, vka_draw.c bind_sets): a texture ID a draw or dispatch binds whose image holds content the console no longer has there:
+// another image of its storage address (another format or shape) was drawn since this one was last drawn, or a newer target drew over its storage (a superseded target).
+// On the console the shader reads the newer image's bits; here this image's own, older ones (or zeros, never drawn). Each ID checked once in 64 frames; counted on the
+// memory line, the first 48 named with the shader
+void vka_tex_stale_note(int id, uint64_t key, int stage, int binding) {
+    static struct { int id; uint64_t f; } seen[4096];
+    const uint64_t f = vka_present_filled() + 1;
+    if (id <= 0) return;
+    if (seen[id & 4095].id == id && seen[id & 4095].f + 64 > f) return;
+    seen[id & 4095].id = id; seen[id & 4095].f = f;
+    vka_mutex_lock(&g_tmu);
+    vka_img *im = NULL; if (id < g_ntreg && g_treg[id].t.serial) { smap_ent *e = map_get(g_treg[id].t.serial); im = e ? e->im : NULL; }
+    const vka_img *o = NULL; int why = 0;
+    if (im && im->mem) {
+        const uint64_t last = im->drawn[0];
+        for (int i = memidx_first((uintptr_t)im->mem); i < g_nidx && g_idx[i].lo == (uintptr_t)im->mem && !o; i++) { const vka_img *b = g_idx[i].im;
+            if (b != im && b->gpu_owned && b->drawn[0] > last && !b->pdead) { o = b; why = 0; } }
+        if (!o && rt_target(im)) for (int j = 0, nm = memidx_meet((uintptr_t)im->mem, rt_hi(im)); j < nm && !o; j++) { const vka_img *b = g_meet[j];
+            if (b != im && b->mem != im->mem && rt_target(b) && b->serial > im->serial && b->drawn[0] > last) { o = b; why = 1; } }
+    }
+    char line[400]; line[0] = 0;
+    if (o) { g_stale_n[why]++;
+        static int nlog; if (nlog++ < 48)
+            snprintf(line, sizeof line, "stale sample: shader %016llx stage %d binding %d texture ID %d serial %llu %ux%u format %#x (%s, drawn at frame %llu, mode %u) reads storage %s serial %llu %ux%u format %#x drew over at frame %llu (now %llu)",
+                     (unsigned long long)key, stage, binding, id, (unsigned long long)im->serial, im->w, im->h, im->d.format, rt_target(im) ? "a target" : im->gpu_owned ? "GPU-written" : "from storage",
+                     (unsigned long long)im->drawn[0], im->mode, why ? "a newer target" : "another image of its address", (unsigned long long)o->serial, o->w, o->h, o->d.format, (unsigned long long)o->drawn[0], (unsigned long long)f); }
+    pthread_mutex_unlock(&g_tmu);
+    if (line[0]) VLOG("%s", line);
 }
 static int id_pending(int id, int sampled);
 int vka_tex_id_pending_rec(int id, uint8_t dim) {   // 0 at once when the memo holds the ID (its image was made)
@@ -3134,7 +3226,7 @@ void vka_tex_lazy_make(VkCommandBuffer cb) {
         g_tlflag[id] = 0; g_tl_pending--;
         if (!g_treg[id].t.serial || id >= (int)(g_treg[id].img ? g_nimg_slots : g_ntex_slots)) continue;
         const treg_ent *e = &g_treg[id]; vka_fmt f; int hold = 0;
-        if (!e->img && !map_get(e->t.serial) && vka_fmt_of(e->t.d.format, &f) && sb_over(2) && sb_may_wait(&e->t, &f)) { sb_hold(&e->t); hold = 1; }   // (without a write_tex: thousands at a load)
+        if (!e->img && !map_get(e->t.serial) && vka_fmt_of(e->t.d.format, &f) && sb_over(2) && sb_may_wait(&e->t, &f) && !park_hit(&e->t)) { sb_hold(&e->t); hold = 1; }   // (without a write_tex: thousands at a load)
         else { hold = write_tex(id, cb, &w[nw], &ii[nw], 1); if (!hold) { made++; if (w[nw].pImageInfo->imageView) nw++; } }
         if (hold) { if (nheld == heldcap) { heldcap = heldcap ? 2 * heldcap : 256; held = realloc(held, (size_t)heldcap * sizeof *held); } held[nheld++] = id; continue; }
         if (nw == BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }

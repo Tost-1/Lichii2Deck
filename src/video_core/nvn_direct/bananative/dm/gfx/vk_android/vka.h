@@ -368,6 +368,7 @@ typedef struct vka_img {
     uint32_t remade_after, remade_idle;   // Fritchii: with remade, the ticks since it was let go of and how long it had been idle then
     uint8_t remade;          // Fritchii: made again after superseded_targets let its serial go (FRITCHII_RT_REMADE_LOG)
     uint8_t evmark;          // Lichii: the budget's pass over registered texture IDs (vka_tex.c named_mark), 0 outside it
+    uint8_t rt_kept, rt_park; // Lichii: a superseded target kept because a texture ID names it (counted once), and one let go of past EDEN_NX2_NVN_RT_KEEP_MB (vka_tex.c superseded_targets)
     uint64_t drawn[2];       // Lichii: the last two frames (presents filled, plus 1) a pass drew into it, the newest first (vka_draw.c drawn_again)
 } vka_img;
 // Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it
@@ -605,6 +606,8 @@ int vka_nan_split(vka_img *const *ims, int n);
 int vka_nan_probe(uint64_t fs);
 void vka_nan_inputs(VkCommandBuffer cb, vka_img *const *ims, const int *binds, const int *tids, int n);
 vka_img *vka_tex_id_img(int id, VkCommandBuffer cb);
+uint64_t vka_present_filled(void);   // presents the replay filled (nvn_present.c)
+void vka_tex_stale_note(int id, uint64_t key, int stage, int binding);   // EDEN_NX2_NVN_STALE_LOG: a bound texture ID whose image another image drew over on the console (vka_tex.c)
 void vka_tex_id_dump(int id);
 void vka_tex_id_check(int id);                      // DM_VK_NANSCAN: has texture ID id's storage changed since its upload, and does the tracker know
 // GPU writes into guest memory, as recorded (vka_tex.c gw_t): textures over them are uploaded with their bytes, or again once they are done

@@ -1142,6 +1142,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) ? r[i].tid : 0, scaled = 0;
                 if (tid) v = vka_tex_id_view_rec(tid, g_cb, r[i].dim, storage, &lay, &scaled);
+                if (tid && v && !storage && VKA_ENV("EDEN_NX2_NVN_STALE_LOG", 0)) vka_tex_stale_note(tid, sh->key, st, (int)r[i].binding);   // (Lichii: diagnostic)
                 {   // Fritchii, FRITCHII_SAMPLE_LOG=<w>x<h>x<d>: each shader that binds an image of that size (once per shader and binding)
                     static int sw = -1, shh, sd; if (sw < 0) { const char *ev = getenv("FRITCHII_SAMPLE_LOG"); sw = 0; if (ev) sscanf(ev, "%dx%dx%d", &sw, &shh, &sd); }
                     if (sw && tid) { vka_img *im = vka_tex_id_img(tid, g_cb);
