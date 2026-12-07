@@ -2286,32 +2286,52 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
 }
 
 // Fritchii: Ocarina of Time's No sharpening (oot_anti_aliasing, docs/nx2/oot-network-bypass.md) in Direct NVN. The game runs a prepass on the tonemapped image, two
-// passes, then the tensor network, which writes the scene image (same format and size as the tonemapped one). With No sharpening the network's store is replaced by a copy
-// of the image the prepass samples, and while that copy works the three passes before it are skipped too (a failed copy runs the whole chain next frame).
+// passes, then the tensor network, which writes the scene image. With No sharpening the network's store is replaced by a copy of the image the prepass samples, or by a
+// linear blit when the network upscales (the scene image larger than the tonemapped one). The three passes before it are skipped only while last frame's replacement
+// worked and the same images still take it (a failed replacement runs the whole chain next frame).
 // Keys are the translated compute shaders' (game build E0F3CCFA...). FRITCHII_OOT_BYPASS=0 / 1 overrides the setting
 #define OOT_PRE 0xf8965bffbdf51d78ull
 #define OOT_NET 0x8df148d58b7cbe8eull
 #define OOT_NET2 0xfa3033d05c0a41d6ull   // the network as this game build on the Deck translates it (in the same place of the chain)
-static int g_oot_src, g_oot_ok;
+static int g_oot_src, g_oot_dst, g_oot_ok, g_oot_skip;
+static int oot_how(const vka_img *a, const vka_img *b) {   // 1 = a copy, 2 = a linear blit, 0 = neither
+    if (!a || !b || a == b || a->samples > 1 || b->samples > 1) return 0;
+    if (a->w == b->w && a->h == b->h) return a->f.vk == b->f.vk;
+    if (a->f.kind || b->f.kind || a->f.bw > 1 || b->f.bw > 1) return 0;
+    VkFormatProperties sp, dp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, a->f.vk, &sp); vk.vkGetPhysicalDeviceFormatProperties(V.pd, b->f.vk, &dp);
+    const VkFormatFeatureFlags sf = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    return (sp.optimalTilingFeatures & sf) == sf && (dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ? 2 : 0;
+}
 static int oot_bypass(uint64_t key) {
     static int on = -1; if (on < 0) { int fritchii_oot_no_sharpening(void); on = (int)VKA_ENV("FRITCHII_OOT_BYPASS", -1); if (on < 0) on = fritchii_oot_no_sharpening(); if (on) VLOG("Ocarina of Time: No sharpening: the anti-aliasing network is replaced by a copy"); }
     if (!on || (key != OOT_PRE && key != 0xd17eefaff4f0bc23ull && key != 0xa335c1db6270c355ull && key != OOT_NET && key != OOT_NET2)) return 0;
     const vka_res *r = g_wk.r[5]; int n = g_wk.n[5];
-    if (key == OOT_PRE) { g_oot_src = 0; for (int i = 0; i < n; i++) if (r[i].what == VKA_R_TEX && r[i].tid && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { g_oot_src = r[i].tid; break; } }
-    if (key != OOT_NET && key != OOT_NET2) return g_oot_ok;
+    if (key == OOT_PRE) {
+        int src = 0; for (int i = 0; i < n; i++) if (r[i].what == VKA_R_TEX && r[i].tid && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { src = r[i].tid; break; }
+        g_oot_skip = g_oot_ok && src && src == g_oot_src && g_oot_dst && oot_how(vka_tex_id_img(src, g_cb), vka_tex_id_img(g_oot_dst, g_cb));
+        g_oot_src = src;
+    }
+    if (key != OOT_NET && key != OOT_NET2) return g_oot_skip;
     int dst = 0; uint8_t ddim = 0; for (int i = 0; i < n; i++) if (r[i].tid && r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { dst = r[i].tid; ddim = r[i].dim; }
-    g_oot_ok = 0;
+    g_oot_ok = g_oot_skip = 0; g_oot_dst = dst;
     if (!g_oot_src || !dst) return 0;
     VkImageLayout lay; int sc = 0;
     if (!vka_tex_id_view_rec(g_oot_src, g_cb, 0x1, 0, &lay, &sc) || !vka_tex_id_view_rec(dst, g_cb, ddim, 1, &lay, &sc)) return 0;   // (their bookkeeping: read, written by the GPU)
     vka_img *a = vka_tex_id_img(g_oot_src, g_cb), *b = vka_tex_id_img(dst, g_cb);
-    if (!a || !b || a == b || a->w != b->w || a->h != b->h || a->f.vk != b->f.vk || a->samples > 1 || b->samples > 1) {
+    const int how = oot_how(a, b);
+    if (!how) {
         static int nw; if (nw++ < 4) VLOG("Ocarina of Time: No sharpening: unexpected network images (%ux%u, %ux%u): the network runs", a ? a->w : 0, a ? a->h : 0, b ? b->w : 0, b ? b->h : 0);
         return 0;
     }
     vka_barrier(g_cb);
-    VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {a->w, a->h, 1}};
-    vk.vkCmdCopyImage(g_cb, a->img, VK_IMAGE_LAYOUT_GENERAL, b->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    if (how == 1) {
+        VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {a->w, a->h, 1}};
+        vk.vkCmdCopyImage(g_cb, a->img, VK_IMAGE_LAYOUT_GENERAL, b->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    } else {
+        static int once; if (!once++) VLOG("Ocarina of Time: No sharpening: the network (%ux%u -> %ux%u) is replaced by a linear scale", a->w, a->h, b->w, b->h);
+        VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)a->w, (int32_t)a->h, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)b->w, (int32_t)b->h, 1}}};
+        vk.vkCmdBlitImage(g_cb, a->img, VK_IMAGE_LAYOUT_GENERAL, b->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+    }
     vka_barrier(g_cb);
     g_oot_ok = 1;
     return 1;
