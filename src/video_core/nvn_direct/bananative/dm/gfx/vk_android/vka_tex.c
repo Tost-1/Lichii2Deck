@@ -725,10 +725,12 @@ uint64_t mtl_upload_bytes(void) { return atomic_load(&g_up_bytes); }
 // Lichii: guest memory is a memfd, and storage nothing has written yet is a hole of it: it reads as zeros, but a read through a mapping makes the kernel allocate and
 // clear the page (shared memory has no zero page), a minor fault each, and the page stays. In Ocarina of Time's load the replay thread took 55,342 minor faults
 // (216 MiB) and 890 ms in the kernel in one frame while the system swapped, 472 ms of it in the storage checks. The checks, the copies of storage and the uploads below
-// read such runs as zeros without touching them (EDEN_NX2_NVN_HOLE_SKIP, live, default 1; 0: read as before). *hole: the run [p, p + return) is one
+// read such runs as zeros without touching them (EDEN_NX2_NVN_HOLE_SKIP, live, default 0: read as before; 1: skipped). Off by default: on the Steam Deck its lseeks
+// (SEEK_HOLE then, walking the data runs) cost the replay thread 16 s of kernel time in the storage checks of the first 80 s of play and found no hole there,
+// against ~400 ms of kernel time saved in the load's first frame. *hole: the run [p, p + return) is one
 static uint64_t hole_run_(const uint8_t *p, uint64_t n, int *hole) {
     *hole = 0;
-    if (!n || !VKA_ENV("EDEN_NX2_NVN_HOLE_SKIP", 1)) return n;
+    if (!n || !VKA_ENV("EDEN_NX2_NVN_HOLE_SKIP", 0)) return n;
     const uint64_t r = nvn_direct_hole_run((uint64_t)(uintptr_t)p, n, hole);
     return r ? r : n;
 }
@@ -1763,13 +1765,14 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     snprintf(o + k, n - (size_t)k, "%sreplay thread: CPU %.1f of %.1f ms (kernel %.1f ms; blocked %.1f ms; %llu voluntary, %llu involuntary switches); pipelines made %.1f ms, waited for %.1f ms; encoder waits %.1f ms; "
                                    "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms; texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
                                    "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor (storage checks %llu, uploads %llu, "
-                                   "images made %llu; kernel time in them %.1f, %.1f, %.1f ms); storage holes not read %.1f MiB",
+                                   "images made %llu; kernel time in them %.1f, %.1f, %.1f ms); storage holes not read %.1f MiB; programs' shaders resolved %llu in %.1f ms",
              k ? "; " : "", d[VS_CPU_NS] / 1e6, d[VS_WALL_NS] / 1e6, d[VS_SYS_NS] / 1e6, d[VS_WALL_NS] > d[VS_CPU_NS] ? (d[VS_WALL_NS] - d[VS_CPU_NS]) / 1e6 : 0.0, (unsigned long long)d[VS_VCSW],
              (unsigned long long)d[VS_IVCSW], d[VS_PSO_NS] / 1e6, d[VS_PSOW_NS] / 1e6, d[VS_ENC_NS] / 1e6, d[VS_QLOCK_NS] / 1e6, (unsigned long long)d[VS_SUB_N], d[VS_SUB_NS] / 1e6,
              (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
              d[VS_PLACE_NS] / 1e6, (unsigned long long)d[VS_MAJF], (unsigned long long)d[VS_MAJF_TEX], (unsigned long long)d[VS_MAJF_PSO], (unsigned long long)d[VS_MAJF_SUB],
              (unsigned long long)d[VS_MAJF_PLACE], (unsigned long long)(d[VS_MAJF] > ph ? d[VS_MAJF] - ph : 0), (unsigned long long)d[VS_MINF], (unsigned long long)d[VS_CHK_MINF],
-             (unsigned long long)d[VS_UPL_MINF], (unsigned long long)d[VS_IMC_MINF], d[VS_CHK_SYS] / 1e6, d[VS_UPL_SYS] / 1e6, d[VS_IMC_SYS] / 1e6, d[VS_HOLE_B] / 1048576.0);
+             (unsigned long long)d[VS_UPL_MINF], (unsigned long long)d[VS_IMC_MINF], d[VS_CHK_SYS] / 1e6, d[VS_UPL_SYS] / 1e6, d[VS_IMC_SYS] / 1e6, d[VS_HOLE_B] / 1048576.0,
+             (unsigned long long)d[VS_PROG_N], d[VS_PROG_NS] / 1e6);
     return 1;
 }
 // Lichii: superseded targets made again (vka_tex_get) and sampled again before a pass drew into them (vka_tex_id_view_rec: content from storage, not what was drawn), and the

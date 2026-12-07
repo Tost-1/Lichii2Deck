@@ -358,6 +358,7 @@ int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
     // Lichii: every stage from the recompiler (nvn_recompile.c), translated with the draw's state
     // The pixel stage last: drawn after the program's mesh shader, it reads that shader's per-primitive outputs as such (vka_rc_shader prim_inputs)
     // Lichii: the pre-rasterization stages in the depth mode now (resolved again for the program after a switch: the other mode's translations stay kept)
+    const uint64_t t0 = now_ns();
     uint32_t prim = 0; const int gl_depth = !vka_depth_zero(); out->depth = (uint8_t)(1 + gl_depth);
     out->vin_types = vka_rc_vin_types();
     for (int pass = 0; pass < 2; pass++)
@@ -374,6 +375,7 @@ int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
             if (!sh) out->bad |= 1u << st;
         }
     vka_prog_put(p->serial, out);
+    VKA_SC_RADD(VS_PROG_N, 1); VKA_SC_RADD(VS_PROG_NS, now_ns() - t0);
     return 1;
 }
 

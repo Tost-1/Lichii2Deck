@@ -230,6 +230,9 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        // Lichii: the replay thread's minor faults and kernel time (ns) in the storage checks, the uploads and the images made (vka_flt_*), and the bytes of guest storage
        // the checks, copies and uploads found to be holes of the guest memory file and did not read (vka_tex.c hole_run)
        VS_CHK_MINF, VS_CHK_SYS, VS_UPL_MINF, VS_UPL_SYS, VS_IMC_MINF, VS_IMC_SYS, VS_HOLE_B,
+       // Lichii: programs whose stages the replay thread resolved (vka_shader.c vka_prog_shaders: translations kept from earlier runs looked up, the others translated
+       // on the frame path, and their shaders made), and the time
+       VS_PROG_N, VS_PROG_NS,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)

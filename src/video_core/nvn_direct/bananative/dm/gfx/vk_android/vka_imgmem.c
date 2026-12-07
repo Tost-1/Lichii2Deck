@@ -118,11 +118,13 @@ static uint64_t ahead_target(void) {
 }
 static int ahead_want(void) { return g_ahead_type != UINT32_MAX && !AH.stop && AH.bytes + BLOCK <= ahead_target(); }   // (caller holds g_smu)
 // Lichii: before a dedicated allocation of a block's size or more while the system's available memory is low, untaken blocks made ahead of as many bytes are given back first
-// (EDEN_NX2_NVN_IMEM_AHEAD_TRADE, live, default 1), so the kernel finds the new allocation's pages free instead of reclaiming for them on the replay thread: in Ocarina of
-// Time's first turn one 297 MiB image took 1.8 s there while the system swapped, with blocks made ahead still untaken. Given back, they are not made again
+// (EDEN_NX2_NVN_IMEM_AHEAD_TRADE, live, default 0; 1: on), so the kernel finds the new allocation's pages free instead of reclaiming for them on the replay thread: in Ocarina of
+// Time's first turn one 297 MiB image took 1.8 s there while the system swapped, with blocks made ahead still untaken. Given back, they are not made again. Off by
+// default: on the Steam Deck it gave back 12 blocks (768 MiB) in the load, the blocks made ahead ran out sooner, and the image blocks made later were made while
+// the system swapped (one 284 ms in line on the replay thread, one 346 ms beside a submission), where they had been taken from the blocks made ahead
 static struct { uint64_t n, bytes, allocs; } TR;   // (under g_smu)
 static void ahead_trade(uint64_t bytes) {
-    if (bytes < BLOCK || !vka_imem_ahead_bytes() || VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_TRADE", 1) <= 0 || !vka_mem_sys_low()) return;
+    if (bytes < BLOCK || !vka_imem_ahead_bytes() || VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_TRADE", 0) <= 0 || !vka_mem_sys_low()) return;
     iblock *gone = NULL; uint64_t got = 0;
     pthread_mutex_lock(&g_smu);
     while (g_ahead && got < bytes) { iblock *b = g_ahead; g_ahead = b->next; b->next = gone; gone = b; got += b->size; atomic_fetch_sub(&g_ahead_held, b->size); TR.n++; TR.bytes += b->size; }

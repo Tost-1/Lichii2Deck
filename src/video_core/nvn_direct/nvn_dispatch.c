@@ -62,7 +62,10 @@ int nvn_direct_backing_file(uint64_t address, uint64_t* offset) {
     *offset = (uint64_t)(backing - g_memory.backing_base);
     return g_memory.backing_fd;
 }
-// (Lichii: SEEK_DATA / SEEK_HOLE on the memfd, whose file position nothing else uses: only the calls' results are read)
+// (Lichii: SEEK_DATA on the memfd, whose file position nothing else uses: only the call's result is read. Not SEEK_HOLE: from a page
+// of data shmem walks every page to the end of the data run, gigabytes of guest memory, under the file's lock: in Ocarina of Time
+// that was 16 s of the replay thread's kernel time in its storage checks within 80 s of play. A run of data is the pages that
+// follow in the file, up to n, holes after its first page included)
 uint64_t nvn_direct_hole_run(uint64_t host, uint64_t n, int* hole) {
     *hole = 0;
     const uint64_t first = 0x1000 - (host & 0xFFF), len0 = first < n ? first : n;
@@ -81,8 +84,7 @@ uint64_t nvn_direct_hole_run(uint64_t host, uint64_t n, int* hole) {
     } else if ((uint64_t)d > off) {
         *hole = 1; end = (uint64_t)d;
     } else {
-        const off_t h = lseek(fd, (off_t)off, SEEK_HOLE);
-        end = h > d ? (uint64_t)h : off + 0x1000;
+        end = UINT64_MAX;
     }
     uint64_t len = len0;
     while (len < n) {   // the next pages while they follow in the file inside the run: page k at len = first + (k - 1) * 4 KiB
