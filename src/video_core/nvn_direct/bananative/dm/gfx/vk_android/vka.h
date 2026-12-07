@@ -215,7 +215,9 @@ void vka_up_stats(uint64_t *batches, uint64_t *waits, double *wait_ms);
 // (vkAllocateMemory of blocks and dedicated images: n, ns), staging blocks allocated (n, ns), uploads (n, ns, bytes), of the uploads the CPU's reading and converting of the
 // storage (ns), the storage scans that decide an image (ASTC opacity, content checks: ns), textures that waited for a later frame (vka_tex.c "Streaming budget"), upload
 // batch waits (n, ns), and the replay thread's page faults (major: read from swap or disk; minor)
-enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, VS_UP_NS, VS_UP_BYTES, VS_READ_NS, VS_SCAN_NS, VS_DEFER_N, VS_WAIT_N, VS_WAIT_NS, VS_MAJF, VS_MINF, VS_N };
+enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, VS_UP_NS, VS_UP_BYTES, VS_READ_NS, VS_SCAN_NS, VS_DEFER_N, VS_WAIT_N, VS_WAIT_NS, VS_MAJF, VS_MINF,
+       VS_DED_N, VS_DED_NS, VS_SPW_N, VS_SPW_NS, VS_MEMW_N,   // Lichii: dedicated image allocations, waits for a spare block being made, textures held back for one
+       VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
 int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n);   // vka_tex.c: the split between two snapshots, "" (0) when nothing happened
@@ -289,7 +291,9 @@ void vka_mem_pressure_line(char *o, size_t n);
 int vka_integrated(void);                   // an integrated GPU: its memory is the system's, shared with the guest
 int vka_small_device(void);                 // Lichii: an integrated GPU or small device-local heaps, decided once (vka_dev.c)
 void vka_mem_place_stats(char *o, size_t n);   // vka_mem.c: what placed the pools, what placing ahead held back
-void vka_imem_spares_drop(void);            // vka_imgmem.c: the spare image blocks given back (tight)
+void vka_imem_spares_drop(void);            // vka_imgmem.c: the spare image blocks given back (memory nearly gone)
+extern _Thread_local int vka_imem_may_wait, vka_imem_refused;   // vka_imgmem.c: set around a texture's image creation when it may wait; refused: vka_imem_bind returned VK_NOT_READY (no block in line)
+int vka_imem_waiting(void);                 // a texture waits for a spare block now (vka_tex.c holds every one that may wait back until it is there)
 uint64_t vka_imem_spare_bytes(void);
 uint64_t vka_mesh_ring_bytes(void);         // vka_draw.c: the mesh emulation's output ring (0 until its first draw)
 void vka_tex_pool_read(void);               // vka_tex.c: a draw or dispatch reads the texture pool by index (every registered ID may be sampled)

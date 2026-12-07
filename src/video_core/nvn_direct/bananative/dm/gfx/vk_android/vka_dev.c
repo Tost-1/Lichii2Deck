@@ -649,12 +649,14 @@ void vka_mem_grew(uint64_t bytes) {
 // Idle blocks (their value reached) larger than the standard 16 MiB, or beyond 64 MiB of idle blocks in all, are freed (under g_smu): at every miss and at every retire.
 // Kept, every block stayed for the process's life: Mario Kart World 1.8.0's boot uploads (levels of up to 144 MiB, each in a block of its size) left 1.4 GB of scratch
 // before its first frame, and the phone's low-memory killer stopped it
+// Lichii: EDEN_NX2_NVN_STAGING_KEEP_MB (live, default 128) of idle 16 MiB blocks: with the streaming budget a camera turn's uploads come a few MiB a frame for seconds,
+// with up to 256 MiB in flight, and each burst made its blocks again on the replay thread (5-40 ms a block on the Steam Deck while it swapped)
 static void sblk_trim(uint64_t done, uint64_t udone) {
-    VkDeviceSize idle = 0;
+    VkDeviceSize idle = 0; const VkDeviceSize keep = (VkDeviceSize)VKA_ENV("EDEN_NX2_NVN_STAGING_KEEP_MB", 128) << 20;
     for (sblk **pp = &g_busy; *pp;) {
         sblk *b = *pp;
         int id = sblk_idle(b, done, udone);
-        if (id && (b->size > (16u << 20) || idle + b->size > (64u << 20))) {
+        if (id && (b->size > (16u << 20) || idle + b->size > keep)) {
             *pp = b->next; vk.vkUnmapMemory(V.dev, b->mem); vk.vkDestroyBuffer(V.dev, b->buf, NULL); vk.vkFreeMemory(V.dev, b->mem, NULL);
             atomic_fetch_sub(&g_scratch_bytes, b->size); atomic_fetch_sub(&g_scratch_n, 1); free(b);
         } else { if (id) idle += b->size; pp = &b->next; }

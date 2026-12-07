@@ -160,7 +160,7 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
         if (lim > 0 && f >= 10) { const frec *a = &g_rec[(f - 9) % NREC], *b = &g_rec[(f - 8) % NREC];
             double vka_gpu_span_ms(uint64_t);
             if (a->frame == f - 9 && b->frame == f - 8 && (b->t - a->t) / 1e6 > lim) {
-                char sl[600]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
+                char sl[1600]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
                 VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions%s%s", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
                      (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f - 9), vka_gpu_span_ms(f - 9), (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->disp - a->disp), (unsigned long long)(b->subs - a->subs),
                      sl[0] ? "; " : "", sl); } }

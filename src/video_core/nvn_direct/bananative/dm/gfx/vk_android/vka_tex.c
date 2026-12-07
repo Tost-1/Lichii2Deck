@@ -665,6 +665,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
         else if (!im->m.z) zs = 0;   // (the table had no room: the allocation is its own)
     } else zs = 0;
     if (!im->m.dm && (r = vka_imem_bind(im->img, mt, &mr, &im->m))) {   // a run of a shared block, or a dedicated allocation (vka_imgmem.c)
+        if (r == VK_NOT_READY) { vk.vkDestroyImage(V.dev, im->img, NULL); free(im); return NULL; }   // (Lichii: it waits for a spare block, vka_imem_may_wait)
         VRED("texture serial %llu: %llu bytes of image memory not allocated (%d; %.0f MiB in %d images, %llu image allocations, at most %u allocations)", (unsigned long long)t->serial,
              (unsigned long long)mr.size, r, g_img_bytes / 1048576.0, g_nlive, (unsigned long long)vka_imem_allocations(), V.props.limits.maxMemoryAllocationCount);
         vk.vkDestroyImage(V.dev, im->img, NULL); free(im); return NULL;
@@ -1565,6 +1566,7 @@ static uint32_t trim_base(const tex_t *t, const vka_fmt *f, int mode) {
 static _Thread_local int g_defer, g_deferred;   // g_defer: the caller may let the texture wait (1: a draw's own binding, 2: an ID for a pool-reading shader); g_deferred: it waited
 static uint64_t g_sb_frame, g_sb_bytes, g_sb_since, g_sb_made, g_sb_held, g_sb_held_now;   // under g_tmu: this replayed frame's bytes and textures made, textures held back
 static double g_sb_grow = 1.0;   // (under g_tmu) this frame's budget factor for the backlog, set when the frame begins
+static int g_sb_mw;   // (under g_tmu) a texture waits for a spare image block in this frame (vka_imgmem.c): every texture that may wait does, to the frame's end
 static _Atomic uint64_t g_sb_ns;   // this frame's time on new textures (the upload throttle adds to it outside the lock)
 static struct { uint64_t serial, frame; } g_sb_seen[1024];   // a waiting texture counted once a frame
 static int g_tl_held; static uint64_t g_tl_held_frame = UINT64_MAX;   // pool IDs the last vka_tex_lazy_make held back, and in which frame
@@ -1575,7 +1577,15 @@ static void sb_frame(void) {   // caller holds g_tmu
     // inside), and capped at EDEN_NX2_NVN_STREAM_GROW (live, default 3): streaming that never pauses (a long walk) kept a backlog, and the budget grew without end
     const double cap = VKA_ENVF("EDEN_NX2_NVN_STREAM_GROW", 3.0);
     g_sb_grow = g_sb_since ? 1.0 + (double)(now_ns() - g_sb_since) / 1e9 : 1.0; if (g_sb_grow > cap) g_sb_grow = cap > 1.0 ? cap : 1.0;
-    g_sb_frame = f; g_sb_bytes = g_sb_made = g_sb_held_now = 0; atomic_store_explicit(&g_sb_ns, 0, memory_order_relaxed);
+    g_sb_frame = f; g_sb_bytes = g_sb_made = g_sb_held_now = 0; g_sb_mw = 0; atomic_store_explicit(&g_sb_ns, 0, memory_order_relaxed);
+}
+// Lichii: while a spare image block is being made for a texture that could wait (vka_imgmem.c), the textures that may wait wait for it rather than allocate a block on
+// this thread; latched for the frame like the budget (EDEN_NX2_NVN_IMEM_WAIT=0: they allocate in line as before)
+static int sb_mem_wait(int kind) {   // caller holds g_tmu
+    if (!kind) return 0;
+    sb_frame();
+    if (!g_sb_mw && vka_imem_waiting() && VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1)) g_sb_mw = 1;
+    return g_sb_mw;
 }
 static int sb_over(int kind) {   // caller holds g_tmu; 1 = this frame's budget for kind is spent
     const double ms = VKA_ENVF("EDEN_NX2_NVN_STREAM_MS", 4.0), mb = VKA_ENVF("EDEN_NX2_NVN_STREAM_MB", 24.0);
@@ -1595,7 +1605,7 @@ static int sb_may_wait(const tex_t *t, const vka_fmt *f) {   // caller holds g_t
 }
 static int sb_wait_id(int id) {   // caller holds g_tmu: texture ID id has no image and would wait now (a draw's own binding)
     vka_fmt f; const treg_ent *e = &g_treg[id];
-    return !e->img && vka_fmt_of(e->t.d.format, &f) && sb_over(1) && sb_may_wait(&e->t, &f);
+    return !e->img && vka_fmt_of(e->t.d.format, &f) && (sb_over(1) || sb_mem_wait(1)) && sb_may_wait(&e->t, &f);
 }
 static void sb_hold(const tex_t *t) {   // caller holds g_tmu
     if (!g_sb_since) g_sb_since = now_ns();
@@ -1635,9 +1645,11 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     uint64_t d[VS_N]; int any = 0; for (int k = 0; k < VS_N; k++) { d[k] = b[k] - a[k]; any |= d[k] != 0; }
     if (!n) return 0;
     o[0] = 0; if (!any) return 0;
-    snprintf(o, n, "textures: %llu images made in %.1f ms (image memory allocated %llu times in %.1f ms, staging %llu times in %.1f ms), %llu uploads in %.1f ms (%.1f MiB; reading / converting "
+    snprintf(o, n, "textures: %llu images made in %.1f ms (image blocks allocated in line %llu times in %.1f ms, dedicated %llu in %.1f ms, waited for a spare block %llu times in %.1f ms, "
+                   "%llu textures held back for one; staging %llu times in %.1f ms), %llu uploads in %.1f ms (%.1f MiB; reading / converting "
                    "storage %.1f ms), storage checks %.1f ms, %llu waiting for the budget (%d pool IDs held now); upload waits %llu in %.1f ms; replay thread page faults %llu major, %llu minor",
-             (unsigned long long)d[VS_IMG_N], d[VS_IMG_NS] / 1e6, (unsigned long long)d[VS_MEM_N], d[VS_MEM_NS] / 1e6, (unsigned long long)d[VS_SCR_N], d[VS_SCR_NS] / 1e6,
+             (unsigned long long)d[VS_IMG_N], d[VS_IMG_NS] / 1e6, (unsigned long long)d[VS_MEM_N], d[VS_MEM_NS] / 1e6, (unsigned long long)d[VS_DED_N], d[VS_DED_NS] / 1e6,
+             (unsigned long long)d[VS_SPW_N], d[VS_SPW_NS] / 1e6, (unsigned long long)d[VS_MEMW_N], (unsigned long long)d[VS_SCR_N], d[VS_SCR_NS] / 1e6,
              (unsigned long long)d[VS_UP_N], d[VS_UP_NS] / 1e6, d[VS_UP_BYTES] / 1048576.0, d[VS_READ_NS] / 1e6, d[VS_SCAN_NS] / 1e6, (unsigned long long)d[VS_DEFER_N], g_tl_held,
              (unsigned long long)d[VS_WAIT_N], d[VS_WAIT_NS] / 1e6, (unsigned long long)d[VS_MAJF], (unsigned long long)d[VS_MINF]);
     return 1;
@@ -1657,7 +1669,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if ((e = map_get(t->serial))) { vka_img *im = e->im; if (im) im->used = g_tick; pthread_mutex_unlock(&g_tmu); nvn_pool_use(0); return im; }
     vka_fmt f; vka_img *im = NULL; int throttle = 0, made = 0; const uint64_t sb0 = now_ns();
     if (vka_fmt_of(t->d.format, &f)) {
-        if (g_defer && sb_over(g_defer) && sb_may_wait(t, &f)) {   // (the streaming budget: not in the table, so its next use tries again)
+        if (g_defer && (sb_over(g_defer) || sb_mem_wait(g_defer)) && sb_may_wait(t, &f)) {   // (the streaming budget: not in the table, so its next use tries again)
             sb_hold(t); g_deferred = 1;
             pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
             return NULL;
@@ -1671,8 +1683,15 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         if (im) big_share(im, t);   // (another texture object of the same storage and shape: DM_VK_BIGIMG_MB diagnostic)
         uint32_t vmin = 0, base = sparse_sampled(t, &f) ? sparse_base(t->pool, t->mem, &t->d, &t->L, &vmin) : 0;
         int mode = 0;
-        if (!im) { const uint64_t s0 = now_ns(); mode = first_mode(t, &f, cpuw_take(t->serial, 0)); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); const uint32_t tb = base ? 0 : trim_base(t, &f, mode);
-            g_zwant = g_swant = mode == ST_ZERO; im = img_create(t, &f, base + tb); g_zwant = g_swant = 0; made = im != NULL;
+        if (!im) { const uint64_t s0 = now_ns(); const int cw = cpuw_take(t->serial, 0); mode = first_mode(t, &f, cw); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); const uint32_t tb = base ? 0 : trim_base(t, &f, mode);
+            vka_imem_may_wait = g_defer && sb_may_wait(t, &f) && VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1); vka_imem_refused = 0;
+            g_zwant = g_swant = mode == ST_ZERO; im = img_create(t, &f, base + tb); g_zwant = g_swant = 0; made = im != NULL; vka_imem_may_wait = 0;
+            if (!im && vka_imem_refused) {   // (Lichii: no image block free and none made ahead yet: it waits for the spare, as for the budget)
+                vka_imem_refused = 0; if (cw) cpuw_take(t->serial, 1);
+                sb_frame(); g_sb_mw = 1; sb_hold(t); g_deferred = 1; VKA_SC_ADD(VS_MEMW_N, 1);
+                pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
+                return NULL;
+            }
             if (im && tb && im->base) { g_trim_n++; g_trim_b += im->bytes; }
             if (im && g_ev_gone[t->serial % 4096] == t->serial) { g_ev_gone[t->serial % 4096] = 0; g_ev_remade_n++; g_ev_remade_b += im->bytes; } }
         if (im && !im->inited) {
@@ -2041,7 +2060,7 @@ void vka_tex_budget(void) {
     int have = vka_mem_budget(&usage, &budget);
     vka_mem_pressure_update(have ? usage : 0, have ? budget : 0);
     const int tight = vka_mem_tight();
-    if (tight && g_tick % 64 == 32) vka_imem_spares_drop();
+    if (vka_mem_pressure() >= VKA_ENV("EDEN_NX2_NVN_SPARE_DROP_PCT", 95) && g_tick % 64 == 32) vka_imem_spares_drop();   // (Lichii: kept while tight, given back only when memory is nearly gone)
     if (g_tick % 64 == 0) blocks_compact();
     if (g_tick % 16 == 8) superseded_targets(tight);
     static uint64_t vram_at; uint64_t vnow = now_ns();
