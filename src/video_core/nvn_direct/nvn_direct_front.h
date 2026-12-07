@@ -28,6 +28,12 @@ int nvn_direct_track_pages(uint64_t address, uint64_t size, int armed);
 /// backing_fd) and the page's offset in it (*offset); -1 when there is no file or the guest has
 /// not mapped the page.
 int nvn_direct_backing_file(uint64_t address, uint64_t* offset);
+/// A run of guest memory from host address host (an arena pointer): the bytes to the end of its
+/// page at least, at most n, whose pages follow each other in the backing file and are all of one
+/// kind: *hole = 1 a hole of the file (never written since it was last freed: it reads as zeros,
+/// and a read through a mapping makes the kernel allocate and clear the page), 0 data or not known
+/// (not guest memory, no file, no SEEK_DATA). Returns the run's length.
+uint64_t nvn_direct_hole_run(uint64_t host, uint64_t n, int* hole);
 /// nvn_direct_memory's native_image: the guest range of a Switch 2 native image handle.
 int nvn_direct_native_image(uint64_t handle, uint64_t* address, uint64_t* size);
 /// Maps the guest memory at host (an arena pointer) at to, for size bytes (both page aligned),

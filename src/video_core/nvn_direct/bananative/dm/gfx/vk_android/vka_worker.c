@@ -81,6 +81,21 @@ void vka_fph_end(long f0, int k) {
     t_fdepth = 0; struct rusage r;
     if (!getrusage(RUSAGE_THREAD, &r) && r.ru_majflt > f0) VKA_SC_ADD(k, (uint64_t)(r.ru_majflt - f0));
 }
+static _Thread_local int t_flt;
+static int64_t ru_sys(const struct rusage *r) { return (int64_t)r->ru_stime.tv_sec * 1000000000ll + (int64_t)r->ru_stime.tv_usec * 1000ll; }
+void vka_flt_begin(vka_flt *f) {
+    struct rusage r;
+    f->on = vka_on_replay && !t_flt && !getrusage(RUSAGE_THREAD, &r);
+    if (!f->on) return;
+    t_flt = 1; f->minf = r.ru_minflt; f->sys = ru_sys(&r);
+}
+void vka_flt_end(const vka_flt *f, int k) {
+    if (!f->on) return;
+    t_flt = 0; struct rusage r;
+    if (getrusage(RUSAGE_THREAD, &r)) return;
+    if (r.ru_minflt > f->minf) VKA_SC_ADD(k, (uint64_t)(r.ru_minflt - f->minf));
+    if (ru_sys(&r) > f->sys) VKA_SC_ADD(k + 1, (uint64_t)(ru_sys(&r) - f->sys));
+}
 static void *worker_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-replay"); vka_on_replay = 1;
     for (;;) {

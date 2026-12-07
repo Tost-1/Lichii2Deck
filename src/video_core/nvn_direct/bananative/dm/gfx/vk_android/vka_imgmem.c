@@ -54,7 +54,9 @@ static int sharable(VkImage img, uint32_t type, const VkMemoryRequirements *mr) 
     vk.vkGetImageMemoryRequirements2(V.dev, &ri, &r2);
     return !dr.prefersDedicatedAllocation && !dr.requiresDedicatedAllocation;
 }
+static void ahead_trade(uint64_t bytes);
 static VkResult dedicated(VkImage img, uint32_t type, const VkMemoryRequirements *mr, vka_imem *m) {   // as before: one allocation for the image
+    ahead_trade(mr->size);
     VkMemoryDedicatedAllocateInfo dai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = img};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &dai, .allocationSize = mr->size, .memoryTypeIndex = type};
     VkResult r; const uint64_t t0 = now_ns();
@@ -115,6 +117,19 @@ static uint64_t ahead_target(void) {
     const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_MB", def); return mb > 0 ? (uint64_t)mb << 20 : 0;
 }
 static int ahead_want(void) { return g_ahead_type != UINT32_MAX && !AH.stop && AH.bytes + BLOCK <= ahead_target(); }   // (caller holds g_smu)
+// Lichii: before a dedicated allocation of a block's size or more while the system's available memory is low, untaken blocks made ahead of as many bytes are given back first
+// (EDEN_NX2_NVN_IMEM_AHEAD_TRADE, live, default 1), so the kernel finds the new allocation's pages free instead of reclaiming for them on the replay thread: in Ocarina of
+// Time's first turn one 297 MiB image took 1.8 s there while the system swapped, with blocks made ahead still untaken. Given back, they are not made again
+static struct { uint64_t n, bytes, allocs; } TR;   // (under g_smu)
+static void ahead_trade(uint64_t bytes) {
+    if (bytes < BLOCK || !vka_imem_ahead_bytes() || VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_TRADE", 1) <= 0 || !vka_mem_sys_low()) return;
+    iblock *gone = NULL; uint64_t got = 0;
+    pthread_mutex_lock(&g_smu);
+    while (g_ahead && got < bytes) { iblock *b = g_ahead; g_ahead = b->next; b->next = gone; gone = b; got += b->size; atomic_fetch_sub(&g_ahead_held, b->size); TR.n++; TR.bytes += b->size; }
+    if (gone) TR.allocs++;
+    pthread_mutex_unlock(&g_smu);
+    for (iblock *b = gone, *nx; b; b = nx) { nx = b->next; vk.vkFreeMemory(V.dev, b->dm, NULL); vke_fini(&b->free); free(b); }
+}
 // Lichii: room made before a block allocation of the spare thread while the system's available memory is low (EDEN_NX2_NVN_IMEM_ROOM, live, default 1): the block's size of
 // anonymous memory written and given back, so the kernel reclaims for it here, before amdgpu takes the lock its submissions wait for, and finds the block's pages free
 static struct { uint64_t n, ns; } RM;   // (under g_smu)
@@ -362,9 +377,9 @@ void vka_imem_stats(char *o, size_t n) {
         static const char *const stop[] = {"", "; stopped at the floor (EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB), ", "; stopped: memory tight", "; stopped: an allocation failed"};
         char sa[64] = ""; if (AH.stop == 1) snprintf(sa, sizeof sa, "%.0f MiB available", AH.stop_avail / 1048576.0);
         l = strlen(o);   // Lichii: the blocks made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB) and the room made before blocks (EDEN_NX2_NVN_IMEM_ROOM)
-        snprintf(o + l, n - l, "; made ahead: %llu blocks (%.0f MiB of %.0f) in %.0f ms (longest %.1f ms), taken %llu, %.0f MiB untaken, given back %llu%s%s; room made before a block %llu times in %.0f ms",
+        snprintf(o + l, n - l, "; made ahead: %llu blocks (%.0f MiB of %.0f) in %.0f ms (longest %.1f ms), taken %llu, %.0f MiB untaken, given back %llu%s%s, %llu given back for %llu large allocations (%.0f MiB); room made before a block %llu times in %.0f ms",
                  (unsigned long long)AH.made, AH.bytes / 1048576.0, ahead_target() / 1048576.0, AH.ns / 1e6, AH.max / 1e6, (unsigned long long)AH.taken, vka_imem_ahead_bytes() / 1048576.0,
-                 (unsigned long long)AH.back, stop[AH.stop & 3], sa, (unsigned long long)RM.n, RM.ns / 1e6);
+                 (unsigned long long)AH.back, stop[AH.stop & 3], sa, (unsigned long long)TR.n, (unsigned long long)TR.allocs, TR.bytes / 1048576.0, (unsigned long long)RM.n, RM.ns / 1e6);
         pthread_mutex_unlock(&g_smu); }
     if (Z.made) { uint64_t zi, za, zb, zs; vkz_stats(&Z, &zi, &za, &zb, &zs); size_t l = strlen(o);
         snprintf(o + l, n - l, "; zero-shared: %llu images in %llu allocations (%.0f MiB, %.0f MiB saved), %llu made their own", (unsigned long long)zi, (unsigned long long)za, zb / 1048576.0, zs / 1048576.0, (unsigned long long)Z.owned); }

@@ -562,6 +562,10 @@ static void ic_note(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3, uint64_t
     n++; q += t1 - t0; c += t2 - t1; m += t3 - t2; r += t4 - t3;
     if (n % 100 == 0) VLOG("image creation, last 100: format queries %.1f ms, vkCreateImage %.1f ms, memory %.1f ms, rest %.1f ms", q / 1e6, c / 1e6, m / 1e6, r / 1e6), q = c = m = r = 0;
 }
+// Lichii: zero-sharing (below) is off by default for Ocarina of Time (DM_VK_ZSHARE stays the live switch): there nearly every such image gets memory of its own at a first
+// write (125 of 127 on the Steam Deck, 0 MiB saved; FRITCHII_ZSHARE_AUTO stops only after 128), so each one cost two allocations, the zeroed one in the load (558 MiB in
+// its first frame) and its own later in play: the 12288x12288 one (297 MiB) took 1.8 s of the replay thread in one frame of the first turn while the system swapped
+static int zshare_def(void) { static int d = -1; if (d < 0) { int fritchii_oot_title(void); d = !fritchii_oot_title(); } return d; }
 static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int res, int *why, uint64_t *need) {
     const uint64_t ic0 = now_ns(); uint64_t ic1 = 0, ic2 = 0, ic3 = 0;   // Fritchii: stage times (IC_ACC)
     const nvn_texdesc *d = &t->d;
@@ -626,7 +630,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // A 3D texture is drawn into slice by slice (NVN render target views of its slices, or all of them layered): 2D / 2D-array views of slices need this (Vulkan 1.1 maintenance1)
     if (is3d && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) fl |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     // Zero-shared images (below): a large GPU-content image the caller makes (g_zwant: vka_tex_get, its content ST_ZERO) is made to alias the zeroed memory of its create info
-    int zs = g_zwant && VKA_ENV("DM_VK_ZSHARE", 1) && vkz_candidate(t->L.size, (uint64_t)(VKA_ENVF("DM_VK_ZSHARE_MB", 4.0) * 1048576.0), res, im->samples, is3d, compressed(f),
+    int zs = g_zwant && VKA_ENV("DM_VK_ZSHARE", zshare_def()) && vkz_candidate(t->L.size, (uint64_t)(VKA_ENVF("DM_VK_ZSHARE_MB", 4.0) * 1048576.0), res, im->samples, is3d, compressed(f),
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     {   // Fritchii: zero-sharing turns itself off once nine in ten of its images got memory of their own at a first write (Ocarina of Time: 3,777 of 3,778, 0 MiB saved,
         // and each key's allocation, 1-4 ms, held up the replay thread ~470 times in a camera turn). FRITCHII_ZSHARE_AUTO=0: as before
@@ -718,10 +722,41 @@ static _Atomic uint64_t g_up_ns, g_up_bytes;
 _Atomic uint64_t vka_up_total_ns, vka_up_total_bytes;   // Fritchii: never taken (the worker's heavy-submission line)
 uint64_t mtl_upload_ns_take(void) { return atomic_exchange(&g_up_ns, 0); }
 uint64_t mtl_upload_bytes(void) { return atomic_load(&g_up_bytes); }
-// mem_any over guest storage: pages the guest has not mapped are skipped (inaccessible; they read as zeros: unmapped_content)
+// Lichii: guest memory is a memfd, and storage nothing has written yet is a hole of it: it reads as zeros, but a read through a mapping makes the kernel allocate and
+// clear the page (shared memory has no zero page), a minor fault each, and the page stays. In Ocarina of Time's load the replay thread took 55,342 minor faults
+// (216 MiB) and 890 ms in the kernel in one frame while the system swapped, 472 ms of it in the storage checks. The checks, the copies of storage and the uploads below
+// read such runs as zeros without touching them (EDEN_NX2_NVN_HOLE_SKIP, live, default 1; 0: read as before). *hole: the run [p, p + return) is one
+static uint64_t hole_run_(const uint8_t *p, uint64_t n, int *hole) {
+    *hole = 0;
+    if (!n || !VKA_ENV("EDEN_NX2_NVN_HOLE_SKIP", 1)) return n;
+    const uint64_t r = nvn_direct_hole_run((uint64_t)(uintptr_t)p, n, hole);
+    return r ? r : n;
+}
+static uint64_t hole_run(const uint8_t *p, uint64_t n, int *hole) { const uint64_t r = hole_run_(p, n, hole); if (*hole) VKA_SC_RADD(VS_HOLE_B, r); return r; }   // (counted)
+static int hole_all(const uint8_t *p, uint64_t n) {   // (its first page first: a run of data is not walked to its end)
+    int h; if (!n) return 0;
+    hole_run_(p, 1, &h); if (!h || hole_run_(p, n, &h) != n || !h) return 0;
+    VKA_SC_RADD(VS_HOLE_B, n); return 1;
+}
+// [a, a + n) of guest memory into dst: pages the guest has not mapped and holes as zeros (dst_zero: dst holds zeros already, the holes are not written)
+static void guest_read(uint8_t *dst, const uint8_t *a, uint64_t n, int dst_zero) {
+    for (uint64_t o = 0, r; o < n; o += r) {
+        int h; r = hole_run(a + o, n - o, &h);
+        if (!h) dm_guest_read_mapped(dst + o, (uintptr_t)(a + o), r);
+        else if (!dst_zero) memset(dst + o, 0, r);
+    }
+}
+// mem_any over guest storage: pages the guest has not mapped are skipped (inaccessible; they read as zeros: unmapped_content), and holes (Lichii: hole_run)
+static int mem_any_mapped_(const uint8_t *c, uint64_t n);
 static int mem_any_mapped(const uint8_t *c, const tex_t *t) {
-    if (c != t->mem || !dm_guest_unmapped((uintptr_t)c, t->L.size)) return mem_any(c, t->L.size);
-    for (uintptr_t p = (uintptr_t)c, e = p + t->L.size; p < e; ) {
+    if (c != t->mem) return mem_any(c, t->L.size);
+    for (uint64_t o = 0, r; o < t->L.size; o += r) {   // (in steps of 1 MiB at most: mem_any stops at the first byte of data, so a run of data is not walked to its end)
+        int h; r = hole_run(c + o, t->L.size - o < (1u << 20) ? t->L.size - o : (1u << 20), &h); if (!h && mem_any_mapped_(c + o, r)) return 1; }
+    return 0;
+}
+static int mem_any_mapped_(const uint8_t *c, uint64_t n) {
+    if (!dm_guest_unmapped((uintptr_t)c, n)) return mem_any(c, n);
+    for (uintptr_t p = (uintptr_t)c, e = p + n; p < e; ) {
         uintptr_t q = (p & ~(uintptr_t)0xFFF) + 0x1000; if (q > e) q = e;
         uint8_t pg[0x1000];   // copied, not read in place: the guest may unmap the page after the check (dm_guest_read_mapped)
         if (!dm_guest_unmapped(p, 1) && (dm_guest_read_mapped(pg, p, q - p), mem_any(pg, q - p))) return 1;
@@ -951,7 +986,7 @@ static uint8_t *gw_content(const uint8_t *mem, uint64_t n, uint64_t *seen) {
         if (w->fence && w->fence <= done) continue;   // landed: memory has it
         if (w->hi <= a || w->lo >= b) continue;
         if (w->kind == GW_OPAQUE) { if (w->seq - 1 < cap) cap = w->seq - 1; continue; }
-        if (!c) { if (!(c = malloc(n))) { cap = 0; break; } dm_guest_read_mapped(c, (uintptr_t)mem, n); }
+        if (!c) { if (!(c = calloc(1, n))) { cap = 0; break; } guest_read(c, mem, n, 1); }
         uint64_t lo = w->lo > a ? w->lo : a, hi = w->hi < b ? w->hi : b;
         if (w->kind == GW_FILL) { for (uint64_t k = lo; k < hi; k++) { uint32_t v = w->value; c[k - a] = ((const uint8_t *)&v)[(k - w->lo) & 3]; } }
         else if (w->kind == GW_UPDATE) memcpy(c + (lo - a), w->data + (lo - w->lo), hi - lo);
@@ -969,32 +1004,36 @@ static uint8_t *gw_content(const uint8_t *mem, uint64_t n, uint64_t *seen) {
 // SDK has not mapped (SIGSEGV in the deswizzle at 0x4074003000, phone m22)
 static uint8_t *unmapped_content(const tex_t *t) {
     uint64_t u = dm_guest_unmapped((uintptr_t)t->mem, t->L.size); if (!u) return NULL;
-    uint8_t *c = malloc(t->L.size); if (!c) return NULL;
-    dm_guest_read_mapped(c, (uintptr_t)t->mem, t->L.size);
+    uint8_t *c = calloc(1, t->L.size); if (!c) return NULL;
+    guest_read(c, t->mem, t->L.size, 1);
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("texture serial %llu: %llu of its %llu storage pages at %p are not mapped by the guest: read as zeros", (unsigned long long)t->serial,
                                                               (unsigned long long)u, (unsigned long long)((t->L.size + 4095) >> 12), (const void *)t->mem);
     return c;
 }
 static void pf_used(const tex_t *t);
+// Lichii: storage that is all one hole of the guest memory file (hole_run): its content as zeros in a copy, which the upload reads without touching the storage's pages
+static uint8_t *hole_content(const tex_t *t) { return t->L.size >= 65536 && hole_all(t->mem, t->L.size) ? calloc(1, t->L.size) : NULL; }
 static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // stamp, protect, then read (nvn_mtl.m pkg_upload): a write during the copy is seen at the next check
-    const uint64_t s0 = now_ns();
+    const uint64_t s0 = now_ns(); vka_flt fl; vka_flt_begin(&fl);
     im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size); VKA_SC_ADD(VS_PROT_NS, now_ns() - s0);
     pf_used(t);
     if (vka_nan_on()) im->hash = mem_hash(t->mem, t->L.size);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);   // (a sparse pool's storage is read through its page table: upload_)
     if (!c && !im->vpool) c = unmapped_content(t);
-    VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0);
-    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over++; } else upload(im, t, cb);
+    int hz = 0; if (!c && !im->vpool) hz = (c = hole_content(t)) != NULL;
+    VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); vka_flt_end(&fl, VS_CHK_MINF);
+    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over += !hz; } else upload(im, t, cb);
     if (vka_nan_on()) { im->head = mem_hash(t->mem, t->L.size < 64 ? t->L.size : 64); im->up_fence = vka_fence_last() + 1;
         if (!im->snap) im->snap = malloc(256); if (im->snap) memcpy(im->snap, t->mem, t->L.size < 256 ? t->L.size : 256); }
 }
 static void upload_fill(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // the same without tracking (ST_FILL)
-    const uint64_t s0 = now_ns();
+    const uint64_t s0 = now_ns(); vka_flt fl; vka_flt_begin(&fl);
     pf_used(t);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);
     if (!c && !im->vpool) c = unmapped_content(t);
-    VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0);
-    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over++; } else upload(im, t, cb);
+    int hz = 0; if (!c && !im->vpool) hz = (c = hole_content(t)) != NULL;
+    VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); vka_flt_end(&fl, VS_CHK_MINF);
+    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over += !hz; } else upload(im, t, cb);
 }
 // A linear 2D texture of one level and layer whose pages the CPU wrote between byte lo and hi of its storage: only those rows again (Donkey Kong Bananza's glyph cache,
 // 1024x8192 R8: the whole 8 MB was deswizzled and copied each time a glyph was rasterized into it). 0 = not such a texture (the caller uploads all of it)
@@ -1683,8 +1722,10 @@ static void *pf_main(void *arg) {
         madvise((void *)a, n, MADV_WILLNEED);
         const int warm = populate && VKA_ENV("EDEN_NX2_NVN_STREAM_WARM", 1) > 0;
         int ok = warm;
-        for (size_t o = 0; ok && o < n; o += PF_STEP)
-            ok = !madvise((void *)(a + o), n - o < PF_STEP ? n - o : PF_STEP, 22 /* MADV_POPULATE_READ */);   // (an error: part of it not mapped or not readable now, left)
+        for (size_t o = 0, r; ok && o < n; o += r) {   // (Lichii: holes of the guest memory file left as they are: populating would allocate them, hole_run)
+            int h; r = hole_run((const uint8_t *)(a + o), n - o < PF_STEP ? n - o : PF_STEP, &h);
+            if (!h) ok = !madvise((void *)(a + o), r, 22 /* MADV_POPULATE_READ */);   // (an error: part of it not mapped or not readable now, left)
+        }
         pthread_mutex_lock(&g_pfmu);
         if (ok) { PFS.warmed++; PFS.bytes += n; pf_mark(a, 2); }
         PFS.ns += now_ns() - t0;
@@ -1721,12 +1762,14 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     const uint64_t ph = d[VS_MAJF_TEX] + d[VS_MAJF_PSO] + d[VS_MAJF_SUB] + d[VS_MAJF_PLACE];
     snprintf(o + k, n - (size_t)k, "%sreplay thread: CPU %.1f of %.1f ms (kernel %.1f ms; blocked %.1f ms; %llu voluntary, %llu involuntary switches); pipelines made %.1f ms, waited for %.1f ms; encoder waits %.1f ms; "
                                    "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms; texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
-                                   "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor",
+                                   "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor (storage checks %llu, uploads %llu, "
+                                   "images made %llu; kernel time in them %.1f, %.1f, %.1f ms); storage holes not read %.1f MiB",
              k ? "; " : "", d[VS_CPU_NS] / 1e6, d[VS_WALL_NS] / 1e6, d[VS_SYS_NS] / 1e6, d[VS_WALL_NS] > d[VS_CPU_NS] ? (d[VS_WALL_NS] - d[VS_CPU_NS]) / 1e6 : 0.0, (unsigned long long)d[VS_VCSW],
              (unsigned long long)d[VS_IVCSW], d[VS_PSO_NS] / 1e6, d[VS_PSOW_NS] / 1e6, d[VS_ENC_NS] / 1e6, d[VS_QLOCK_NS] / 1e6, (unsigned long long)d[VS_SUB_N], d[VS_SUB_NS] / 1e6,
              (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
              d[VS_PLACE_NS] / 1e6, (unsigned long long)d[VS_MAJF], (unsigned long long)d[VS_MAJF_TEX], (unsigned long long)d[VS_MAJF_PSO], (unsigned long long)d[VS_MAJF_SUB],
-             (unsigned long long)d[VS_MAJF_PLACE], (unsigned long long)(d[VS_MAJF] > ph ? d[VS_MAJF] - ph : 0), (unsigned long long)d[VS_MINF]);
+             (unsigned long long)d[VS_MAJF_PLACE], (unsigned long long)(d[VS_MAJF] > ph ? d[VS_MAJF] - ph : 0), (unsigned long long)d[VS_MINF], (unsigned long long)d[VS_CHK_MINF],
+             (unsigned long long)d[VS_UPL_MINF], (unsigned long long)d[VS_IMC_MINF], d[VS_CHK_SYS] / 1e6, d[VS_UPL_SYS] / 1e6, d[VS_IMC_SYS] / 1e6, d[VS_HOLE_B] / 1048576.0);
     return 1;
 }
 // Lichii: superseded targets made again (vka_tex_get) and sampled again before a pass drew into them (vka_tex_id_view_rec: content from storage, not what was drawn), and the
@@ -1764,9 +1807,10 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         if (im) big_share(im, t);   // (another texture object of the same storage and shape: DM_VK_BIGIMG_MB diagnostic)
         uint32_t vmin = 0, base = sparse_sampled(t, &f) ? sparse_base(t->pool, t->mem, &t->d, &t->L, &vmin) : 0;
         int mode = 0;
-        if (!im) { const uint64_t s0 = now_ns(); const int cw = cpuw_take(t->serial, 0); mode = first_mode(t, &f, cw); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); const uint32_t tb = base ? 0 : trim_base(t, &f, mode);
+        if (!im) { const uint64_t s0 = now_ns(); vka_flt fl; vka_flt_begin(&fl); const int cw = cpuw_take(t->serial, 0); mode = first_mode(t, &f, cw); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0);
+            vka_flt_end(&fl, VS_CHK_MINF); const uint32_t tb = base ? 0 : trim_base(t, &f, mode);
             vka_imem_may_wait = g_defer && sb_may_wait(t, &f) && VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1); vka_imem_refused = 0;
-            g_zwant = g_swant = mode == ST_ZERO; im = img_create(t, &f, base + tb); g_zwant = g_swant = 0; made = im != NULL; vka_imem_may_wait = 0;
+            vka_flt_begin(&fl); g_zwant = g_swant = mode == ST_ZERO; im = img_create(t, &f, base + tb); g_zwant = g_swant = 0; made = im != NULL; vka_imem_may_wait = 0; vka_flt_end(&fl, VS_IMC_MINF);
             if (!im && vka_imem_refused) {   // (Lichii: no image block free and none made ahead yet: it waits for the spare, as for the budget)
                 vka_imem_refused = 0; if (cw) cpuw_take(t->serial, 1);
                 sb_frame(); g_sb_mw = 1; sb_hold(t); g_deferred = 1; VKA_SC_ADD(VS_MEMW_N, 1);
@@ -1962,7 +2006,7 @@ static int img_unscale(vka_img *im, VkCommandBuffer cb, const char *why);
 static void upload(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // (callers hold g_tmu)
     if (im->scaled) img_unscale(im, cb, "a CPU upload");   // (the storage's texels are the texture's size)
     if (im->m.z) img_own(im, cb);   // a CPU write into a zero-shared image's storage (vka_tex_prepare): memory of its own before the upload
-    uint64_t t0 = now_ns(), nb = 0; upload_(im, t, cb, &nb);
+    uint64_t t0 = now_ns(), nb = 0; vka_flt fl; vka_flt_begin(&fl); upload_(im, t, cb, &nb); vka_flt_end(&fl, VS_UPL_MINF);
     atomic_fetch_add_explicit(&g_up_ns, now_ns() - t0, memory_order_relaxed); atomic_fetch_add_explicit(&g_up_bytes, nb, memory_order_relaxed);
     VKA_SC_ADD(VS_UP_N, 1); VKA_SC_ADD(VS_UP_NS, now_ns() - t0); VKA_SC_ADD(VS_UP_BYTES, nb);
     atomic_fetch_add_explicit(&vka_up_total_ns, now_ns() - t0, memory_order_relaxed); atomic_fetch_add_explicit(&vka_up_total_bytes, nb, memory_order_relaxed);

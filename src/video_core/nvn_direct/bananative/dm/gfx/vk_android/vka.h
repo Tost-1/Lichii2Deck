@@ -227,12 +227,17 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        VS_SYS_NS, VS_ICR_NS, VS_IMB_NS, VS_SPM_N, VS_SPM_NS,
        // Lichii: of the storage checks, the write protection (nvn_dirty_protect) and the ASTC opacity scan; the submissions that ran beside an image memory allocation
        VS_PROT_NS, VS_OPQ_NS, VS_SUBA_N, VS_SUBA_NS,
+       // Lichii: the replay thread's minor faults and kernel time (ns) in the storage checks, the uploads and the images made (vka_flt_*), and the bytes of guest storage
+       // the checks, copies and uploads found to be holes of the guest memory file and did not read (vka_tex.c hole_run)
+       VS_CHK_MINF, VS_CHK_SYS, VS_UPL_MINF, VS_UPL_SYS, VS_IMC_MINF, VS_IMC_SYS, VS_HOLE_B,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
 extern _Thread_local int vka_on_replay;   // vka_worker.c: this is the replay thread (Lichii: what only it adds to the counters)
 #define VKA_SC_RADD(k, v) do { if (vka_on_replay) VKA_SC_ADD(k, v); } while (0)
 long vka_fph_begin(void); void vka_fph_end(long f0, int k);   // the replay thread's major faults in a phase, added to k (VS_MAJF_*); the outermost phase only
+typedef struct { long minf; int64_t sys; int on; } vka_flt;
+void vka_flt_begin(vka_flt *f); void vka_flt_end(const vka_flt *f, int k);   // Lichii: the same for minor faults (k) and kernel time (k + 1: VS_*_MINF, VS_*_SYS)
 // Lichii: image memory allocations (blocks, dedicated) begun and ended (vka_imgmem.c). amdgpu makes a block under a lock its command submission takes, so a submission
 // beside a slow allocation waits for all of it: vka_sub_mark before vkQueueSubmit, vka_sub_note after (VS_SUB_*, and VS_SUBA_* when an allocation ran meanwhile)
 extern _Atomic uint64_t vka_imem_allocs[2];
