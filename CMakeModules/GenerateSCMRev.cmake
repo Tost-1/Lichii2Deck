@@ -22,6 +22,12 @@ elseif (DEFINED GIT_RELEASE)
     set(IS_DEV_BUILD false)
 else()
     string(SUBSTRING ${GIT_COMMIT} 0 10 BUILD_VERSION)
+    # A build of uncommitted changes names the commit they sit on: mark it, so a log does not
+    # pass for that commit's build.
+    run_git_command(GIT_DIRTY status --porcelain --untracked-files=no)
+    if (GIT_DIRTY AND NOT GIT_DIRTY MATCHES "NOTFOUND")
+        set(BUILD_VERSION "${BUILD_VERSION}+dirty")
+    endif()
     set(BUILD_VERSION "${BUILD_VERSION}-${GIT_REFSPEC}")
     set(IS_DEV_BUILD true)
 endif()
