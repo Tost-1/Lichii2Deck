@@ -222,6 +222,9 @@ typedef struct nvn_direct_device {
     /// Lichii's resolution setting (Settings::ResolutionScalingInfo): render targets are made
     /// scale_up / 2^scale_shift times their size. 1 and 0: no scale.
     uint32_t scale_up, scale_shift;
+    /// The recompiler's choices that the device and driver do not imply (an environment switch
+    /// such as EDEN_NX2_TENSOR_DOT2): the kept translations (vk_recompiled.bin) are tied to it.
+    uint64_t translation_variant;
     /// Whether the replay labels its command buffers with the game's debug groups and markers
     /// (VK_EXT_debug_utils), as Lichii labels its own: a debugging tool attached, or renderer debug.
     int debug_labels;

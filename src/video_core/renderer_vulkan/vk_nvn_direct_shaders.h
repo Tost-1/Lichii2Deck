@@ -39,6 +39,11 @@ public:
     /// The pixel format of a VkFormat the replay gives a texture (the first Lichii format with it).
     [[nodiscard]] Shader::TexturePixelFormat PixelFormat(VkFormat format) const;
 
+    /// nvn_direct_device::translation_variant: the profile's choices the device does not imply.
+    [[nodiscard]] u64 TranslationVariant() const {
+        return profile.software_hmma_dot2 ? 1 : 0;
+    }
+
 private:
     void TranslateStage(const nvn_direct_shader_source& source, nvn_direct_shader& shader) const;
 

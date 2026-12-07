@@ -28,6 +28,7 @@ void vka_qlock(void) {   // (Lichii: the replay thread's wait for it counted, VS
 void vka_qunlock(void) { if (g_adopt.queue_unlock) g_adopt.queue_unlock(g_adopt.queue_context); else pthread_mutex_unlock(&V.qmu); }
 int vka_async_pipelines(void) { return g_adopt.async_pipelines; }
 int vka_prewarm_all_pipelines(void) { return g_adopt.prewarm_all_pipelines; }
+uint64_t vka_translation_variant(void) { return g_adopt.translation_variant; }
 int vka_host_tick_done(uint64_t tick) { return !g_adopt.tick_done || g_adopt.tick_done(g_adopt.tick_context, tick); }
 uint32_t vka_scale_up = 1, vka_scale_shift;
 int nvn_direct_adopt_device(const nvn_direct_device *d) {

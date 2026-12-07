@@ -366,6 +366,7 @@ bool AdoptNvnDirect(const vk::InstanceDispatch& dld, VkInstance instance, const 
         .shader_context = &shaders,
         .scale_up = Settings::values.resolution_info.up_scale,
         .scale_shift = Settings::values.resolution_info.down_shift,
+        .translation_variant = shaders.TranslationVariant(),
         .debug_labels = device.HasDebuggingToolAttached() || Settings::values.renderer_debug.GetValue(),
         // Only a lost device counts as done (Refresh reported it): another error is "not known",
         // which keeps the image the composite's (and the replay stops if it persists).
