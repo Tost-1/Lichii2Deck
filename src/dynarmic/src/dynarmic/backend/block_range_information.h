@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <boost/icl/interval_set.hpp>
+#include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 
 #include "dynarmic/ir/location_descriptor.h"
@@ -25,15 +26,19 @@ public:
     ::Common::unordered_set<IR::LocationDescriptor> InvalidateRanges(const boost::icl::interval_set<P>& invalidated);
 
 private:
-    /// The guest code [first, last] a block was translated from. Code is invalidated rarely (when
-    /// it is unmapped or reprotected), so a list scanned then costs least: an interval map of
-    /// block sets held ~300 bytes per block.
+    static constexpr unsigned PageBits = 12;
+
+    /// The guest code [first, last] a block was translated from, bucketed by 4 KiB page.
+    /// Keeps per-block overhead low while making frequent IC IVAU cache-line invalidations O(1).
     struct Range {
         P first;
         P last;
         IR::LocationDescriptor location;
     };
-    std::vector<Range> ranges;
+
+    void EraseFromOtherPages(const Range& range, P already_erased_page);
+
+    ::Common::unordered_map<P, std::vector<Range>> page_buckets;
 };
 
 }  // namespace Dynarmic::Backend
