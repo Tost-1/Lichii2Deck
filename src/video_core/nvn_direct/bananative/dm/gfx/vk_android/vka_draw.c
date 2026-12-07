@@ -2430,7 +2430,11 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
       if (on) { void vka_cs_probe_dump(VkCommandBuffer, uint64_t, int, vka_img *const *, const int *, int);
                 for (int i = 0; i < g_wk.n[5] && pn < 32; i++) if (g_wk.r[5][i].tid && (g_wk.r[5][i].what == VKA_R_TEX || g_wk.r[5][i].what == VKA_R_IMG)) { pims[pn] = vka_tex_id_img(g_wk.r[5][i].tid, g_cb); pbs[pn++] = (int)g_wk.r[5][i].binding; }
                 int vka_probe_turn(uint64_t, int); if (!vka_probe_turn(sh[5]->key, 0)) pn = 0; else { vka_cs_probe_dump(g_cb, sh[5]->key, 0, pims, pbs, pn); if (!pn) pn = -1; } } }   // (-1: its turn, no images)
-    if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
+    // Lichii: a dispatch's own textures are made now, never held back for the streaming budget (EDEN_NX2_NVN_STREAM_CS_WAIT=1: as a draw's): a compute pass that
+    // writes a volume or table the next frames read (fog, exposure) keeps what it computed from a texture's zeros
+    vka_tex_nowait = !VKA_ENV("EDEN_NX2_NVN_STREAM_CS_WAIT", 0);
+    if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { vka_tex_nowait = 0; g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
+    vka_tex_nowait = 0;
     VkDescriptorBufferInfo pbuf[16]; int pbb[16], pnb = 0;   // Fritchii, FRITCHII_CS_PROBE: the storage buffers, dumped before and after
     if (pn) { void vka_cs_probe_buf(VkCommandBuffer, uint64_t, int, VkBuffer, VkDeviceSize, VkDeviceSize, int);
         for (uint32_t i = 0; i < g_w.n && pnb < 16; i++) if (g_w.w[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && g_w.w[i].pBufferInfo && g_w.w[i].pBufferInfo->range <= (1u << 20)) {

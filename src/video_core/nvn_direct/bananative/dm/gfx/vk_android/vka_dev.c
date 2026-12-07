@@ -5,6 +5,7 @@
 #include "vka.h"
 #include "../../../../nvn_direct.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -827,12 +828,64 @@ static void sys_mem(uint64_t *avail, uint64_t *swap) {   // the system's availab
         else if (sscanf(l, "SwapFree: %llu kB", &v) == 1) sf = v; }
     fclose(f); *swap = (st > sf ? st - sf : 0) << 10;
 }
+// Lichii: the system side, which neither budget sees. The Steam Deck swaps to zram (zstd) first: a page the kernel takes back is compressed by whichever thread
+// allocated when free memory ran out (direct reclaim), the replay thread too, and a submission waits for the kernel's own allocations under the same pressure
+static _Atomic uint64_t g_avail_at, g_avail; static _Atomic int g_avail_fd = -2, g_psi_fd = -2;
+static int proc_fd(_Atomic int *fdp, const char *path) {   // a /proc file kept open (read again with pread at 0), -1 without
+    int fd = atomic_load(fdp);
+    if (fd == -2) { int nf = open(path, O_RDONLY | O_CLOEXEC), e = -2; if (!atomic_compare_exchange_strong(fdp, &e, nf) && nf >= 0) close(nf); fd = atomic_load(fdp); }
+    return fd;
+}
+static uint64_t read_kb(_Atomic int *fdp, const char *path, const char *key) {   // the first "key: N kB" of a /proc file, bytes (0 without)
+    const int fd = proc_fd(fdp, path); if (fd < 0) return 0;
+    char b[512]; ssize_t n = pread(fd, b, sizeof b - 1, 0); if (n <= 0) return 0; b[n] = 0;
+    const char *p = strstr(b, key); unsigned long long v = 0; if (p && sscanf(p + strlen(key), ": %llu", &v) == 1) return (uint64_t)v << 10;
+    return 0;
+}
+int vka_mem_sys_low(void) {   // MemAvailable under EDEN_NX2_NVN_SYS_LOW_MB (live; default 2048 on an integrated GPU, 0 = never), read at most every 250 ms
+    const int64_t lim = VKA_ENV("EDEN_NX2_NVN_SYS_LOW_MB", vka_integrated() ? 2048 : 0);
+    if (lim <= 0) return 0;
+    const uint64_t t = now_ns();
+    if (t - atomic_load(&g_avail_at) > 250000000ull) { atomic_store(&g_avail_at, t); atomic_store(&g_avail, read_kb(&g_avail_fd, "/proc/meminfo", "MemAvailable")); }
+    const uint64_t a = atomic_load(&g_avail);
+    return a && a < (uint64_t)lim << 20;
+}
+int vka_psi_mem(uint64_t *some_us, uint64_t *full_us) {
+    const int fd = proc_fd(&g_psi_fd, "/proc/pressure/memory");
+    *some_us = *full_us = 0; if (fd < 0) return 0;
+    char b[256]; ssize_t n = pread(fd, b, sizeof b - 1, 0); if (n <= 0) return 0; b[n] = 0;
+    const char *s = strstr(b, "some"), *f = strstr(b, "full"), *ts = s ? strstr(s, "total=") : NULL, *tf = f ? strstr(f, "total=") : NULL;
+    if (ts) *some_us = strtoull(ts + 6, NULL, 10);
+    if (tf) *full_us = strtoull(tf + 6, NULL, 10);
+    return ts != NULL;
+}
+static void sys_vm(uint64_t v[6]) {   // /proc/vmstat: direct reclaim stalls, pages scanned by direct reclaim, direct compaction stalls, pages swapped out and in, major faults
+    static const char *const key[6] = {"allocstall_", "pgscan_direct ", "compact_stall ", "pswpout ", "pswpin ", "pgmajfault "};
+    memset(v, 0, 6 * sizeof *v); FILE *f = fopen("/proc/vmstat", "r"); if (!f) return;
+    char l[128];
+    while (fgets(l, sizeof l, f)) for (int k = 0; k < 6; k++) if (!strncmp(l, key[k], strlen(key[k]))) { const char *sp = strchr(l, ' '); if (sp) v[k] += strtoull(sp + 1, NULL, 10); }
+    fclose(f);
+}
+static void sys_swaps(char *o, size_t n) {   // each swap device's use, MiB (zram first on the Deck)
+    o[0] = 0; FILE *f = fopen("/proc/swaps", "r"); if (!f) return;
+    char l[256], name[160]; unsigned long long sz, used; size_t k = 0; int first = 1;
+    while (fgets(l, sizeof l, f)) if (sscanf(l, "%159s %*s %llu %llu", name, &sz, &used) == 3 && k < n) {
+        const char *b = strrchr(name, '/'); k += (size_t)snprintf(o + k, n - k, "%s%s %.0f of %.0f MiB", first ? "" : ", ", b ? b + 1 : name, used / 1024.0, sz / 1024.0); first = 0; }
+    fclose(f);
+}
 void vka_mem_pressure_line(char *o, size_t n) {   // (the 10 s line: also what the system has left, which neither budget sees)
     uint64_t av, sw; sys_mem(&av, &sw);
     const uint64_t hb = atomic_load(&g_heap_bud);
-    snprintf(o, n, "memory pressure %d%% (heaps %.0f of %.0f MiB, host %.0f of %.0f MiB = %d%%%s; tight from %d%%; system: %.0f MiB available, %.0f MiB of swap used)", vka_mem_pressure(),
-             atomic_load(&g_heap_use) / 1048576.0, hb / 1048576.0, atomic_load(&g_host_use) / 1048576.0, atomic_load(&g_host_bud) / 1048576.0, atomic_load(&g_press_host),
-             host_counts(hb) ? "" : ", not counted", VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80), av / 1048576.0, sw / 1048576.0);
+    static uint64_t vm0[6], ps0, pf0, t0; uint64_t vm[6], ps, pf; sys_vm(vm); vka_psi_mem(&ps, &pf); const uint64_t t = now_ns();
+    char swp[256]; sys_swaps(swp, sizeof swp);
+    const double secs = t0 ? (t - t0) / 1e9 : 0.0;
+    snprintf(o, n, "memory pressure %d%% (heaps %.0f of %.0f MiB, host %.0f of %.0f MiB = %d%%%s; tight from %d%%; system: %.0f MiB available%s, %.0f MiB of swap used (%s); in the last %.0f s: "
+                   "memory stall (PSI) %.0f ms, all tasks %.0f ms, direct reclaim %llu times (%.0f MiB scanned), direct compaction %llu times, swapped out %.0f MiB, in %.0f MiB, major faults %llu)",
+             vka_mem_pressure(), atomic_load(&g_heap_use) / 1048576.0, hb / 1048576.0, atomic_load(&g_host_use) / 1048576.0, atomic_load(&g_host_bud) / 1048576.0, atomic_load(&g_press_host),
+             host_counts(hb) ? "" : ", not counted", VKA_ENV("EDEN_NX2_NVN_TIGHT_PCT", 80), av / 1048576.0, vka_mem_sys_low() ? " (low)" : "", sw / 1048576.0, swp, secs,
+             t0 ? (ps - ps0) / 1e3 : 0.0, t0 ? (pf - pf0) / 1e3 : 0.0, (unsigned long long)(t0 ? vm[0] - vm0[0] : 0), t0 ? (vm[1] - vm0[1]) * 4096.0 / 1048576.0 : 0.0,
+             (unsigned long long)(t0 ? vm[2] - vm0[2] : 0), t0 ? (vm[3] - vm0[3]) * 4096.0 / 1048576.0 : 0.0, t0 ? (vm[4] - vm0[4]) * 4096.0 / 1048576.0 : 0.0, (unsigned long long)(t0 ? vm[5] - vm0[5] : 0));
+    memcpy(vm0, vm, sizeof vm0); ps0 = ps; pf0 = pf; t0 = t;
 }
 int vka_mem_host_counts(void) { return host_counts(atomic_load(&g_heap_bud)); }
 // An integrated GPU (or a CPU device): its memory is the system's, shared with the guest (Lichii: defaults that trade speed for memory there)

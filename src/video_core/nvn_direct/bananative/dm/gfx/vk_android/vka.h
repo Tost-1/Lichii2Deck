@@ -221,6 +221,9 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        // queue lock, vkQueueSubmit, GPU waits, contended texture lock, descriptor pools made, pools placed, and its major faults by phase (VS_MAJF: all of them)
        VS_WALL_NS, VS_CPU_NS, VS_VCSW, VS_IVCSW, VS_PSO_NS, VS_PSOW_NS, VS_ENC_NS, VS_QLOCK_NS, VS_SUB_N, VS_SUB_NS, VS_GPUW_N, VS_GPUW_NS, VS_LOCK_NS,
        VS_DPOOL_N, VS_DPOOL_NS, VS_PLACE_N, VS_PLACE_NS, VS_MAJF_TEX, VS_MAJF_PSO, VS_MAJF_SUB, VS_MAJF_PLACE,
+       // Lichii: the replay thread's kernel time in its submissions (reclaim and compaction run in the thread that allocates), images made: vkCreateImage and memory,
+       // spare image blocks the spare thread made (n, ns: a block allocation takes locks a submission needs)
+       VS_SYS_NS, VS_ICR_NS, VS_IMB_NS, VS_SPM_N, VS_SPM_NS,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
@@ -296,6 +299,8 @@ int vka_mem_budget(uint64_t *usage, uint64_t *budget);   // the host's device-lo
 void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget);
 int vka_mem_pressure(void);                 // percent, the larger share of those that count (an integrated GPU: the heaps only)
 int vka_mem_tight(void);                    // at or over EDEN_NX2_NVN_TIGHT_PCT (default 80)
+int vka_mem_sys_low(void);                  // Lichii: the system's available memory is under EDEN_NX2_NVN_SYS_LOW_MB (allocation-side savings only)
+int vka_psi_mem(uint64_t *some_us, uint64_t *full_us);   // Lichii: the system's memory stall totals (/proc/pressure/memory), 0 without
 uint64_t vka_mem_over(int pct);             // bytes over pct % of the budgets that count
 int vka_mem_host_counts(void);              // the host's budget counts in the pressure (EDEN_NX2_NVN_TIGHT_HOST)
 void vka_mem_pressure_line(char *o, size_t n);
@@ -428,6 +433,7 @@ void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n);   // 
 int vka_tex_id_in_pass(int id);   // texture ID id's image is an attachment of the open pass (vka_tex_feedback's set)
 int vka_tex_id_target(int id);                      // the NVN target texture ID id stands for (its view's), -1 = not registered
 int vka_tex_id_pending(int id);                     // texture ID id is registered and its image is not made yet (its first use records commands)
+extern _Thread_local int vka_tex_nowait;   // Lichii: the textures bound now are made at once, not held back for the streaming budget (a dispatch's: vka_draw.c)
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled);   // the same on the recording thread, through a memo (DM_VK_TEX_MEMO); *scaled: its image is (vka_img.scaled)
 int vka_tex_id_pending_rec(int id, uint8_t dim);
 int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)

@@ -117,6 +117,8 @@ static void *worker_main(void *arg) {
             {   // Lichii: wall against CPU time (the rest blocked in the kernel), context switches, frame-path pipelines made and waited for (the slow-frame line)
                 const uint64_t psow1 = atomic_load(&vka_cat_ns[4]), w = psow1 - psow0;
                 VKA_SC_ADD(VS_WALL_NS, t2 - t1); VKA_SC_ADD(VS_CPU_NS, thread_cpu_ns() - c1);
+                const int64_t sys = ((int64_t)ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) * 1000000000ll + ((int64_t)ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) * 1000ll;
+                if (sys > 0) VKA_SC_ADD(VS_SYS_NS, (uint64_t)sys);
                 if (ru1.ru_nvcsw > ru0.ru_nvcsw) VKA_SC_ADD(VS_VCSW, ru1.ru_nvcsw - ru0.ru_nvcsw);
                 if (ru1.ru_nivcsw > ru0.ru_nivcsw) VKA_SC_ADD(VS_IVCSW, ru1.ru_nivcsw - ru0.ru_nivcsw);
                 if (pso1 - pso0 > w) VKA_SC_ADD(VS_PSO_NS, pso1 - pso0 - w);

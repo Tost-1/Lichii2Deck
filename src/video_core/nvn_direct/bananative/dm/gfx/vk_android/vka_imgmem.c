@@ -104,7 +104,7 @@ static void *spare_main(void *arg) {
         if (nb) nb->size = bsize;   // (its own size: the list's may change with the pressure meanwhile)
         pthread_mutex_lock(&g_smu);
         g_spare_busy[l] = 0;
-        if (nb) { g_spare[l][g_nspare[l]++] = nb; SP.made++; SP.made_ns += dt; if (dt > SP.made_max) SP.made_max = dt; }
+        if (nb) { g_spare[l][g_nspare[l]++] = nb; SP.made++; SP.made_ns += dt; if (dt > SP.made_max) SP.made_max = dt; VKA_SC_ADD(VS_SPM_N, 1); VKA_SC_ADD(VS_SPM_NS, dt); }
         else { SP.failed++; g_spare_want[l] = 0; }   // (asked for again at the next take)
         mw_clear(l);
         pthread_cond_broadcast(&g_sdone);
@@ -152,8 +152,9 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
     if (!sharable(img, type, mr)) return dedicated(img, type, mr, m);
     uint32_t n = (uint32_t)((mr->size + UNIT - 1) / UNIT), al = mr->alignment > UNIT ? (uint32_t)(mr->alignment / UNIT) : 1;
     if (al & (al - 1)) return dedicated(img, type, mr, m);   // (Vulkan alignments are powers of two)
-    // (Lichii: large images take 64 MiB blocks too while memory is tight: a new 256 MiB block is mostly room no image uses yet)
-    const uint32_t list = type * 2 + (mr->size >= VKA_IMEM_MAX); const uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() ? BIG_BLOCK : BLOCK;
+    // (Lichii: large images take 64 MiB blocks too while memory is tight: a new 256 MiB block is mostly room no image uses yet. Also while the system's available
+    // memory is low, vka_mem_sys_low: the Steam Deck's heaps stayed under the tight mark while it swapped, with a 256 MiB spare block and 256 MiB blocks)
+    const uint32_t list = type * 2 + (mr->size >= VKA_IMEM_MAX); const uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
     pthread_mutex_lock(&g_imu);
     int got = 0;
     got = take_best(list, n, al, mr, m);

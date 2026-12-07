@@ -111,13 +111,14 @@ extern uint64_t vka_n_rp, vka_n_bar;   // vka_draw.c, vka_tex.c
 void vka_exec_counts(uint64_t *ops, uint64_t *subs, uint64_t *rec_ns);   // vka_exec.c
 double mtl_gpu_ms(uint64_t f);
 enum { NREC = 128 };
-typedef struct { uint64_t frame, t, draws, skipped, disp, rp, bar, ops, subs, rec_ns, sc[VS_N]; } frec;   // counters at the start of frame (sc: vka_stream_ctr)
+typedef struct { uint64_t frame, t, draws, skipped, disp, rp, bar, ops, subs, rec_ns, sc[VS_N], psi_s, psi_f; } frec;   // (psi: the system's memory stall totals, with FRITCHII_SLOW_FRAME)   // counters at the start of frame (sc: vka_stream_ctr)
 static frec g_rec[NREC];
 static _Atomic long g_capture; static uint64_t g_cap_from, g_cap_to; static _Atomic int g_stats;
 static void snap(frec *r, uint64_t f) {
     r->frame = f; r->t = now_ns(); uint64_t pipes; vka_draw_stats(&r->draws, &r->skipped, &r->disp, &pipes);
     r->rp = vka_n_rp; r->bar = vka_n_bar; vka_exec_counts(&r->ops, &r->subs, &r->rec_ns);
     for (int k = 0; k < VS_N; k++) r->sc[k] = atomic_load_explicit(&vka_stream_ctr[k], memory_order_relaxed);
+    r->psi_s = r->psi_f = 0; if (VKA_ENV("FRITCHII_SLOW_FRAME", 0) > 0) vka_psi_mem(&r->psi_s, &r->psi_f);
 }
 static void cap_line(uint64_t f) {   // frame f, once its GPU time is in (8 frames on)
     const frec *a = &g_rec[f % NREC], *b = &g_rec[(f + 1) % NREC];
@@ -161,9 +162,10 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
             double vka_gpu_span_ms(uint64_t);
             if (a->frame == f - 9 && b->frame == f - 8 && (b->t - a->t) / 1e6 > lim) {
                 char sl[1600]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
-                VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions%s%s", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
+                // (Lichii: and how long the whole system stalled on memory meanwhile: reclaim, compaction, refaults of any thread)
+                VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions; system memory stall (PSI) %.1f ms, all tasks %.1f ms%s%s", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
                      (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f - 9), vka_gpu_span_ms(f - 9), (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->disp - a->disp), (unsigned long long)(b->subs - a->subs),
-                     sl[0] ? "; " : "", sl); } }
+                     b->psi_s >= a->psi_s ? (b->psi_s - a->psi_s) / 1e3 : 0.0, b->psi_f >= a->psi_f ? (b->psi_f - a->psi_f) / 1e3 : 0.0, sl[0] ? "; " : "", sl); } }
     }
 }
 
