@@ -950,6 +950,10 @@ void LogStubCensus(State& state, u64 present) {
 // vblank's window. EDEN_NX2_NVN_PACE=0: not held, as before; EDEN_NX2_NVN_PACE_ALIGN=0: the limit's
 // own interval, no phase. Both read at each present (live through EDEN_NX2_NVN_CTL). Every 10 s:
 // the intervals between its presents. True when it held the present.
+// Ocarina of Time's title movie is not held (EDEN_NX2_NVN_PACE_MOVIE=0, live: held as before): the
+// game draws it as fast as it can (60-90 fps on the normal renderer), and the hold kept it at the
+// 30 Hz limit. The movie is the replay meeting the movie network's first pass, the key the movie
+// copy uses, in the last quarter second; the hold starts again with the frames after it.
 int LiveSwitch(const char* name, int fallback) {
     const char* const value = std::getenv(name);
     return value != nullptr && *value != '\0' ? std::atoi(value) : fallback;
@@ -961,7 +965,9 @@ bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
     const std::chrono::nanoseconds interval{1'000'000'000LL / hz};
     // (not held with the speed limit off or at another speed: the limit's cadence is for 100 %)
     const bool full_speed = Settings::SpeedLimitEnabled() && Settings::SpeedLimit() == 100;
-    const bool on = LiveSwitch("EDEN_NX2_NVN_PACE", 1) != 0 && full_speed;
+    const bool movie =
+        LiveSwitch("EDEN_NX2_NVN_PACE_MOVIE", 1) != 0 && nvn_direct_movie_age_ms() < 250;
+    const bool on = LiveSwitch("EDEN_NX2_NVN_PACE", 1) != 0 && full_speed && !movie;
     const bool align = LiveSwitch("EDEN_NX2_NVN_PACE_ALIGN", 1) != 0;
     VideoCore::DisplayCadence::SetWanted(on && align && !paced);
     // Whole periods of the display: within 3 % of the interval, else the interval as it is
@@ -997,6 +1003,7 @@ bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
                  std::chrono::duration<double, std::milli>(state.start_corrected).count(),
                  state.start_shown,
                  on            ? "EDEN_NX2_NVN_PACE on"
+                 : movie      ? "not held: the title movie (EDEN_NX2_NVN_PACE_MOVIE)"
                  : full_speed ? "EDEN_NX2_NVN_PACE=0"
                               : "not held: the speed limit is off or not 100 %",
                  paced ? ", paced by the speed or FPS limit" : "", cadence);

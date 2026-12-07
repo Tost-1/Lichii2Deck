@@ -399,6 +399,9 @@ int nvn_direct_present_take(nvn_direct_frame* frame);
 /// Lichii: the present nvn_direct_present_take's lag left for its next call, if the replay has
 /// filled it already (never waits): 1 and the frame, as nvn_direct_present_take gives it.
 int nvn_direct_present_take_ready(nvn_direct_frame* frame);
+/// Lichii: milliseconds since the replay last met Ocarina of Time's movie network (its first pass,
+/// which the movie copy keys on); UINT64_MAX when it never did.
+uint64_t nvn_direct_movie_age_ms(void);
 
 /// On Lichii's GPU thread, once per composite: the frame taken with id (the newest one held if it
 /// was let go already), once the GPU finished drawing it (waits, bounded). 0: no usable frame (none

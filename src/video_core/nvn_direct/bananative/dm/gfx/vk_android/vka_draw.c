@@ -2463,7 +2463,10 @@ static int movie_copy(int src, int dst, uint8_t ddim) {   // 1 = the copy is rec
     vka_dyn_invalidate();
     return 1;
 }
+static _Atomic uint64_t g_mov_seen;   // Lichii: now_ns() of the newest pass of the movie network (nvn_direct_movie_age_ms: the frame start pacer steps aside meanwhile)
+uint64_t nvn_direct_movie_age_ms(void) { const uint64_t t = atomic_load_explicit(&g_mov_seen, memory_order_relaxed); return t ? (now_ns() - t) / 1000000u : UINT64_MAX; }
 static int oot_movie(uint64_t key) {
+    if (key == OOT_MOVIE_IN) atomic_store_explicit(&g_mov_seen, now_ns(), memory_order_relaxed);
     if (g_mov_off < 0) { int fritchii_oot_movie_bilinear(void); g_mov_off = !fritchii_oot_movie_bilinear(); if (!g_mov_off) VLOG("Ocarina of Time: movies drawn with a bilinear copy in place of the game's movie network (oot_movie_upscale)"); }
     if (g_mov_off) return 0;
     const vka_res *r = g_wk.r[5]; int n = g_wk.n[5];
