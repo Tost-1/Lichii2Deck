@@ -632,6 +632,11 @@ static sblk *sblk_new_(VkDeviceSize n) {
 }
 uint64_t vka_scratch_bytes(uint32_t *blocks) { if (blocks) *blocks = atomic_load(&g_scratch_n); return atomic_load(&g_scratch_bytes); }
 void vka_mem_grew(uint64_t bytes) {
+    {   // Lichii: the memory pressure again after every 64 MiB the replay allocates: the budget clock reads it once a submission, and a load's one long submission made
+        // ~2.7 GiB of images with "tight" still false (the image blocks and the ASTC trim decide by it)
+        static _Atomic uint64_t pacc;
+        if (atomic_fetch_add(&pacc, bytes) + bytes >= 64u << 20) { atomic_store(&pacc, 0); uint64_t u, b; int have = vka_mem_budget(&u, &b); vka_mem_pressure_update(have ? u : 0, have ? b : 0); }
+    }
     static _Atomic uint64_t acc, step = 1;
     uint64_t s = atomic_load_explicit(&step, memory_order_relaxed);
     if (s == 1) { const char *e = getenv("DM_VK_MEMLOG"); s = (e ? strtoull(e, NULL, 10) : 512) << 20; atomic_store_explicit(&step, s, memory_order_relaxed); }
