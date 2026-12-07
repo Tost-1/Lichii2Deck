@@ -1560,16 +1560,21 @@ static uint32_t trim_base(const tex_t *t, const vka_fmt *f, int mode) {
 // A texture may wait when its content is its storage and nothing else depends on its image yet: compressed or a packaged layout, single-sampled, not linear, sparse or
 // compressible, and no image over its storage (a shared image costs nothing). Render targets, copies, shader images and re-uploads never wait. At least one texture is
 // made a frame; a draw's own binding (surely sampled) gets twice the budget of IDs made for pool-reading shaders (most of which no draw samples), and the budget grows by
-// its base for each second the oldest waiting texture has waited, so a backlog drains within seconds instead of crawling when memory pressure makes each MiB slow.
+// its base for each second the oldest waiting texture has waited (up to 3 times: EDEN_NX2_NVN_STREAM_GROW), so a backlog drains within seconds instead of crawling when memory pressure makes each MiB slow.
 // What waits is read ahead from swap meanwhile (stream_prefetch)
 static _Thread_local int g_defer, g_deferred;   // g_defer: the caller may let the texture wait (1: a draw's own binding, 2: an ID for a pool-reading shader); g_deferred: it waited
 static uint64_t g_sb_frame, g_sb_bytes, g_sb_since, g_sb_made, g_sb_held, g_sb_held_now;   // under g_tmu: this replayed frame's bytes and textures made, textures held back
+static double g_sb_grow = 1.0;   // (under g_tmu) this frame's budget factor for the backlog, set when the frame begins
 static _Atomic uint64_t g_sb_ns;   // this frame's time on new textures (the upload throttle adds to it outside the lock)
 static struct { uint64_t serial, frame; } g_sb_seen[1024];   // a waiting texture counted once a frame
 static int g_tl_held; static uint64_t g_tl_held_frame = UINT64_MAX;   // pool IDs the last vka_tex_lazy_make held back, and in which frame
 static void sb_frame(void) {   // caller holds g_tmu
     const uint64_t f = vka_job_frame(); if (f == g_sb_frame) return;
     if (!g_sb_held_now) g_sb_since = 0;   // (a frame with nothing held ends the backlog)
+    // The growth is fixed for the frame, so a texture that waited at one draw waits at every later one of the frame (a render pass left open for it never makes it
+    // inside), and capped at EDEN_NX2_NVN_STREAM_GROW (live, default 3): streaming that never pauses (a long walk) kept a backlog, and the budget grew without end
+    const double cap = VKA_ENVF("EDEN_NX2_NVN_STREAM_GROW", 3.0);
+    g_sb_grow = g_sb_since ? 1.0 + (double)(now_ns() - g_sb_since) / 1e9 : 1.0; if (g_sb_grow > cap) g_sb_grow = cap > 1.0 ? cap : 1.0;
     g_sb_frame = f; g_sb_bytes = g_sb_made = g_sb_held_now = 0; atomic_store_explicit(&g_sb_ns, 0, memory_order_relaxed);
 }
 static int sb_over(int kind) {   // caller holds g_tmu; 1 = this frame's budget for kind is spent
@@ -1577,8 +1582,7 @@ static int sb_over(int kind) {   // caller holds g_tmu; 1 = this frame's budget 
     if (ms <= 0 || !kind) return 0;
     sb_frame();
     if (!g_sb_made) return 0;
-    double k = kind == 1 ? 2.0 : 1.0;
-    if (g_sb_since) k *= 1.0 + (double)(now_ns() - g_sb_since) / 1e9;
+    const double k = (kind == 1 ? 2.0 : 1.0) * g_sb_grow;
     return (double)atomic_load_explicit(&g_sb_ns, memory_order_relaxed) >= ms * 1e6 * k || (mb > 0 && (double)g_sb_bytes >= mb * 1048576.0 * k);
 }
 static int sb_may_wait(const tex_t *t, const vka_fmt *f) {   // caller holds g_tmu
