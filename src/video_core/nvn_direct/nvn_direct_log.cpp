@@ -42,10 +42,14 @@ extern "C" void dm_log(const char* file, int line, const char* func, const char*
                                static_cast<unsigned>(line), func, "{}", message);
 }
 
-// Ocarina of Time's "No sharpening" anti-aliasing setting for the Direct NVN replay (vka_draw.c oot_bypass)
+// Ocarina of Time's "No sharpening" anti-aliasing setting for the Direct NVN replay (vka_draw.c oot_bypass):
+// 1 chosen, 0 Game chosen in the game's own settings (or another game), -1 no choice (the global default, Game),
+// which the replay decides by the GPU
 extern "C" int fritchii_oot_no_sharpening(void) {
-    return Settings::GetCurrentProgramID() == VideoCommon::OotNetwork::ProgramId &&
-           Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::NoSharpening;
+    if (Settings::GetCurrentProgramID() != VideoCommon::OotNetwork::ProgramId) return 0;
+    const auto& setting = Settings::values.oot_anti_aliasing;
+    if (setting.GetValue() == Settings::OotAntiAliasing::NoSharpening) return 1;
+    return setting.UsingGlobal() && setting.GetValue() == setting.GetDefault() ? -1 : 0;
 }
 
 // Ocarina of Time's movies: the bilinear copy in place of the game's movie network, opt-in with

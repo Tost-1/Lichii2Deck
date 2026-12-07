@@ -120,7 +120,8 @@ Picture switches, live through the control file, to compare a wrong picture both
 
 | Switch | Default | Off restores | When it shows |
 |---|---|---|---|
-| `EDEN_NX2_NVN_TEX_TRIM_BC` | 1: the game's BC textures from 512 px lose their finest level | 0: every level | At once: turned off live, the images made without it are let go of and made again from storage at their next use (a frame or two of missing textures; about four times their memory comes back) |
+| `EDEN_NX2_NVN_TEX_TRIM_BC` | 0: every level (with 1, characters, roads and objects drew black on the Deck) | 1: the game's BC textures from 512 px lose their finest level | Turned on, for the images made from then on; turned off live, the images made without it are let go of and made again from storage at their next use (a frame or two of missing textures; about four times their memory comes back) |
+| `EDEN_NX2_OOT_NOSHARP_IGPU` | 1: Ocarina of Time's No sharpening is on with an integrated GPU while the setting is left at its global default | 0: the setting alone | At start; `FRITCHII_OOT_BYPASS=0`/`1` overrides both. Log: `Ocarina of Time: No sharpening (<what decided>)` |
 | `EDEN_NX2_NVN_ASTC_EXACT_ALPHA` | 1: ASTC textures whose alpha endpoints all decode to 255 are BC1 | 0: BC3 | At once, the same way |
 | `EDEN_NX2_NVN_TEX_TRIM` | -1: ASTC and BC textures lose their finest level on a small device | 0: every level | At once, the same way, for the ASTC ones too: several hundred MiB on the Deck, so try `EDEN_NX2_NVN_TEX_TRIM_BC=0` first |
 | `EDEN_NX2_NVN_TEX_LOOKUP` | 1: the 16,384-entry texture view memo | 0: the old memo | At once |

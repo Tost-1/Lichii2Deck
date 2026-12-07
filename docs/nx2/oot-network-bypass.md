@@ -83,6 +83,12 @@ failed and latched: nothing clears that latch, so the bypass applies on every fr
 GPU where the upscaler declines every draw therefore keeps the frame it had with the setting off
 rather than the one with a network paying for an upscale that never happens.
 
+In the Direct NVN renderer (`vka_draw.c` `oot_bypass`) No sharpening is on by default with an
+integrated GPU, such as the Steam Deck's: the network costs it about 7 ms of GPU time a frame. The
+global setting left at Game counts as no choice; No sharpening chosen anywhere, or Game chosen in
+the game's own settings, wins. `EDEN_NX2_OOT_NOSHARP_IGPU=0` follows the setting alone, and
+`FRITCHII_OOT_BYPASS=0` or `1` overrides everything. The log names which decided it.
+
 The game's constants (shader hashes, program keys, the cb0 offset) are in
 `src/video_core/oot_network.h`.
 

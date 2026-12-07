@@ -2289,7 +2289,8 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
 // passes, then the tensor network, which writes the scene image. With No sharpening the network's store is replaced by a copy of the image the prepass samples, or by a
 // linear blit when the network upscales (the scene image larger than the tonemapped one). The three passes before it are skipped only while last frame's replacement
 // worked and the same images still take it (a failed replacement runs the whole chain next frame).
-// Keys are the translated compute shaders' (game build E0F3CCFA...). FRITCHII_OOT_BYPASS=0 / 1 overrides the setting
+// Keys are the translated compute shaders' (game build E0F3CCFA...). FRITCHII_OOT_BYPASS=0 / 1 overrides the setting. Lichii: with the setting left at its default
+// (Game, not set for the game itself) it is on with an integrated GPU (the Deck: frames over 36.7 ms 22 % -> 4 %); EDEN_NX2_OOT_NOSHARP_IGPU=0 follows the setting alone
 #define OOT_PRE 0xf8965bffbdf51d78ull
 #define OOT_NET 0x8df148d58b7cbe8eull
 #define OOT_NET2 0xfa3033d05c0a41d6ull   // the network as this game build on the Deck translates it (in the same place of the chain)
@@ -2303,7 +2304,14 @@ static int oot_how(const vka_img *a, const vka_img *b) {   // 1 = a copy, 2 = a 
     return (sp.optimalTilingFeatures & sf) == sf && (dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ? 2 : 0;
 }
 static int oot_bypass(uint64_t key) {
-    static int on = -1; if (on < 0) { int fritchii_oot_no_sharpening(void); on = (int)VKA_ENV("FRITCHII_OOT_BYPASS", -1); if (on < 0) on = fritchii_oot_no_sharpening(); if (on) VLOG("Ocarina of Time: No sharpening: the anti-aliasing network is replaced by a copy"); }
+    static int on = -1;
+    if (on < 0) {
+        int fritchii_oot_no_sharpening(void); int vka_integrated(void);
+        const char *why = "FRITCHII_OOT_BYPASS"; on = (int)VKA_ENV("FRITCHII_OOT_BYPASS", -1);
+        if (on < 0) { why = "the setting"; on = fritchii_oot_no_sharpening(); }
+        if (on < 0) { why = "the default with an integrated GPU"; on = VKA_ENV("EDEN_NX2_OOT_NOSHARP_IGPU", 1) && vka_integrated(); }
+        if (on) VLOG("Ocarina of Time: No sharpening (%s): the anti-aliasing network is replaced by a copy", why);
+    }
     if (!on || (key != OOT_PRE && key != 0xd17eefaff4f0bc23ull && key != 0xa335c1db6270c355ull && key != OOT_NET && key != OOT_NET2)) return 0;
     const vka_res *r = g_wk.r[5]; int n = g_wk.n[5];
     if (key == OOT_PRE) {

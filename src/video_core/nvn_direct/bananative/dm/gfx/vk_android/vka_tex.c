@@ -1550,14 +1550,15 @@ int vka_tex_astc_copy(vka_img *s, vka_img *d, VkCommandBuffer cb) {
 // (vka_small_device: decided once at setup, not from the pressure, which is stale during a load's long submission, when most images are made) and elsewhere while tight,
 // 1 always, 0 never. Made once: an image keeps its levels. g_trim_why: why ASTC textures kept level 0 (the memory line)
 // Lichii: the BC textures the game ships (BC1-BC7: Ocarina of Time's RGTC1 and the like, 780 MiB on the Deck) the same way: they cannot be drawn into or bound as storage
-// either, and their content is their storage. EDEN_NX2_NVN_TEX_TRIM_BC=0: they keep every level (the A/B); [1]: their counters
+// either, and their content is their storage. Off by default (EDEN_NX2_NVN_TEX_TRIM_BC=1 turns it on): with it, characters, roads and objects drew black on the Deck
+// (probably a shader reading level 0 by an explicit level or a texel fetch). [1]: their counters
 static uint64_t g_trim_n[2], g_trim_b[2], g_trim_why[2][6];
 static uint32_t trim_base(const tex_t *t, const vka_fmt *f, int mode) {
     const int on = VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1);
     if (!on || (on < 0 && !vka_small_device() && !vka_mem_tight())) return 0;
     const nvn_texdesc *d = &t->d;
     const int bc = !f->astc_bw && compressed(f);
-    if (bc ? !VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_BC", 1) : !f->astc_bw || !vka_astc_gpu_on()) return 0;
+    if (bc ? !VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_BC", 0) : !f->astc_bw || !vka_astc_gpu_on()) return 0;
     const int why = mode != ST_TRACK && mode != ST_FILL ? 0 : d->levels < 2 ? 1 : d->samples > 1 || !t->pool || pool_sparse(t->pool) ? 2
                   : d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY && d->target != NVN_TEXTURE_TARGET_CUBEMAP && d->target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ? 3
                   : d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_SPARSE) ? 4
@@ -2213,7 +2214,7 @@ static int named_mark(vka_img **c, int nc) {   // caller holds g_tmu: the candid
 // the ASTC ones made BC1 by the exact alpha test. Turned on again, the images made from then on follow it; those kept stay as they are
 static void remake_on_switch(void) {
     static int last[3] = {-2, -2, -2};
-    const int now[3] = {VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_BC", 1) != 0, VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1) != 0, VKA_ENV("EDEN_NX2_NVN_ASTC_EXACT_ALPHA", 1) != 0};
+    const int now[3] = {VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_BC", 0) != 0, VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1) != 0, VKA_ENV("EDEN_NX2_NVN_ASTC_EXACT_ALPHA", 1) != 0};
     unsigned bits = 0;
     if (last[0] == 1 && !now[0]) bits |= 1;
     if (last[1] == 1 && !now[1]) bits |= 1 | 2;
