@@ -174,6 +174,7 @@ static uint64_t g_rt_gone[4096], g_rt_gone_tick[4096], g_rt_gone_idle[4096]; sta
 static uintptr_t g_rt_gone_mem[4096]; static uint64_t g_rt_back_mem_n, g_rt_back_mem_b;   // Lichii: their storage addresses, hashed; images made over one for another serial (the memory line)
 static unsigned rt_mem_h(const void *m) { return (unsigned)(((uintptr_t)m >> 8) * 0x9E3779B1u >> 20) % 4096; }
 static uint64_t g_rt_partial;   // Lichii (under g_tmu): superseded checks that found newer targets over part of a target's storage, under EDEN_NX2_NVN_RT_COVER_PCT (the memory line)
+static uint64_t g_rt_tiny_n, g_rt_tiny_b;   // Lichii (under g_tmu): targets under EDEN_NX2_NVN_RT_TINY_KB at the last superseded check, never let go of
 static uint64_t g_rt_park[4096];   // Lichii: serials of superseded targets let go of past EDEN_NX2_NVN_RT_KEEP_MB, hashed: their texture IDs get the null view (park_hit)
 static uint64_t g_tick_frame[1024];   // Fritchii: the frame (vka_draw.c drawn_again's) at each budget tick / 4; a slot written again holds a later frame
 static uint64_t g_tick;   // the VRAM budget's clock (vka_tex_budget): one tick a submission
@@ -2090,10 +2091,11 @@ static size_t lg_line(char *o, size_t n) {   // caller holds g_tmu; the tallies 
         for (int i = 0, f = 0; i < IC_N && k < n; i++) if (g_lg.cb[i]) k += (size_t)snprintf(o + k, n - k, "%s%s %.0f MiB", f++ ? ", " : "", g_ic_name[i], g_lg.cb[i] / 1048576.0);
         if (k < n) k += (size_t)snprintf(o + k, n - k, "; by format: "); if (k < n) k += ft_line(o + k, n - k, g_lg.f, g_lg.nf, 4); if (k < n) k += (size_t)snprintf(o + k, n - k, "]"); }
     if (k < n) k += (size_t)snprintf(o + k, n - k, "; superseded targets made again %llu (%.0f MiB; %llu for pool-reading shaders; by another texture of their storage %llu, %.0f MiB), sampled again %llu (before a draw %llu), kept as a texture ID names them "
-                                     "%llu now (%.0f MiB), %llu new (%.0f MiB); idle and past EDEN_NX2_NVN_RT_KEEP_MB %d let go of %llu (%.0f MiB), their IDs given the null view %llu times, made again by another use %llu; newer targets over less than EDEN_NX2_NVN_RT_COVER_PCT of one, kept %llu times%s",
+                                     "%llu now (%.0f MiB), %llu new (%.0f MiB); idle and past EDEN_NX2_NVN_RT_KEEP_MB %d let go of %llu (%.0f MiB), their IDs given the null view %llu times, made again by another use %llu; newer targets over less than EDEN_NX2_NVN_RT_COVER_PCT of one, kept %llu times; targets under EDEN_NX2_NVN_RT_TINY_KB %d never let go of: %llu now (%.1f MiB)%s",
                                      (unsigned long long)g_rt_back_n, g_rt_back_b / 1048576.0, (unsigned long long)g_rt_back_pool, (unsigned long long)g_rt_back_mem_n, g_rt_back_mem_b / 1048576.0, (unsigned long long)g_rt_sampled, (unsigned long long)g_rt_nodraw,
                                      (unsigned long long)g_rt_kept_now_n, g_rt_kept_now_b / 1048576.0, (unsigned long long)g_rt_named_n, g_rt_named_b / 1048576.0, VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256),
-                                     (unsigned long long)g_rt_over_n, g_rt_over_b / 1048576.0, (unsigned long long)g_rt_park_null, (unsigned long long)g_rt_unpark, (unsigned long long)g_rt_partial, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
+                                     (unsigned long long)g_rt_over_n, g_rt_over_b / 1048576.0, (unsigned long long)g_rt_park_null, (unsigned long long)g_rt_unpark, (unsigned long long)g_rt_partial,
+                                     VKA_ENV("EDEN_NX2_NVN_RT_TINY_KB", 64), (unsigned long long)g_rt_tiny_n, g_rt_tiny_b / 1048576.0, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
     if (VKA_ENV("EDEN_NX2_NVN_STALE_LOG", 0) && k < n) k += (size_t)snprintf(o + k, n - k, "; stale samples: texture IDs over another image of their storage drawn since %llu, superseded targets %llu",
                                                                               (unsigned long long)g_stale_n[0], (unsigned long long)g_stale_n[1]);
     memset(&g_lg, 0, sizeof g_lg); g_rt_back_n = g_rt_back_b = g_rt_back_pool = g_rt_sampled = g_rt_nodraw = g_rt_named_n = g_rt_named_b = g_rt_over_n = g_rt_over_b = g_rt_park_null = g_rt_unpark = g_rt_partial = g_rt_back_mem_n = g_rt_back_mem_b = 0;
@@ -2123,9 +2125,15 @@ static void superseded_targets(int tight) {
     // did it, so a small new target in the tail of a long-lived one's storage (past what it draws) superseded the long-lived one, and pool reads, which do not move
     // its used tick, kept it in use. 0: any overlap, as before. pm: the furthest end of the targets up to each (the back scan stops where none reaches further)
     const int cover_pct = VKA_ENV("EDEN_NX2_NVN_RT_COVER_PCT", 50);
+    // Lichii: targets under EDEN_NX2_NVN_RT_TINY_KB (default 64; 0: none, as before) are never let go of or parked: an exposure or eye adaptation chain keeps its
+    // luminance in 1x1 to 64x64 targets that a shader reads frames later through the pool, which does not move their used tick, and one made again holds zeros
+    // (a white view that stays). Their memory is nothing beside the others
+    const uint64_t tiny = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_TINY_KB", 64) << 10;
+    g_rt_tiny_n = g_rt_tiny_b = 0;
     uintptr_t *pm = malloc((size_t)(nt ? nt : 1) * sizeof *pm);
     for (int i = 0; pm && i < nt; i++) { const uintptr_t h = rt_hi(t[i]); pm[i] = i && pm[i - 1] > h ? pm[i - 1] : h; }
     for (int i = 0; t && c && pm && i < nt; i++) { vka_img *a = t[i];
+        if (a->bytes < tiny) { g_rt_tiny_n++; g_rt_tiny_b += a->bytes; continue; }
         if (a->holds || a->wb_pending || a->m.z || a->vpool || a->rs || a->pdead || a->used + idle_ticks >= g_tick) continue;
         // a target drawn over its storage in a frame after its last use: those starting before it reach it (back scan), or start inside it (forward scan)
         const uint64_t af = g_tick_frame[(a->used / 4) % 1024] + 1; int newer = 0;   // (+1: the slot may be a frame before its use)
