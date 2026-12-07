@@ -2241,7 +2241,7 @@ void vka_tex_budget(void) {
     // (vka_tex_pool_read), not an image a registered texture ID names
     // (Lichii: the host's budget only where it counts in the pressure, vka_mem_host_counts: on the Steam Deck its fixed 4 GiB cap kept this pass on at every fourth
     // tick, walking every live image and texture ID for nothing, 4-5 % of the replay thread. A pass that let nothing go waits 64 ticks before the next one: an image
-    // becomes a candidate only after BUDGET_IDLE ticks idle)
+    // becomes a candidate only after BUDGET_IDLE ticks idle. EDEN_NX2_NVN_BUDGET_BACKOFF=0: no wait, as before)
     static uint64_t ev_next;
     const int over = vka_mem_host_counts() ? have && usage * 100 > budget * BUDGET_HIGH : vka_mem_pressure() >= BUDGET_HIGH, wide = tight && g_tick % 16 == 12;
     if ((!over && !wide) || g_tick < ev_next || !let_go_on()) return;
@@ -2268,7 +2268,7 @@ void vka_tex_budget(void) {
         for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { g_ev_gone[g_map[i].serial % 4096] = g_map[i].serial; map_del(g_map[i].serial); refs--; unref_locked(im); }
         freed += bytes; n++; }
     free(c);
-    ev_next = n ? 0 : g_tick + 64;
+    ev_next = n || !VKA_ENV("EDEN_NX2_NVN_BUDGET_BACKOFF", 1) ? 0 : g_tick + 64;
     g_ev_n += (uint64_t)n; g_ev_b += freed;
     const uint64_t evicted = g_ev_n, evicted_bytes = g_ev_b;
     pthread_mutex_unlock(&g_tmu);
