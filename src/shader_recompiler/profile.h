@@ -137,6 +137,9 @@ struct Profile {
     /// The software HMMA reads its operands from shared memory instead of subgroup shuffles,
     /// where shuffles cost more (Apple GPUs through MoltenVK)
     bool software_hmma_through_shared_memory{};
+    /// The software HMMA multiplies each pair of halves in one f16 dot product with an f32
+    /// accumulator (VK_VALVE_shader_mixed_float_dot_product) instead of two FMAs
+    bool software_hmma_dot2{};
     u32 max_subgroup_size{};
 
     u32 gl_max_compute_smem_size{};

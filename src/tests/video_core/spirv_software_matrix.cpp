@@ -1109,3 +1109,78 @@ TEST_CASE("Staged and tile HMMA ask for maximal reconvergence where the device h
         }
     }
 }
+
+TEST_CASE("Software HMMA multiplies pairs of halves in f16 dot products where the device has them",
+          "[video_core][tensor][ampere]") {
+    constexpr u32 OpExtension = 10, OpTypeFloat = 22, OpTypeVector = 23, OpBitcast = 124;
+    constexpr u32 CAPABILITY_DOT2 = 6912, OP_FDOT2_MIX_ACC32 = 6916;
+    // The native fp16 rounding's modes, under which the dot products are taken.
+    const auto native_rounding = [](Profile& profile) {
+        profile.support_float_controls = true;
+        profile.support_fp16_rounding_rte = true;
+        profile.support_fp16_denorm_preserve = true;
+        profile.fp16_float_controls_independent_of_fp32 = true;
+        profile.support_separate_denorm_behavior = true;
+        profile.support_separate_rounding_mode = true;
+    };
+    const auto fmas = [](const Module& module) {
+        return std::ranges::count_if(module.insts, [&](const Module::Inst& inst) {
+            return module.IsExtInst(inst, Op::Fma);
+        });
+    };
+    for (const u32 depth : {8U, 16U}) {
+        CAPTURE(depth);
+        TensorProgram fixture{1, depth};
+        native_rounding(fixture.profile);
+        fixture.profile.software_hmma_dot2 = true;
+        const auto code = fixture.Emit(depth == 8 ? "software-k8-dot2" : "software-k16-dot2");
+        const Module module{code};
+        CHECK(fmas(module) == 0);
+        REQUIRE(HasCapability(code, CAPABILITY_DOT2));
+        CHECK(std::ranges::any_of(Instructions(code, OpExtension), [](const auto& words) {
+            return std::string{reinterpret_cast<const char*>(words.data())} ==
+                   "SPV_VALVE_mixed_float_dot_product";
+        }));
+        const auto type = [&](u32 id) {
+            const auto it = std::ranges::find_if(module.insts, [&](const Module::Inst& inst) {
+                return inst.opcode >= 19 && inst.opcode <= 33 && inst.words[0] == id;
+            });
+            REQUIRE(it != module.insts.end());
+            return *it;
+        };
+        // Each operand is a shuffled word seen as two halves; the accumulator stays f32.
+        const auto dots = Instructions(code, OP_FDOT2_MIX_ACC32);
+        CHECK(dots.size() == 16);
+        for (const auto& dot : dots) {
+            const auto result_type = type(dot[0]);
+            CHECK((result_type.opcode == OpTypeFloat && result_type.words[1] == 32));
+            for (const u32 operand : {dot[2], dot[3]}) {
+                const auto* const halves = module.Def(operand);
+                REQUIRE(halves);
+                REQUIRE(halves->opcode == OpBitcast);
+                const auto vector = type(halves->words[0]);
+                REQUIRE(vector.opcode == OpTypeVector);
+                CHECK(vector.words[2] == 2);
+                const auto component = type(vector.words[1]);
+                CHECK((component.opcode == OpTypeFloat && component.words[1] == 16));
+                const auto* const word = module.Def(halves->words[2]);
+                REQUIRE(word);
+                CHECK(word->opcode == Op::GroupNonUniformShuffle);
+            }
+        }
+    }
+    // Without the profile flag, or without the native rounding's fp16 denorm preserve, the FMA
+    // pairs stay.
+    for (const bool flag : {false, true}) {
+        CAPTURE(flag);
+        TensorProgram fixture{1, 16};
+        if (!flag) {
+            native_rounding(fixture.profile);
+        }
+        fixture.profile.software_hmma_dot2 = flag;
+        const auto code = fixture.Emit();
+        CHECK(fmas(Module{code}) == 32);
+        CHECK(Instructions(code, OP_FDOT2_MIX_ACC32).empty());
+        CHECK_FALSE(HasCapability(code, CAPABILITY_DOT2));
+    }
+}

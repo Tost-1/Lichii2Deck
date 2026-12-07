@@ -2430,6 +2430,15 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.shader_quad_control, features.shader_quad_control,
                                        VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
 
+    // VK_VALVE_shader_mixed_float_dot_product
+    // The software HMMA multiplies each pair of halves in one f16 dot product with an f32
+    // accumulator (v_dot2_f32_f16 on AMD). The other formats are not used.
+    extensions.shader_mixed_float_dot_product =
+        features.shader_mixed_float_dot_product.shaderMixedFloatDotProductFloat16AccFloat32;
+    RemoveExtensionFeatureIfUnsuitable(extensions.shader_mixed_float_dot_product,
+                                       features.shader_mixed_float_dot_product,
+                                       VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+
     // VK_KHR_cooperative_matrix
     // Used only for the guest's HMMA.16816.F16, as a subgroup operation of compute shaders whose
     // subgroups are the guest's 32-lane warp. The matrices hold 16-bit floats, so the device needs

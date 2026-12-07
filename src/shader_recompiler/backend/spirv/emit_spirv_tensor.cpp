@@ -21,6 +21,10 @@ constexpr u32 GUEST_WARP_LANES = 32;
 constexpr u32 LayoutRowMajor = 0;
 constexpr u32 LayoutColumnMajor = 1;
 
+// SPV_VALVE_mixed_float_dot_product, which Sirit lacks.
+constexpr auto DotProductFloat16AccFloat32VALVE = static_cast<spv::Capability>(6912);
+constexpr auto OpFDot2MixAcc32VALVE = static_cast<spv::Op>(6916);
+
 // A cooperative matrix needs its whole subgroup: every row of the workgroup fills whole warps and
 // the pipeline is created with full subgroups. Cooperative matrices also need the Vulkan memory
 // model, which has no Coherent decoration, so a program that needs coherent memory keeps the
@@ -527,10 +531,20 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
         if (ctx.native_half_rounding) {
             ctx.AddCapability(spv::Capability::Float16);
         }
+        // Each pair of halves in one f16 dot product with an f32 accumulator instead of two FMAs.
+        // Only under the native rounding's modes, whose fp16 denorm preserve keeps denormal
+        // operands as the unpacked ones are.
+        const bool dot2 = ctx.profile.software_hmma_dot2 && ctx.native_half_rounding;
+        const Id f16x2ty = dot2 ? ctx.TypeVector(f16ty, 2) : Id{};
+        if (dot2) {
+            ctx.AddExtension("SPV_VALVE_mixed_float_dot_product");
+            ctx.AddCapability(DotProductFloat16AccFloat32VALVE);
+        }
         const auto imm = [&](u32 v) { return ctx.Const(v); };
         const auto add = [&](Id a, Id b) { return ctx.OpIAdd(u32ty, a, b); };
         const auto and_ = [&](Id a, u32 b) { return ctx.OpBitwiseAnd(u32ty, a, imm(b)); };
         const auto unpack = [&](Id v) { return ctx.OpUnpackHalf2x16(ctx.F32[2], v); };
+        const auto halves = [&](Id v) { return dot2 ? ctx.OpBitcast(f16x2ty, v) : unpack(v); };
         const auto round_half = [&](Id value) {
             if (ctx.native_half_rounding) {
                 // Without NoContraction, RADV folds the conversion pair away and nothing rounds.
@@ -648,18 +662,25 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
                 const Id b = staged ? Id{} : pick(inputs[4], inputs[5]);
                 std::array<Id, 2> bs;
                 for (u32 col = 0; col < 2; ++col)
-                    bs[col] = unpack(staged ? ctx.OpCompositeExtract(u32ty, columns[col], component)
+                    bs[col] = halves(staged ? ctx.OpCompositeExtract(u32ty, columns[col], component)
                                             : ctx.OpGroupNonUniformShuffle(
                                                   u32ty, imm(3), b,
                                                   add(b_base, imm(component + col * 4))));
                 for (u32 row = 0; row < 2; ++row) {
-                    const Id as = unpack(
+                    const Id as = halves(
                         staged ? ctx.OpCompositeExtract(u32ty, rows[row], component)
                                : ctx.OpGroupNonUniformShuffle(u32ty, imm(3),
                                                               pick(inputs[row], inputs[row + 2]),
                                                               add(a_base, imm(component))));
                     for (u32 col = 0; col < 2; ++col) {
                         Id value = ctx.OpLoad(f32ty, accumulators[row * 2 + col]);
+                        if (dot2) {
+                            // a.x * b.x + a.y * b.y + value after RewriteOpcodes.
+                            value = ctx.OpSelect(f32ty, as, bs[col], value);
+                            ctx.opcode_rewrites.emplace_back(value.value, OpFDot2MixAcc32VALVE);
+                            ctx.OpStore(accumulators[row * 2 + col], value);
+                            continue;
+                        }
                         for (u32 half = 0; half < 2; ++half) {
                             value = ctx.OpFma(f32ty, ctx.OpCompositeExtract(f32ty, as, half),
                                               ctx.OpCompositeExtract(f32ty, bs[col], half), value);

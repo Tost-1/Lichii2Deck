@@ -100,7 +100,9 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE(KHR, ShaderMaximalReconvergence, SHADER_MAXIMAL_RECONVERGENCE,                        \
             shader_maximal_reconvergence)                                                        \
     FEATURE(KHR, WorkgroupMemoryExplicitLayout, WORKGROUP_MEMORY_EXPLICIT_LAYOUT,                  \
-            workgroup_memory_explicit_layout)
+            workgroup_memory_explicit_layout)                                                      \
+    FEATURE(VALVE, ShaderMixedFloatDotProduct, SHADER_MIXED_FLOAT_DOT_PRODUCT,                     \
+            shader_mixed_float_dot_product)
 
 
 // Define miscellaneous extensions which may be used by the implementation here.
@@ -829,6 +831,13 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the device supports VK_KHR_shader_quad_control.
     bool IsKhrShaderQuadControlSupported() const {
         return extensions.shader_quad_control && features.shader_quad_control.shaderQuadControl;
+    }
+
+    /// Returns true if the device has VK_VALVE_shader_mixed_float_dot_product's f16 dot products
+    /// with an f32 accumulator.
+    bool IsValveShaderMixedFloatDotProductSupported() const {
+        return extensions.shader_mixed_float_dot_product &&
+               features.shader_mixed_float_dot_product.shaderMixedFloatDotProductFloat16AccFloat32;
     }
 
     /// Returns true if the device can build tessellation pipelines.

@@ -119,6 +119,12 @@ const size_t VULKAN_CACHE_FLUSH_PIPELINES = []() -> size_t {
     }
     return 128;
 }();
+// EDEN_NX2_TENSOR_DOT2=0: the software HMMA keeps its FMA pairs where the device has f16 dot
+// products.
+const bool TENSOR_DOT2_ALLOWED = [] {
+    const char* const env = std::getenv("EDEN_NX2_TENSOR_DOT2");
+    return env == nullptr || std::string_view{env} != "0";
+}();
 constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS = 30;
 constexpr auto& VULKAN_CACHE_MAGIC_NUMBER = VideoCommon::VulkanDriverPipelineCacheMagic;
 
@@ -786,6 +792,16 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                                   !profile.support_cooperative_hmma_8x8x8;
     if (profile.software_hmma_through_shared_memory) {
         LOG_INFO(Render_Vulkan, "Software guest tensor operations read shared memory");
+    }
+    // Ocarina's output network on the Deck: a quarter less VALU work than with FMA pairs.
+    profile.software_hmma_dot2 = device.IsValveShaderMixedFloatDotProductSupported() &&
+                                 device.IsFloat16Supported() && TENSOR_DOT2_ALLOWED;
+    if (profile.software_hmma_dot2) {
+        LOG_INFO(Render_Vulkan, "Software guest tensor operations multiply in f16 dot products "
+                                "with f32 accumulation");
+    } else if (device.IsValveShaderMixedFloatDotProductSupported() && !TENSOR_DOT2_ALLOWED) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_TENSOR_DOT2=0: software guest tensor operations keep "
+                                "their FMA pairs");
     }
     if (profile.has_broken_mesh_user_sgprs) {
         LOG_INFO(Render_Vulkan, "RADV before 26.2.5: native mesh shaders read the grid size to "
@@ -2149,9 +2165,10 @@ namespace {
 /// rescaling code of the shaders; the loop safety checks and the bloom fix change the SPIR-V; the
 /// debug setting adds a create flag. `persisted`: whether the builds outlive the run, so neither
 /// the marker nor the progress of a run whose builds were dropped is taken by one that keeps them.
-u64 WarmVariant(bool persisted) {
+/// `dot2`: the software HMMA's f16 dot products, which EDEN_NX2_TENSOR_DOT2 turns off.
+u64 WarmVariant(bool persisted, bool dot2) {
     const auto& resolution = Settings::values.resolution_info;
-    const std::array<u64, 8> inputs{
+    const std::array<u64, 9> inputs{
         VideoCommon::ShaderWarm::EmissionStamp(),
         resolution.active ? 1ULL : 0ULL,
         resolution.up_scale,
@@ -2160,6 +2177,7 @@ u64 WarmVariant(bool persisted) {
         Settings::values.fix_bloom_effects.GetValue() ? 1ULL : 0ULL,
         Settings::values.renderer_debug.GetValue() ? 1ULL : 0ULL,
         persisted ? 1ULL : 0ULL,
+        dot2 ? 1ULL : 0ULL,
     };
     return Common::CityHash64(reinterpret_cast<const char*>(inputs.data()), sizeof(inputs));
 }
@@ -2183,7 +2201,7 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     const auto stamp = [&](u64 entries) {
         return ShaderWarm::CurrentWarmStamp(warm_file, entries, device.GetDriverVersion(),
                                             device.GetDeviceID(), CACHE_VERSION,
-                                            WarmVariant(persisted));
+                                            WarmVariant(persisted, profile.software_hmma_dot2));
     };
     // Compute programs of the precache file, unless a matching marker says they were built.
     size_t file_entries = 0;
