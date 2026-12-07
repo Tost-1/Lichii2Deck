@@ -294,7 +294,7 @@ void vka_upload_hook(const tex_t *t, uint32_t lv, uint32_t ly, uint8_t *lin, siz
 int vka_upload_claim(const tex_t *t) __attribute__((weak));   // 1 = the host fills this texture (vka_upload_hook): uploaded from storage even where it would start cleared
 int vka_astc_transcode(const uint8_t *blocks, uint32_t w, uint32_t h, uint32_t depth, uint32_t bw, uint32_t bh, uint8_t *bc3) __attribute__((weak));
 int vka_astc_gpu_on(void);   // the host decodes ASTC on the GPU (Lichii: nvn_direct_device.astc_to_bc; vka_astc_gpu records one level, vka_dev.c)
-int vka_astc_opaque(const void *blocks, size_t n);   // the ASTC blocks decode without alpha (Lichii: nvn_direct_device.astc_opaque; 0 without the host's check)
+int vka_astc_opaque(const void *blocks, size_t n);   // the ASTC blocks decode without alpha (Lichii: nvn_direct_device.astc_opaque; 0 without the host's check; 2: by the exact alpha test)
 int vka_mem_budget(uint64_t *usage, uint64_t *budget);   // the host's device-local memory use and budget (vka_dev.c; 0 = none given)
 // Lichii: memory pressure (vka_dev.c): the share used of the driver's heaps and of the host's budget, read again by vka_mem_pressure_update (the budget clock)
 void vka_mem_pressure_update(uint64_t host_use, uint64_t host_budget);

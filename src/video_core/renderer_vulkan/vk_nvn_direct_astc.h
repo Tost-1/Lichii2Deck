@@ -46,7 +46,8 @@ public:
     static void Flush(void* context, VkCommandBuffer cmdbuf);
 
     /// nvn_direct_device::astc_opaque: ASTC::IsOpaque, as the texture cache's BC1 choice
-    /// (EDEN_NX2_ASTC_BC1=0 keeps every image BC3).
+    /// (EDEN_NX2_ASTC_BC1=0 keeps every image BC3), then the exact alpha test (2;
+    /// EDEN_NX2_NVN_ASTC_EXACT_ALPHA=0: not tried).
     static int IsOpaque(const void* blocks, size_t size);
 
 private:

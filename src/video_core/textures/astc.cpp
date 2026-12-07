@@ -2071,7 +2071,88 @@ static std::array<BlockModeInfo, 2048> MakeBlockModeInfos() {
     return infos;
 }
 
-bool IsOpaque(std::span<const uint8_t> data) {
+// Lichii: whether a block's alpha is 1 in every texel although its partitions use endpoint modes
+// with an alpha channel: both alpha endpoints of every such partition decode to 255, so every
+// weight between them gives 255. Read as DecompressBlock reads the block, up to its endpoints.
+// HDR alpha and blocks DecompressBlock would decode as errors are not opaque here.
+static bool EndpointAlphaOpaque(std::span<const u8> block) {
+    InputBitStream strm(std::span<const u8, 16>{block.data(), 16});
+    const TexelWeightParams params = DecodeBlockInfo(strm);
+    if (params.m_bError || params.m_bVoidExtentLDR || params.m_bVoidExtentHDR ||
+        params.GetNumWeightValues() > 64) {
+        return false;
+    }
+    const u32 partitions = strm.ReadBits<2>() + 1;
+    if (partitions == 4 && params.m_bDualPlane) {
+        return false;
+    }
+    u32 modes[4] = {0, 0, 0, 0};
+    u32 base_cem = 0;
+    if (partitions == 1) {
+        modes[0] = strm.ReadBits<4>();
+    } else {
+        strm.ReadBits<10>();
+        base_cem = strm.ReadBits<6>();
+    }
+    const u32 base_mode = base_cem & 3;
+    const u32 weight_bits = params.GetPackedBitSize();
+    if (weight_bits < 24 || weight_bits > 96) {
+        return false;
+    }
+    const u32 extra_bits = base_mode == 0 ? 0 : partitions == 2 ? 2 : partitions == 3 ? 5 : 8;
+    s32 remaining = 128 - static_cast<s32>(weight_bits) - static_cast<s32>(strm.GetBitsRead()) -
+                    static_cast<s32>(extra_bits) - (params.m_bDualPlane ? 2 : 0);
+    if (remaining <= 0) {
+        return false;
+    }
+    const u32 color_bits = static_cast<u32>(remaining);
+    u8 color_data[16]{};
+    OutputBitStream color_stream(color_data, 16 * 8, 0);
+    while (remaining > 0) {
+        const u32 nb = (std::min)(remaining, 8);
+        color_stream.WriteBits(strm.ReadBits(nb), nb);
+        remaining -= 8;
+    }
+    strm.ReadBits(params.m_bDualPlane ? 2 : 0);
+    if (base_mode) {
+        u32 cem = ((strm.ReadBits(extra_bits) << 6) | base_cem) >> 2;
+        const u32 classes = cem;
+        cem >>= partitions;
+        for (u32 i = 0; i < partitions; ++i) {
+            modes[i] = ((base_mode - (((classes >> i) & 1) != 0 ? 0 : 1)) << 2) | ((cem >> (2 * i)) & 3);
+        }
+    } else if (partitions > 1) {
+        for (u32 i = 0; i < partitions; ++i) {
+            modes[i] = base_cem >> 2;
+        }
+    }
+    // More than 18 values, or too few bits for the smallest range (0-5): an error block.
+    u32 values = 0;
+    for (u32 i = 0; i < partitions; ++i) {
+        values += ((modes[i] >> 2) + 1) << 1;
+    }
+    if (values > 18 || ASTC_ENCODINGS_VALUES[5].GetBitLength(values) > color_bits) {
+        return false;
+    }
+    u32 color_values[32];
+    DecodeColorValues(color_values, color_data, modes, partitions, color_bits);
+    const u32* next = color_values;
+    for (u32 i = 0; i < partitions; ++i) {
+        if (modes[i] == 14 || modes[i] == 15) {
+            return false;
+        }
+        Pixel e0, e1;
+        ComputeEndpoints(e0, e1, next, modes[i]);
+        const bool alpha_mode = modes[i] == 4 || modes[i] == 5 || modes[i] == 10 || modes[i] == 12 ||
+                                modes[i] == 13;
+        if (alpha_mode && (e0.A() != 255 || e1.A() != 255)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsOpaque(std::span<const uint8_t> data, bool exact) {
     // Endpoint modes with an alpha channel: LDR luminance+alpha (4, 5), RGB scale + two alpha
     // (10), LDR RGBA (12, 13) and HDR RGBA (14, 15).
     constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13) |
@@ -2103,7 +2184,8 @@ bool IsOpaque(std::span<const uint8_t> data) {
             continue;
         }
         if (partitions == 1) {
-            if ((AlphaModes >> ((low >> 13) & 0xF)) & 1) {
+            if (((AlphaModes >> ((low >> 13) & 0xF)) & 1) &&
+                (!exact || !EndpointAlphaOpaque(block))) {
                 return false;
             }
             continue;
@@ -2112,7 +2194,7 @@ bool IsOpaque(std::span<const uint8_t> data) {
         const u32 base_cem = (low >> 23) & 0x3F;
         const u32 base_mode = base_cem & 3;
         if (base_mode == 0) {
-            if ((AlphaModes >> (base_cem >> 2)) & 1) {
+            if (((AlphaModes >> (base_cem >> 2)) & 1) && (!exact || !EndpointAlphaOpaque(block))) {
                 return false;
             }
             continue;
@@ -2132,12 +2214,14 @@ bool IsOpaque(std::span<const uint8_t> data) {
         u32 cem = ((extra << 6) | base_cem) >> 2;
         const u32 classes = cem;
         cem >>= partitions;
+        bool alpha = false;
         for (u32 i = 0; i < partitions; ++i) {
             const u32 mode = ((base_mode - (((classes >> i) & 1) != 0 ? 0 : 1)) << 2) |
                              ((cem >> (2 * i)) & 3);
-            if ((AlphaModes >> mode) & 1) {
-                return false;
-            }
+            alpha |= ((AlphaModes >> mode) & 1) != 0;
+        }
+        if (alpha && (!exact || !EndpointAlphaOpaque(block))) {
+            return false;
         }
     }
     return true;

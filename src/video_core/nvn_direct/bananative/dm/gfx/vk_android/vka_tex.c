@@ -1478,6 +1478,7 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
 typedef struct { uintptr_t a; uint8_t bpb; } acopy_ent;
 static acopy_ent *g_acopy; static size_t g_acopycap, g_acopyn;   // storage of ASTC textures seen in a texture copy, and the block size it settled on (open addressing; under g_tmu)
 static uint64_t g_bc1_n[6];   // ASTC images made BC1; kept BC3: alpha or unscanned; by their copy group; made again for a copy; sparse made BC1; sources with alpha made BC1
+static uint64_t g_bc1x_n, g_bc1x_b, g_bc1x_ns;   // Lichii: ASTC images made BC1 by the exact alpha test (vka_astc_opaque 2), their bytes; the opaque scans' time
 static uint64_t g_bc3_why[5];   // Lichii: kept BC3 because the storage has alpha blocks, is over 64 MiB, has no pool, has pages the guest did not map, holds only zeros (the memory line)
 static acopy_ent *acopy_get(uintptr_t a) {
     if (!g_acopycap || !a) return NULL;
@@ -1498,21 +1499,23 @@ static void bc1_fmt(vka_fmt *f) { f->vk = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; f->vie
 static int astc_storage_opaque(const vka_img *im) {   // its storage, scanned as astc_bc1 does (0: alpha, or not scanned)
     return im->mem && im->L.size && im->L.size <= 64u << 20 && !im->vpool && !dm_guest_unmapped((uintptr_t)im->mem, im->L.size) && vka_astc_opaque(im->mem, (size_t)im->L.size);
 }
-static void astc_bc1(const tex_t *t, vka_fmt *f) {   // caller holds g_tmu
-    if (!f->astc_bw || !vka_astc_gpu_on() || !t->mem) return;
+static int astc_bc1(const tex_t *t, vka_fmt *f) {   // caller holds g_tmu; 1: made BC1 by the exact alpha test
+    if (!f->astc_bw || !vka_astc_gpu_on() || !t->mem) return 0;
     for (int i = memidx_first((uintptr_t)t->mem); i < g_nidx && g_idx[i].lo == (uintptr_t)t->mem; i++) {
         const vka_img *o = g_idx[i].im; if (!o->f.astc_bw || img_pool_dead(g_idx[i].im)) continue;
         if (o->f.bpb == 8) bc1_fmt(f);
-        return;
+        return 0;
     }
     const acopy_ent *e = acopy_get((uintptr_t)t->mem);
-    if (e) { g_bc1_n[2]++; if (e->bpb == 8) bc1_fmt(f); return; }
+    if (e) { g_bc1_n[2]++; if (e->bpb == 8) bc1_fmt(f); return 0; }
     int sp = 0;
-    if (t->pool && nvn_pool_live(t->pool, NULL, &sp) && sp) { g_bc1_n[4]++; bc1_fmt(f); return; }
-    const int why = !t->L.size || t->L.size > 64u << 20 ? 1 : !t->pool ? 2 : dm_guest_unmapped((uintptr_t)t->mem, t->L.size) ? 3 : !mem_any(t->mem, t->L.size) ? 4
-                  : !vka_astc_opaque(t->mem, (size_t)t->L.size) ? 0 : -1;
-    if (why >= 0) { g_bc1_n[1]++; g_bc3_why[why]++; return; }
+    if (t->pool && nvn_pool_live(t->pool, NULL, &sp) && sp) { g_bc1_n[4]++; bc1_fmt(f); return 0; }
+    int op = 0;
+    const int why = !t->L.size || t->L.size > 64u << 20 ? 1 : !t->pool ? 2 : dm_guest_unmapped((uintptr_t)t->mem, t->L.size) ? 3 : !mem_any(t->mem, t->L.size) ? 4 : -1;
+    if (why < 0) { const uint64_t s0 = now_ns(); op = vka_astc_opaque(t->mem, (size_t)t->L.size); g_bc1x_ns += now_ns() - s0; }
+    if (why >= 0 || !op) { g_bc1_n[1]++; g_bc3_why[why >= 0 ? why : 0]++; return 0; }
     g_bc1_n[0]++; bc1_fmt(f);
+    return op == 2;
 }
 static int astc_reformat(vka_img *im, uint8_t bpb, VkCommandBuffer cb);
 // A texture copy between ASTC textures (vka_exec.c copy_t2t): the two take one block size, kept for their storage from now on. 1: they do
@@ -1700,7 +1703,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             return NULL;
         }
         ff = vka_fph_begin();   // (Lichii: the replay thread's faults while it makes the texture: the slow-frame line)
-        { const uint64_t s0 = now_ns(); astc_bc1(t, &f); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); }
+        int bc1x; { const uint64_t s0 = now_ns(); bc1x = astc_bc1(t, &f); VKA_SC_ADD(VS_SCAN_NS, now_ns() - s0); }
         // (not an image whose pool was finalized: a new pool over the same memory has new content. Shared with a texture of another live pool, the image follows the newest one's)
         for (int i = t->mem ? memidx_first((uintptr_t)t->mem) : g_nidx; i < g_nidx && g_idx[i].lo == (uintptr_t)t->mem && !im; i++) { vka_img *o = g_idx[i].im;
             if (!same_shape(o, t, &f, 1) || img_pool_dead(o) || (o->base && sparse_gpu(t, &f))) continue;   // (drawn into at level 0)
@@ -1719,6 +1722,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                 return NULL;
             }
             if (im && tb && im->base) { const int bc = !f.astc_bw; g_trim_n[bc]++; g_trim_b[bc] += im->bytes; }
+            if (im && bc1x && im->f.bpb == 8) { g_bc1x_n++; g_bc1x_b += im->bytes; }
             if (im && g_ev_gone[t->serial % 4096] == t->serial) { g_ev_gone[t->serial % 4096] = 0; g_ev_remade_n++; g_ev_remade_b += im->bytes; } }
         if (im && !im->inited) {
             im->vmin = view_vmin(im, vmin);
@@ -2197,10 +2201,12 @@ void vka_tex_budget(void) {
         const uint64_t sbh = g_sb_held; const int tlh = g_tl_held;
         uint64_t tw[6]; memcpy(tw, g_trim_why[0], sizeof tw); const uint64_t rn0 = g_rel_n[0], rn1 = g_rel_n[1], rb = g_rel_b;
         char lg[1024]; lg_line(lg, sizeof lg);
-        char bt[384]; { const uint64_t *b = g_trim_why[1];   // (Lichii: the game's own BC textures, trim_base)
+        char bt[512]; { const uint64_t *b = g_trim_why[1];   // (Lichii: the game's own BC textures, trim_base)
             snprintf(bt, sizeof bt, "BC textures without their finest level %llu (%.0f MiB as made, about three times that saved), kept it: content not from storage %llu, one level %llu, "
                      "multisampled / no pool / sparse %llu, target %llu, flags %llu, under the size %llu", (unsigned long long)g_trim_n[1], g_trim_b[1] / 1048576.0, (unsigned long long)b[0],
-                     (unsigned long long)b[1], (unsigned long long)b[2], (unsigned long long)b[3], (unsigned long long)b[4], (unsigned long long)b[5]); }
+                     (unsigned long long)b[1], (unsigned long long)b[2], (unsigned long long)b[3], (unsigned long long)b[4], (unsigned long long)b[5]);
+          const size_t l = strlen(bt);   // (Lichii: BC1 by the exact alpha test; as BC3 they would take twice their bytes)
+          snprintf(bt + l, sizeof bt - l, "; ASTC made BC1 by the exact alpha test %llu (%.0f MiB as made, as much saved), opaque scans %.0f ms", (unsigned long long)g_bc1x_n, g_bc1x_b / 1048576.0, g_bc1x_ns / 1e6); }
         pthread_mutex_unlock(&g_tmu);
         pthread_mutex_lock(&g_pfmu); const uint64_t pfn = g_pf_n; pthread_mutex_unlock(&g_pfmu);
         VLOG("%s%s; %s; images let go of under pressure %llu (%.0f MiB), made again %llu (%.0f MiB); ASTC images without their finest level %llu (%.0f MiB as made), kept it: content not "

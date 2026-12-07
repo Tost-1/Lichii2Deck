@@ -189,7 +189,8 @@ typedef struct nvn_direct_device {
     void (*astc_flush)(void* context, VkCommandBuffer cmdbuf);
     void* astc_context;
     /// Whether ASTC blocks decode without alpha (Lichii's ASTC::IsOpaque): the image of such a
-    /// texture may be BC1 instead of BC3, half the memory. NULL: always BC3.
+    /// texture may be BC1 instead of BC3, half the memory. 2: by the exact alpha test (alpha
+    /// endpoint modes whose alpha endpoints are all 255). NULL: always BC3.
     int (*astc_opaque)(const void* blocks, size_t size);
     /// The process's device-local memory use and the budget it should stay within (Lichii's
     /// Device::GetDeviceMemoryUsage / GetDeviceMemoryBudget, EDEN_NX2_VRAM_LIMIT_MIB included):
