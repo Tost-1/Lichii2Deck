@@ -968,14 +968,14 @@ void PresentManager::LogDisplayCadence(const std::optional<VideoCore::DisplayCad
     LOG_INFO(Render_Vulkan,
              "NVN direct: frames on the display (10 s): {} shown; intervals of 1 vblank {}, 2 {}, "
              "3 {}, 4 {}, 5 or more {}, before the refresh was known {}; queued behind another {}; "
-             "refresh {:.2f} Hz ({}), a frame queued less than {:.1f} ms before a vblank misses it, "
-             "frames {:.1f} ms from the middle of their vblank's window on average, {:+.1f} ms of "
-             "phase corrections",
+             "refresh {:.2f} Hz ({}; {} shorter periods refused, never seen whole), a frame queued "
+             "less than {:.1f} ms before a vblank misses it, frames {:.1f} ms from the middle of "
+             "their vblank's window on average, {:+.1f} ms of phase corrections",
              w->shown, w->vblanks[0], w->vblanks[1], w->vblanks[2], w->vblanks[3], w->vblanks[4],
              w->unbinned, w->queued, w->period_ms > 0 ? 1000.0 / w->period_ms : 0.0,
              forced != nullptr && *forced != '\0' ? "EDEN_NX2_NVN_DISPLAY_HZ"
                                                   : "learned from present waits",
-             w->latch_ms, w->error_ms, w->correction_ms);
+             w->refused, w->latch_ms, w->error_ms, w->correction_ms);
 }
 
 void PresentManager::PresentWaitThread(std::stop_token token) {

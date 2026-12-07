@@ -122,3 +122,24 @@ TEST_CASE("Direct NVN phase corrections move frames to the middle of their windo
     const auto window = estimator.Take();
     REQUIRE(window.vblanks[2] >= 95);
 }
+
+TEST_CASE("Direct NVN keeps the display's period when present waits end half a vblank off",
+          "[video_core][display_cadence]") {
+    // Under gamescope runs of present waits end half a period late: intervals of n and a half
+    // vblanks, whose remainder past whole periods is half a period (180 Hz on a 90 Hz display).
+    const auto learn = [](double limit_hz) {
+        Estimator estimator;
+        estimator.LimitRate(limit_hz);
+        Display display;
+        const double gaps[] = {33.3, 25.0, 41.0, 33.3, 30.0, 36.0, 24.0, 42.0};
+        double queued = 1000.0;
+        for (int i = 0; i < 2000; ++i) {
+            queued += gaps[i % 8];
+            const double late = (i / 13) % 2 ? PeriodMs / 2 : 0.0;
+            (void)estimator.Note(At(queued), At(display.Show(queued) + late));
+        }
+        return estimator.PeriodNs() / 1e6;
+    };
+    REQUIRE(std::abs(learn(0.0) - PeriodMs / 2) < 0.05);
+    REQUIRE(std::abs(learn(125.0) - PeriodMs) < 0.05);
+}

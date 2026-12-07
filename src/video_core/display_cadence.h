@@ -32,6 +32,7 @@ struct Window {
     double latch_ms{};        ///< a frame queued less than this before a vblank (modulo the period) misses it
     double error_ms{};        ///< mean distance of the frames from the middle of their window
     double correction_ms{};   ///< the phase corrections handed out, in all
+    std::uint64_t refused{};  ///< shorter periods not taken (over the rate limit, never seen whole)
 };
 
 /// The estimator behind Note: pure, so it can be tested with made-up times.
@@ -50,6 +51,15 @@ public:
         if (forced > 0) {
             period = forced;
         }
+    }
+
+    /// Rates above `hz` are taken only when intervals of about one such period are seen as they
+    /// are (EDEN_NX2_NVN_DISPLAY_MAX_HZ); 0 takes any. Under gamescope present waits sometimes end
+    /// half a vblank off the grid, so a 90 Hz display shows intervals of 1.5 vblanks, and what they
+    /// leave past whole periods once made the estimator learn 180 Hz. A FIFO display never shows
+    /// two frames less than a period apart, so a real period is also seen whole.
+    void LimitRate(double hz) {
+        min_learned = hz > 0 ? 1e9 / hz : 0.0;
     }
 
     /// A present queued at `queued` whose wait ended at `shown`. Returns the phase correction for
@@ -142,11 +152,13 @@ private:
     /// The period: the shortest interval the others are whole multiples of. A shorter interval
     /// seen four times, or what is left of an interval past whole periods, replaces it.
     void LearnPeriod(double d) {
+        recent[recent_pos++ % recent.size()] = d;
+        recent_n = std::min(recent_n + 1, recent.size());
         if (forced > 0 || d < MinPeriod * 0.8) {
             return;
         }
         if (period <= 0) {
-            if (d <= MaxPeriod) {
+            if (d <= MaxPeriod && Plausible(d)) {
                 period = d;
             }
             return;
@@ -164,13 +176,32 @@ private:
         if (std::abs(r - candidate) < 0.1 * r) {
             candidate += (r - candidate) / 4;
             if (++candidate_hits >= 4) {
-                period = candidate;
+                if (Plausible(candidate)) {
+                    period = candidate;
+                }
                 candidate_hits = 0;
             }
         } else {
             candidate = r;
             candidate_hits = 1;
         }
+    }
+
+    /// A period shorter than the limit's: only when at least an eighth of the recent intervals
+    /// were about one such period long.
+    bool Plausible(double p) {
+        if (min_learned <= 0 || p >= min_learned) {
+            return true;
+        }
+        std::size_t whole = 0;
+        for (std::size_t i = 0; i < recent_n; ++i) {
+            whole += recent[i] < 1.5 * p;
+        }
+        if (recent_n >= 16 && whole * 8 >= recent_n) {
+            return true;
+        }
+        ++window.refused;
+        return false;
     }
 
     void Bin(double d) {
@@ -183,6 +214,10 @@ private:
     }
 
     double forced{};
+    double min_learned{};
+    std::array<double, 64> recent{};
+    std::size_t recent_n{};
+    std::size_t recent_pos{};
     double period{};
     double candidate{};
     int candidate_hits{};
