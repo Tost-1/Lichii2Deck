@@ -620,6 +620,15 @@ void PresentManager::DiscardFrame(Frame* frame) {
 }
 
 void PresentManager::CopyToSwapchain(Frame* frame) {
+    if (frame->replay_image) {
+        // Lichii: how evenly Direct NVN's frames reach the swapchain, at the frame rate limit's
+        // cadence (core/nvn_hook.cpp PaceDirectStart evens the starts of the game's frames)
+        const u32 hz = (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
+        if (auto line = replay_present_intervals.Note(std::chrono::steady_clock::now(),
+                                                      std::chrono::nanoseconds{1'000'000'000LL / hz})) {
+            LOG_INFO(Render_Vulkan, "NVN direct: frames presented to the swapchain (10 s): {}", *line);
+        }
+    }
 #ifdef EGLANTINE_STREAMLINE
     SCOPE_EXIT {
         if (frame->frame_gen) {

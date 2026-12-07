@@ -41,6 +41,7 @@
 #include "core/hle/service/nx2_native_image_lookup.h"
 #include "core/hle/service/nx2_present.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/present_intervals.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
 #ifdef LICHII_NVN_DIRECT
@@ -99,6 +100,13 @@ struct State {
     std::atomic<u64> halted_calls{};
     std::optional<Service::Nx2PresentBookkeeping> present;
     u64 presents{};
+    /// PaceDirectStart: the deadlines an unlocked game's presents are held to, the intervals
+    /// between its presents and the holds, for its 10 s line
+    Service::Nx2PresentPacer start_pacer;
+    VideoCore::PresentIntervals present_intervals;
+    u64 start_holds{};
+    u64 start_resets{};
+    std::chrono::nanoseconds start_held{};
 
     Kernel::KProcess* process{};
     /// Lichii's guest memory (its memfd and backing views, for the replay's pool imports)
@@ -922,6 +930,50 @@ void LogStubCensus(State& state, u64 present) {
 /// the present's bookkeeping is nx2:vi2's (Service::Nx2PresentBookkeeping): counts, capture,
 /// speed limiter, perf stats, pacing to the vblank, and as nx2:vi2's Composite the display
 /// HDR-change check.
+// Lichii: Ocarina of Time's FPS Unlock does not wait for the nx2:vi2 vsync event, and a direct
+// present is not paced while that event's rate is not 60 Hz (Nx2PresentBookkeeping::PresentInterval:
+// the event paces a locked game). Under a 30 Hz frame rate limit it ran free, 33 fps outdoors, its
+// frames as uneven as its CPU and GPU time. An unlocked game's present is held to the event's
+// interval from the previous deadline once its frame was handed to the presenter: the hold delays
+// the start of its next frame, never a frame that is ready, so frames start on an even cadence.
+// EDEN_NX2_NVN_PACE=0: not held, as before. Every 10 s: the intervals between its presents.
+void PaceDirectStart(Core::System& system, State& state, Service::Nx2PresentBookkeeping& present,
+                     bool paced) {
+    const auto now = std::chrono::steady_clock::now();
+    const u32 hz = Service::Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
+    const std::chrono::nanoseconds interval{1'000'000'000LL / hz};
+    const char* const pace_env = std::getenv("EDEN_NX2_NVN_PACE");
+    const bool on = pace_env == nullptr || std::atoi(pace_env) != 0;
+    const Kernel::KProcess* const process = system.ApplicationProcess();
+    const bool unlocked = process != nullptr && process->IsFrameRateUnlocked();
+    if (auto line = state.present_intervals.Note(now, interval)) {
+        LOG_INFO(Core,
+                 "NVN direct: game presents (10 s): {}; held for the {} Hz frame rate limit {} "
+                 "times, {:.1f} ms on average, {} restarts of the cadence ({}{})",
+                 *line, hz, state.start_holds,
+                 state.start_holds
+                     ? std::chrono::duration<double, std::milli>(state.start_held).count() /
+                           static_cast<double>(state.start_holds)
+                     : 0.0,
+                 state.start_resets, on ? "EDEN_NX2_NVN_PACE on" : "EDEN_NX2_NVN_PACE=0",
+                 paced ? ", paced by the speed or FPS limit" : unlocked ? "" : ", frame rate locked");
+        state.start_holds = state.start_resets = 0;
+        state.start_held = {};
+    }
+    if (!on || paced || !unlocked) {
+        state.start_pacer = {};
+        return;
+    }
+    const auto step = state.start_pacer.Advance(now, interval);
+    state.start_resets += step.reset;
+    if (now < step.deadline) {
+        const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(step.deadline - now);
+        ++state.start_holds;
+        state.start_held += wait;
+        present.SleepFor(wait);
+    }
+}
+
 void PresentDirect(Core::System& system, State& state) {
     Service::Nx2NotifyHdrChange(system.Kernel());
     if (!state.present) {
@@ -988,7 +1040,10 @@ void PresentDirect(Core::System& system, State& state) {
         system.GPU().RequestComposite(std::move(layers), {});
     }
     present.Finish(own);
-    present.PaceToVblank((frame.interval << 16) | 60, system.ApplicationProcess(), own, nullptr);
+    const auto pacing =
+        present.PresentInterval((frame.interval << 16) | 60, system.ApplicationProcess(), own, nullptr);
+    present.PaceToVblank(pacing);
+    PaceDirectStart(system, state, present, pacing.has_value());
     {
         // Shown once paced to its vblank, as nx2:vi2's present records its timestamp recorder.
         std::scoped_lock lock{state.frames_mutex};

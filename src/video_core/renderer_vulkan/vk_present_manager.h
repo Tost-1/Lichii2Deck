@@ -13,6 +13,7 @@
 
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
+#include "video_core/present_intervals.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -191,6 +192,8 @@ private:
     const bool present_wait;
     u64 last_present_id{}; ///< Ids are given only to presents the display paces (HostVsync)
     bool accepted_replay_image{};
+    /// Direct NVN: the intervals between the replay's frames presented to the swapchain (10 s line)
+    VideoCore::PresentIntervals replay_present_intervals;
     std::atomic<u64> completed_present_id{}; ///< Newest present waited for, shown or not
     /// Newest present that reached the display, or whose swapchain is gone
     std::atomic<u64> shown_present_id{};

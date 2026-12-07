@@ -169,6 +169,7 @@ add_library(video_core STATIC
     nx2_drain_check.h
     pending_maps.h
     present.h
+    present_intervals.h
     pte_kind.h
     query_cache/bank_base.h
     query_cache/query_base.h
