@@ -171,6 +171,7 @@ static uint64_t *g_cpuw; static size_t g_cpuwcap, g_cpuwn;   // serials the CPU 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_img_bytes;
 static uint64_t g_rt_gone[4096], g_rt_gone_tick[4096], g_rt_gone_idle[4096]; static char g_rt_gone_why[4096][160];   // serials superseded_targets let go of (FRITCHII_RT_REMADE_LOG), hashed
+static uint64_t g_rt_partial;   // Lichii (under g_tmu): superseded checks that found newer targets over part of a target's storage, under EDEN_NX2_NVN_RT_COVER_PCT (the memory line)
 static uint64_t g_rt_park[4096];   // Lichii: serials of superseded targets let go of past EDEN_NX2_NVN_RT_KEEP_MB, hashed: their texture IDs get the null view (park_hit)
 static uint64_t g_tick_frame[1024];   // Fritchii: the frame (vka_draw.c drawn_again's) at each budget tick / 4; a slot written again holds a later frame
 static uint64_t g_tick;   // the VRAM budget's clock (vka_tex_budget): one tick a submission
@@ -2083,13 +2084,13 @@ static size_t lg_line(char *o, size_t n) {   // caller holds g_tmu; the tallies 
         for (int i = 0, f = 0; i < IC_N && k < n; i++) if (g_lg.cb[i]) k += (size_t)snprintf(o + k, n - k, "%s%s %.0f MiB", f++ ? ", " : "", g_ic_name[i], g_lg.cb[i] / 1048576.0);
         if (k < n) k += (size_t)snprintf(o + k, n - k, "; by format: "); if (k < n) k += ft_line(o + k, n - k, g_lg.f, g_lg.nf, 4); if (k < n) k += (size_t)snprintf(o + k, n - k, "]"); }
     if (k < n) k += (size_t)snprintf(o + k, n - k, "; superseded targets made again %llu (%.0f MiB; %llu for pool-reading shaders), sampled again %llu (before a draw %llu), kept as a texture ID names them "
-                                     "%llu now (%.0f MiB), %llu new (%.0f MiB); idle and past EDEN_NX2_NVN_RT_KEEP_MB %d let go of %llu (%.0f MiB), their IDs given the null view %llu times, made again by another use %llu%s",
+                                     "%llu now (%.0f MiB), %llu new (%.0f MiB); idle and past EDEN_NX2_NVN_RT_KEEP_MB %d let go of %llu (%.0f MiB), their IDs given the null view %llu times, made again by another use %llu; newer targets over less than EDEN_NX2_NVN_RT_COVER_PCT of one, kept %llu times%s",
                                      (unsigned long long)g_rt_back_n, g_rt_back_b / 1048576.0, (unsigned long long)g_rt_back_pool, (unsigned long long)g_rt_sampled, (unsigned long long)g_rt_nodraw,
                                      (unsigned long long)g_rt_kept_now_n, g_rt_kept_now_b / 1048576.0, (unsigned long long)g_rt_named_n, g_rt_named_b / 1048576.0, VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256),
-                                     (unsigned long long)g_rt_over_n, g_rt_over_b / 1048576.0, (unsigned long long)g_rt_park_null, (unsigned long long)g_rt_unpark, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
+                                     (unsigned long long)g_rt_over_n, g_rt_over_b / 1048576.0, (unsigned long long)g_rt_park_null, (unsigned long long)g_rt_unpark, (unsigned long long)g_rt_partial, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
     if (VKA_ENV("EDEN_NX2_NVN_STALE_LOG", 0) && k < n) k += (size_t)snprintf(o + k, n - k, "; stale samples: texture IDs over another image of their storage drawn since %llu, superseded targets %llu",
                                                                               (unsigned long long)g_stale_n[0], (unsigned long long)g_stale_n[1]);
-    memset(&g_lg, 0, sizeof g_lg); g_rt_back_n = g_rt_back_b = g_rt_back_pool = g_rt_sampled = g_rt_nodraw = g_rt_named_n = g_rt_named_b = g_rt_over_n = g_rt_over_b = g_rt_park_null = g_rt_unpark = 0;
+    memset(&g_lg, 0, sizeof g_lg); g_rt_back_n = g_rt_back_b = g_rt_back_pool = g_rt_sampled = g_rt_nodraw = g_rt_named_n = g_rt_named_b = g_rt_over_n = g_rt_over_b = g_rt_park_null = g_rt_unpark = g_rt_partial = 0;
     g_stale_n[0] = g_stale_n[1] = 0;
     return k;
 }
@@ -2112,15 +2113,28 @@ static void superseded_targets(int tight) {
     vka_img **t = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *t), **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nt = 0, nc = 0;
     for (int i = 0; t && i < g_nlive; i++) if (rt_target(g_live[i])) t[nt++] = g_live[i];
     if (t) qsort(t, (size_t)nt, sizeof *t, rt_lo_cmp);
-    for (int i = 0; t && c && i < nt; i++) { vka_img *a = t[i];
+    // Lichii: superseded only when the newer targets drawn after its last use cover EDEN_NX2_NVN_RT_COVER_PCT (default 50) % of its storage: one overlap of any size
+    // did it, so a small new target in the tail of a long-lived one's storage (past what it draws) superseded the long-lived one, and pool reads, which do not move
+    // its used tick, kept it in use. 0: any overlap, as before. pm: the furthest end of the targets up to each (the back scan stops where none reaches further)
+    const int cover_pct = VKA_ENV("EDEN_NX2_NVN_RT_COVER_PCT", 50);
+    uintptr_t *pm = malloc((size_t)(nt ? nt : 1) * sizeof *pm);
+    for (int i = 0; pm && i < nt; i++) { const uintptr_t h = rt_hi(t[i]); pm[i] = i && pm[i - 1] > h ? pm[i - 1] : h; }
+    for (int i = 0; t && c && pm && i < nt; i++) { vka_img *a = t[i];
         if (a->holds || a->wb_pending || a->m.z || a->vpool || a->rs || a->pdead || a->used + idle_ticks >= g_tick) continue;
         // a target drawn over its storage in a frame after its last use: those starting before it reach it (back scan), or start inside it (forward scan)
         const uint64_t af = g_tick_frame[(a->used / 4) % 1024] + 1; int newer = 0;   // (+1: the slot may be a frame before its use)
         // (one at its very address is another texture of the same storage; an older one is a long-lived target the game packs smaller ones into the parts it does not
         // draw (Ocarina of Time's 2560x1440 colour target): neither is a newer target)
-        const vka_img *nb = NULL;
-        for (int j = i - 1; j >= 0 && !newer; j--) { const vka_img *b = t[j]; if (rt_hi(b) > (uintptr_t)a->mem && b->mem != a->mem && b->serial > a->serial && b->drawn[0] > af) { newer = 1; nb = b; } }
-        for (int j = i + 1; j < nt && !newer && (uintptr_t)t[j]->mem < rt_hi(a); j++) if (t[j]->mem != a->mem && t[j]->serial > a->serial && t[j]->drawn[0] > af) { newer = 1; nb = t[j]; }
+        const vka_img *nb = NULL; const uintptr_t alo = (uintptr_t)a->mem, ahi = rt_hi(a); uintptr_t cur = alo; uint64_t cov = 0;
+        for (int j = i - 1; j >= 0 && pm[j] > alo; j--) { const vka_img *b = t[j];
+            if (rt_hi(b) > alo && b->mem != a->mem && b->serial > a->serial && b->drawn[0] > af) { if (!nb) nb = b; const uintptr_t e = rt_hi(b) < ahi ? rt_hi(b) : ahi; if (e > cur) cur = e; } }
+        cov = cur - alo;
+        for (int j = i + 1; j < nt && (uintptr_t)t[j]->mem < ahi; j++) { const vka_img *b = t[j];
+            if (b->mem != a->mem && b->serial > a->serial && b->drawn[0] > af) { if (!nb) nb = b;   // (ascending starts: the union of what they cover)
+                const uintptr_t lo = (uintptr_t)b->mem > cur ? (uintptr_t)b->mem : cur, e = rt_hi(b) < ahi ? rt_hi(b) : ahi; if (e > lo) { cov += e - lo; cur = e; } } }
+        a->rt_cover = (uint8_t)(ahi > alo ? cov * 100 / (ahi - alo) : 0);
+        newer = nb && (cover_pct <= 0 || cov * 100 >= (uint64_t)(ahi - alo) * (uint64_t)cover_pct);
+        if (!newer && nb) g_rt_partial++;
         if (newer) { c[nc++] = a;
             snprintf(g_rt_gone_why[a->serial % 4096], 160, "over serial %llu %ux%u fmt %#x at %+lld (L %#llx vs %#llx), its draw frame %llu > %llu", (unsigned long long)nb->serial, nb->w, nb->h, nb->d.format,
                      (long long)((intptr_t)nb->mem - (intptr_t)a->mem), (unsigned long long)nb->L.size, (unsigned long long)a->L.size, (unsigned long long)nb->drawn[0], (unsigned long long)af); } }
@@ -2142,8 +2156,11 @@ static void superseded_targets(int tight) {
         const uint64_t keep = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256) << 20, pidle = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_PARK_IDLE", 2400); uint64_t kb = 0;
         if (keep && nn) qsort(nm, (size_t)nn, sizeof *nm, used_desc_cmp);
         g_rt_kept_now_n = g_rt_kept_now_b = 0;
+        const int park_pct = VKA_ENV("EDEN_NX2_NVN_RT_PARK_COVER_PCT", 90);
         for (int k = 0; k < nn; k++) { vka_img *a = nm[k];
-            const int old = a->used + pidle < g_tick;
+            // (Lichii: parked only when newer targets cover nearly all of its storage, EDEN_NX2_NVN_RT_PARK_COVER_PCT, default 90: on the console a shader reading it
+            // reads those targets' bits there. A pool read does not move its used tick, so idle here is not proof that no shader samples it)
+            const int old = a->used + pidle < g_tick && a->rt_cover >= park_pct;
             if (keep && old && kb + a->bytes > keep) { a->rt_park = 1; c[nc++] = a; g_rt_over_n++; g_rt_over_b += a->bytes; continue; }
             if (old) kb += a->bytes;
             g_rt_kept_now_n++; g_rt_kept_now_b += a->bytes;
@@ -2160,7 +2177,7 @@ static void superseded_targets(int tight) {
                 g_rt_gone[s % 4096] = s; g_rt_gone_tick[s % 4096] = g_tick; g_rt_gone_idle[s % 4096] = g_tick - im->used; if (park && im->rt_park) g_rt_park[s % 4096] = s;
                 map_del(s); refs--; unref_locked(im); } }
     }
-    free(t); free(c);
+    free(t); free(c); free(pm);
     pthread_mutex_unlock(&g_tmu);
     total_n += (uint64_t)nc; total_bytes += freed;
     static _Atomic int nlog; if (nc && atomic_fetch_add(&nlog, 1) < 16)

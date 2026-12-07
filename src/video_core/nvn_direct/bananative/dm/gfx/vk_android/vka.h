@@ -369,6 +369,7 @@ typedef struct vka_img {
     uint8_t remade;          // Fritchii: made again after superseded_targets let its serial go (FRITCHII_RT_REMADE_LOG)
     uint8_t evmark;          // Lichii: the budget's pass over registered texture IDs (vka_tex.c named_mark), 0 outside it
     uint8_t rt_kept, rt_park; // Lichii: a superseded target kept because a texture ID names it (counted once), and one let go of past EDEN_NX2_NVN_RT_KEEP_MB (vka_tex.c superseded_targets)
+    uint8_t rt_cover;         // Lichii: the share of its storage (%) newer targets drawn after its last use cover, at the last superseded check
     uint64_t drawn[2];       // Lichii: the last two frames (presents filled, plus 1) a pass drew into it, the newest first (vka_draw.c drawn_again)
 } vka_img;
 // Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it
