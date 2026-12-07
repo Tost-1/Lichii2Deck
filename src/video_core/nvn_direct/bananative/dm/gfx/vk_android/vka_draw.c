@@ -2288,13 +2288,14 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
 // Keys are the translated compute shaders' (game build E0F3CCFA...). FRITCHII_OOT_BYPASS=0 / 1 overrides the setting
 #define OOT_PRE 0xf8965bffbdf51d78ull
 #define OOT_NET 0x8df148d58b7cbe8eull
+#define OOT_NET2 0xfa3033d05c0a41d6ull   // the network as this game build on the Deck translates it (in the same place of the chain)
 static int g_oot_src, g_oot_ok;
 static int oot_bypass(uint64_t key) {
     static int on = -1; if (on < 0) { int fritchii_oot_no_sharpening(void); on = (int)VKA_ENV("FRITCHII_OOT_BYPASS", -1); if (on < 0) on = fritchii_oot_no_sharpening(); if (on) VLOG("Ocarina of Time: No sharpening: the anti-aliasing network is replaced by a copy"); }
-    if (!on || (key != OOT_PRE && key != 0xd17eefaff4f0bc23ull && key != 0xa335c1db6270c355ull && key != OOT_NET)) return 0;
+    if (!on || (key != OOT_PRE && key != 0xd17eefaff4f0bc23ull && key != 0xa335c1db6270c355ull && key != OOT_NET && key != OOT_NET2)) return 0;
     const vka_res *r = g_wk.r[5]; int n = g_wk.n[5];
     if (key == OOT_PRE) { g_oot_src = 0; for (int i = 0; i < n; i++) if (r[i].what == VKA_R_TEX && r[i].tid && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { g_oot_src = r[i].tid; break; } }
-    if (key != OOT_NET) return g_oot_ok;
+    if (key != OOT_NET && key != OOT_NET2) return g_oot_ok;
     int dst = 0; uint8_t ddim = 0; for (int i = 0; i < n; i++) if (r[i].tid && r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { dst = r[i].tid; ddim = r[i].dim; }
     g_oot_ok = 0;
     if (!g_oot_src || !dst) return 0;
