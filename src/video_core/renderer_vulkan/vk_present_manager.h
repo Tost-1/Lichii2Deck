@@ -13,6 +13,7 @@
 
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
+#include "video_core/display_cadence.h"
 #include "video_core/present_intervals.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -134,6 +135,9 @@ private:
     /// publishes it to WaitForDisplay.
     void PresentWaitThread(std::stop_token token);
 
+    /// Direct NVN: logs a full 10 s window of how its frames reached the display.
+    void LogDisplayCadence(const std::optional<VideoCore::DisplayCadence::Window>& window);
+
     /// While the host display starts the game's frames (VideoCore::HostVsync): holds at most one
     /// present between the GPU and the display. Before acquiring an image, waits until the
     /// present before the last one is shown (bounded, and not at all while the display shows
@@ -188,9 +192,15 @@ private:
         u64 generation; ///< Swapchain::Generation() it was presented to
         u64 id;
         bool accepted{}; ///< Swapchain::Present accepted it, else it is not waited for
+        /// A Direct NVN frame whose time on the display the frame pacer follows
+        /// (VideoCore::DisplayCadence), queued then
+        bool cadence{};
+        std::chrono::steady_clock::time_point queued{};
     };
     const bool present_wait;
-    u64 last_present_id{}; ///< Ids are given only to presents the display paces (HostVsync)
+    /// Ids are given only to presents the display paces (HostVsync) and to Direct NVN's frames
+    /// while its pacer follows the display (DisplayCadence)
+    u64 last_present_id{};
     bool accepted_replay_image{};
     /// Direct NVN: the intervals between the replay's frames presented to the swapchain (10 s line)
     VideoCore::PresentIntervals replay_present_intervals;

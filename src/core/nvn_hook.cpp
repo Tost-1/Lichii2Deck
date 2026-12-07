@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -40,6 +41,7 @@
 #include "core/hle/service/nx2_image_layout.h"
 #include "core/hle/service/nx2_native_image_lookup.h"
 #include "core/hle/service/nx2_present.h"
+#include "video_core/display_cadence.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/present_intervals.h"
 #include "dynarmic/interface/A64/a64.h"
@@ -100,14 +102,16 @@ struct State {
     std::atomic<u64> halted_calls{};
     std::optional<Service::Nx2PresentBookkeeping> present;
     u64 presents{};
-    /// PaceDirectStart: the deadlines an unlocked game's presents are held to, the intervals
-    /// between its presents and the holds, for its 10 s line
-    Service::Nx2PresentPacer start_pacer;
+    /// PaceDirectStart: the deadlines the game's presents are held to, the intervals between its
+    /// presents and the holds, for its 10 s line
+    Service::Nx2StartPacer start_pacer;
     VideoCore::PresentIntervals present_intervals;
     u64 start_holds{};
     u64 start_resets{};
+    u64 start_slips{};  ///< deadlines moved on by whole periods of the display
     u64 start_shown{}; ///< frames taken and shown at a hold's end (nvn_direct_present_take_ready)
     std::chrono::nanoseconds start_held{};
+    std::chrono::nanoseconds start_corrected{}; ///< the display's phase corrections, in all
 
     Kernel::KProcess* process{};
     /// Lichii's guest memory (its memfd and backing views, for the replay's pool imports)
@@ -934,42 +938,85 @@ void LogStubCensus(State& state, u64 present) {
 // Lichii: Ocarina of Time's FPS Unlock does not wait for the nx2:vi2 vsync event, and a direct
 // present is not paced while that event's rate is not 60 Hz (Nx2PresentBookkeeping::PresentInterval:
 // the event paces a locked game). Under a 30 Hz frame rate limit it ran free, 33 fps outdoors, its
-// frames as uneven as its CPU and GPU time. An unlocked game's present is held to the event's
+// frames as uneven as its CPU and GPU time. The game's present is held to the frame rate limit's
 // interval from the previous deadline once its frame was handed to the presenter: the hold delays
 // the start of its next frame, never a frame that is ready, so frames start on an even cadence.
-// EDEN_NX2_NVN_PACE=0: not held, as before. Every 10 s: the intervals between its presents.
-// True when it held the present.
-bool PaceDirectStart(Core::System& system, State& state, Service::Nx2PresentBookkeeping& present,
-                     bool paced) {
+// Not only for a game whose frame rate is unlocked (KProcess::IsFrameRateUnlocked): FPS Unlock no
+// longer sets that (42eb98f370), so the hold never happened. A game that waits for the event
+// presents at its rate already and is rarely held.
+// While the presenter learns the display's refresh from present waits (VideoCore::DisplayCadence),
+// the interval is the whole number of refresh periods nearest it (3 at 30 fps on a 90 Hz display, 2
+// at 45), and the deadlines follow the display's phase so each frame is queued in the middle of its
+// vblank's window. EDEN_NX2_NVN_PACE=0: not held, as before; EDEN_NX2_NVN_PACE_ALIGN=0: the limit's
+// own interval, no phase. Both read at each present (live through EDEN_NX2_NVN_CTL). Every 10 s:
+// the intervals between its presents. True when it held the present.
+int LiveSwitch(const char* name, int fallback) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? std::atoi(value) : fallback;
+}
+
+bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool paced) {
     const auto now = std::chrono::steady_clock::now();
     const u32 hz = Service::Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
     const std::chrono::nanoseconds interval{1'000'000'000LL / hz};
-    const char* const pace_env = std::getenv("EDEN_NX2_NVN_PACE");
-    const bool on = pace_env == nullptr || std::atoi(pace_env) != 0;
-    const Kernel::KProcess* const process = system.ApplicationProcess();
-    const bool unlocked = process != nullptr && process->IsFrameRateUnlocked();
+    // (not held with the speed limit off or at another speed: the limit's cadence is for 100 %)
+    const bool full_speed = Settings::SpeedLimitEnabled() && Settings::SpeedLimit() == 100;
+    const bool on = LiveSwitch("EDEN_NX2_NVN_PACE", 1) != 0 && full_speed;
+    const bool align = LiveSwitch("EDEN_NX2_NVN_PACE_ALIGN", 1) != 0;
+    VideoCore::DisplayCadence::SetWanted(on && align && !paced);
+    // Whole periods of the display: within 3 % of the interval, else the interval as it is
+    const auto period = VideoCore::DisplayCadence::Period();
+    const long long periods =
+        period.count() > 0 ? std::llround(static_cast<double>(interval.count()) /
+                                          static_cast<double>(period.count()))
+                           : 0;
+    const bool aligned = align && periods >= 1 &&
+                         std::llabs(interval.count() - periods * period.count()) * 100 <=
+                             interval.count() * 3;
     if (auto line = state.present_intervals.Note(now, interval)) {
+        const std::string cadence =
+            !on || paced ? std::string{}
+            : aligned    ? fmt::format(", every {} vblanks of the display's {:.2f} Hz", periods,
+                                       1e9 / static_cast<double>(period.count()))
+            : !align     ? std::string{", EDEN_NX2_NVN_PACE_ALIGN=0"}
+            : period.count() > 0
+                ? fmt::format(", not a whole number of the display's {:.2f} Hz vblanks",
+                              1e9 / static_cast<double>(period.count()))
+                : std::string{", the display's refresh not known yet"};
         LOG_INFO(Core,
                  "NVN direct: game presents (10 s): {}; held for the {} Hz frame rate limit {} "
-                 "times, {:.1f} ms on average, {} restarts of the cadence, {} frames shown at the "
-                 "hold's end ({}{})",
+                 "times, {:.1f} ms on average, {} restarts and {} moves by whole vblanks of the "
+                 "cadence, {:+.1f} ms of phase corrections, {} frames shown at the hold's end "
+                 "({}{}{})",
                  *line, hz, state.start_holds,
                  state.start_holds
                      ? std::chrono::duration<double, std::milli>(state.start_held).count() /
                            static_cast<double>(state.start_holds)
                      : 0.0,
-                 state.start_resets, state.start_shown,
-                 on ? "EDEN_NX2_NVN_PACE on" : "EDEN_NX2_NVN_PACE=0",
-                 paced ? ", paced by the speed or FPS limit" : unlocked ? "" : ", frame rate locked");
-        state.start_holds = state.start_resets = state.start_shown = 0;
-        state.start_held = {};
+                 state.start_resets, state.start_slips,
+                 std::chrono::duration<double, std::milli>(state.start_corrected).count(),
+                 state.start_shown,
+                 on            ? "EDEN_NX2_NVN_PACE on"
+                 : full_speed ? "EDEN_NX2_NVN_PACE=0"
+                              : "not held: the speed limit is off or not 100 %",
+                 paced ? ", paced by the speed or FPS limit" : "", cadence);
+        state.start_holds = state.start_resets = state.start_slips = state.start_shown = 0;
+        state.start_held = state.start_corrected = {};
     }
-    if (!on || paced || !unlocked) {
-        state.start_pacer = {};
+    if (!on || paced) {
+        state.start_pacer.Reset();
         return false;
     }
-    const auto step = state.start_pacer.Advance(now, interval);
+    // (taken at each present, so none pile up while not aligned; a quarter period at most a frame)
+    auto correction = VideoCore::DisplayCadence::TakeCorrection();
+    correction = aligned ? std::clamp(correction, -period / 4, period / 4)
+                         : std::chrono::nanoseconds{};
+    state.start_corrected += correction;
+    const auto cadence = aligned ? std::chrono::nanoseconds{period.count() * periods} : interval;
+    const auto step = state.start_pacer.Advance(
+        now, cadence, aligned ? period : std::chrono::nanoseconds{}, correction);
     state.start_resets += step.reset;
+    state.start_slips += step.slipped;
     if (now < step.deadline) {
         const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(step.deadline - now);
         ++state.start_holds;
@@ -1056,16 +1103,15 @@ void PresentDirect(Core::System& system, State& state) {
         present.PresentInterval((frame.interval << 16) | 60, system.ApplicationProcess(), own, nullptr);
     present.PaceToVblank(pacing);
     // Lichii: frames are taken a present late (nvn_direct_present_take's lag), so a hold here
-    // also kept this present's own frame, often filled during the hold, from the screen until
-    // the game's next present: up to an interval of latency. Shown at the hold's end instead when
-    // it is filled by then (EDEN_NX2_NVN_PACE_SHOW=0: at the next present, as before).
-    if (PaceDirectStart(system, state, present, pacing.has_value())) {
-        static const bool show = [] {
-            const char* const value = std::getenv("EDEN_NX2_NVN_PACE_SHOW");
-            return value == nullptr || std::atoi(value) != 0;
-        }();
+    // also keeps this present's own frame, sometimes filled during the hold, from the screen until
+    // the game's next present. EDEN_NX2_NVN_PACE_SHOW=1 shows it at the hold's end when it is
+    // filled by then; off by default: a frame shown at the hold's end some times and at the next
+    // present others reaches the display a whole frame early or late (1 and 5 vblank intervals
+    // at 30 fps on 90 Hz), where at the next present each one waits the same lag. Live.
+    if (PaceDirectStart(state, present, pacing.has_value())) {
         nvn_direct_frame ready{};
-        if (show && nvn_direct_present_take_ready(&ready) != 0) {
+        if (LiveSwitch("EDEN_NX2_NVN_PACE_SHOW", 0) != 0 &&
+            nvn_direct_present_take_ready(&ready) != 0) {
             ++state.start_shown;
             composite(ready);
         }

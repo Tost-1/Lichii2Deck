@@ -1,0 +1,214 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
+/// How Direct NVN's frames reach the host's display, learned from the present waits of their
+/// swapchain presents: the display's refresh period, how evenly the frames were shown (intervals
+/// in vblanks), and where in its vblank's window each frame was queued. The pacer of the game's
+/// frame starts (core/nvn_hook.cpp PaceDirectStart) runs its cadence at whole periods and takes
+/// the phase corrections, so each frame is queued in the middle of its vblank's window: a frame
+/// up to half a period early or late still shows at the same vblank.
+namespace VideoCore::DisplayCadence {
+
+using Clock = std::chrono::steady_clock;
+
+/// One 10 s window of the frames shown.
+struct Window {
+    std::uint64_t shown{};
+    /// Intervals between successive frames shown of 1, 2, 3, 4 and 5 or more vblanks
+    std::array<std::uint64_t, 5> vblanks{};
+    std::uint64_t unbinned{}; ///< intervals while the period was not known yet
+    std::uint64_t queued{};   ///< shown later than the first vblank they could make (queued behind another)
+    double period_ms{};
+    double latch_ms{};        ///< a frame queued less than this before a vblank (modulo the period) misses it
+    double error_ms{};        ///< mean distance of the frames from the middle of their window
+    double correction_ms{};   ///< the phase corrections handed out, in all
+};
+
+/// The estimator behind Note: pure, so it can be tested with made-up times.
+///
+/// A present queued at R and shown at V (its present wait ended) waited w = V - R. Present waits
+/// end on the display's vblank grid, so w modulo the period P is where R lay before the vblank it
+/// showed at (x), and whole periods of w (k) are the pipeline's latency. Every frame shown at the
+/// first vblank it could make lies in one window of a period: a frame queued later than the latch
+/// (x below the latch phase) shows a period later (k one higher). The frames' (x, k) pairs give
+/// the latch phase; the middle of the window is half a period from it.
+class Estimator {
+public:
+    /// The display's refresh rate set by hand (EDEN_NX2_NVN_DISPLAY_HZ), or 0 to learn it.
+    void ForceRate(double hz) {
+        forced = hz > 0 ? 1e9 / hz : 0.0;
+        if (forced > 0) {
+            period = forced;
+        }
+    }
+
+    /// A present queued at `queued` whose wait ended at `shown`. Returns the phase correction for
+    /// the frame starts in ns (positive: later), 0 when there is none.
+    double Note(Clock::time_point queued, Clock::time_point shown) {
+        ++window.shown;
+        if (last_shown) {
+            const double d = Ns(shown - *last_shown);
+            if (d < 1e9) {
+                LearnPeriod(d);
+                Bin(d);
+            }
+        }
+        last_shown = shown;
+        const double w = Ns(shown - queued);
+        if (period <= 0 || w < 0) {
+            return 0.0;
+        }
+        const double k = std::floor(w / period);
+        const double x = w - k * period;
+        if (!base || std::abs(period - base_period) > 0.05 * period) {
+            // (the first frame, or a new period: what was learnt in the old one does not hold)
+            base = k;
+            base_period = period;
+            latch = x;
+        }
+        if (k < *base) {
+            // (a lower latency than any before: the frames before were all a period late)
+            base = k;
+            latch = x;
+        }
+        if (k > *base + 1) {
+            ++window.queued;
+            // A latency higher by whole periods for good (a deeper queue in the compositor):
+            // learnt again once nothing else was seen for a while.
+            if (++queued_run >= 300) {
+                base.reset();
+                queued_run = 0;
+            }
+            return 0.0;
+        }
+        queued_run = 0;
+        // (k == base: queued before the latch phase, x at or above it; k == base + 1: below it)
+        const bool early = k == *base;
+        if (early && x < latch) {
+            latch += (x - latch) * LatchStep;
+        } else if (!early && x >= latch) {
+            latch += (x - latch) * LatchStep;
+        }
+        const double target = std::fmod(latch + period / 2, period);
+        double e = x - target;
+        if (e > period / 2) {
+            e -= period;
+        } else if (e <= -period / 2) {
+            e += period;
+        }
+        error_sum += std::abs(e);
+        ++error_n;
+        const double correction = e * Gain;
+        window.correction_ms += correction / 1e6;
+        return correction;
+    }
+
+    double PeriodNs() const {
+        return period;
+    }
+
+    /// The window so far, then a new one.
+    Window Take() {
+        Window w = window;
+        w.period_ms = period / 1e6;
+        w.latch_ms = latch / 1e6;
+        w.error_ms = error_n ? error_sum / static_cast<double>(error_n) / 1e6 : 0.0;
+        window = {};
+        error_sum = 0;
+        error_n = 0;
+        return w;
+    }
+
+private:
+    static constexpr double Gain = 0.25;
+    static constexpr double LatchStep = 0.25;
+    static constexpr double MinPeriod = 4e6;  // 250 Hz
+    static constexpr double MaxPeriod = 50e6; // 20 Hz
+
+    static double Ns(Clock::duration d) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+    }
+
+    /// The period: the shortest interval the others are whole multiples of. A shorter interval
+    /// seen four times, or what is left of an interval past whole periods, replaces it.
+    void LearnPeriod(double d) {
+        if (forced > 0 || d < MinPeriod * 0.8) {
+            return;
+        }
+        if (period <= 0) {
+            if (d <= MaxPeriod) {
+                period = d;
+            }
+            return;
+        }
+        const double n = std::round(d / period);
+        if (n >= 1 && std::abs(d - n * period) < 0.12 * period) {
+            period += (d / n - period) / 32;
+            return;
+        }
+        // Not a multiple: the interval itself if shorter, else what it leaves past whole periods
+        const double r = d < period ? d : std::abs(d - n * period);
+        if (r < MinPeriod) {
+            return;
+        }
+        if (std::abs(r - candidate) < 0.1 * r) {
+            candidate += (r - candidate) / 4;
+            if (++candidate_hits >= 4) {
+                period = candidate;
+                candidate_hits = 0;
+            }
+        } else {
+            candidate = r;
+            candidate_hits = 1;
+        }
+    }
+
+    void Bin(double d) {
+        if (period <= 0) {
+            ++window.unbinned;
+            return;
+        }
+        const long n = std::lround(d / period);
+        ++window.vblanks[static_cast<std::size_t>(std::clamp<long>(n, 1, 5) - 1)];
+    }
+
+    double forced{};
+    double period{};
+    double candidate{};
+    int candidate_hits{};
+    std::optional<double> base;
+    double base_period{};
+    double latch{};
+    int queued_run{};
+    std::optional<Clock::time_point> last_shown;
+    double error_sum{};
+    std::uint64_t error_n{};
+    Window window;
+};
+
+/// Direct NVN's frame pacer aligns to the display: the presenter gives the replay's frames present
+/// ids and waits for them (Note). Set at each game present.
+void SetWanted(bool wanted);
+[[nodiscard]] bool Wanted();
+
+/// The presenter's present wait thread: a replay frame queued at `queued` was shown at `shown`.
+/// Returns the 10 s window once it is full.
+std::optional<Window> Note(Clock::time_point queued, Clock::time_point shown);
+
+/// The display's refresh period, zero while not known.
+[[nodiscard]] std::chrono::nanoseconds Period();
+
+/// The phase corrections since the last call (positive: start later), at most a period either way.
+[[nodiscard]] std::chrono::nanoseconds TakeCorrection();
+
+} // namespace VideoCore::DisplayCadence

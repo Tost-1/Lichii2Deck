@@ -114,4 +114,59 @@ private:
     std::optional<Clock::time_point> last_deadline;
 };
 
+/**
+ * Direct NVN's frame starts (core/nvn_hook.cpp PaceDirectStart): the deadlines the game's presents
+ * are held to, so its next frame starts on a cadence. While the display's refresh period is known
+ * the cadence keeps the display's phase: `correction` moves a deadline by part of a period, and a
+ * present later than half a period after its deadline (its frame shows a vblank late anyway) moves
+ * the deadlines on by whole periods instead of letting the next frames catch up, which would show
+ * them a vblank early. Without a period, the deadlines start again from a present more than an
+ * interval late, as Nx2PresentPacer does.
+ */
+class Nx2StartPacer {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    struct Step {
+        Clock::time_point deadline;
+        bool reset;   ///< started again (the first present, after a pause, or late without a period)
+        bool slipped; ///< moved on by whole periods
+    };
+
+    /**
+     * @param now        When the present reached the pacer.
+     * @param interval   The cadence (whole periods when the display's period is known).
+     * @param period     The display's refresh period, or zero.
+     * @param correction The display's phase correction (positive: later).
+     */
+    Step Advance(Clock::time_point now, std::chrono::nanoseconds interval,
+                 std::chrono::nanoseconds period, std::chrono::nanoseconds correction) {
+        if (!last_deadline || now - *last_deadline > std::chrono::seconds{1}) {
+            last_deadline = now;
+            return {now, true, false};
+        }
+        auto deadline = *last_deadline + interval + correction;
+        bool reset = false;
+        bool slipped = false;
+        if (period.count() > 0) {
+            if (now > deadline + period / 2) {
+                deadline += period * ((now - deadline - period / 2) / period + 1);
+                slipped = true;
+            }
+        } else if (now > deadline + interval) {
+            deadline = now;
+            reset = true;
+        }
+        last_deadline = deadline;
+        return {deadline, reset, slipped};
+    }
+
+    void Reset() {
+        last_deadline.reset();
+    }
+
+private:
+    std::optional<Clock::time_point> last_deadline;
+};
+
 } // namespace Service

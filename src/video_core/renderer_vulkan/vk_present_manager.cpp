@@ -16,6 +16,7 @@
 #endif
 #include "core/frontend/emu_window.h"
 #include "core/nvn_hook.h"
+#include "video_core/display_cadence.h"
 #include "video_core/host_vsync.h"
 #include "video_core/nx2_profile.h"
 #ifdef HAS_LSFG
@@ -680,7 +681,12 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // swapchain is made with present ids the first time that happens, not before.
     const bool host_vsync = present_wait && !Settings::values.frame_gen.GetValue() &&
                             VideoCore::HostVsync::Active();
-    swapchain.RequestPresentIds(host_vsync);
+    // Lichii: Direct NVN's frames carry ids while its frame pacer follows the display: their
+    // present waits give the display's refresh and phase (VideoCore::DisplayCadence)
+    const bool cadence = present_wait && frame->replay_image && !host_vsync &&
+                         !Settings::values.frame_gen.GetValue() &&
+                         VideoCore::DisplayCadence::Wanted();
+    swapchain.RequestPresentIds(host_vsync || cadence);
 
     // Recreate for size changes, SDR/HDR10/scRGB transitions, or a suboptimal swapchain.
     const bool is_suboptimal = swapchain.NeedsRecreation() || swapchain.IsOutDated();
@@ -897,7 +903,9 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
 #endif
     PresentRecord record{
         .generation = swapchain.Generation(),
-        .id = host_vsync && swapchain.WaitsForDisplay() ? ++last_present_id : 0,
+        .id = (host_vsync || cadence) && swapchain.WaitsForDisplay() ? ++last_present_id : 0,
+        .cadence = cadence,
+        .queued = std::chrono::steady_clock::now(),
     };
     record.accepted = swapchain.Present(render_semaphore, record.id);
     if (record.accepted && frame->replay_image && !accepted_replay_image) {
@@ -951,6 +959,25 @@ void PresentManager::WaitForDisplay() {
     VideoCore::HostVsync::StartFrame();
 }
 
+// Lichii: how Direct NVN's frames reached the display, every 10 s (VideoCore::DisplayCadence)
+void PresentManager::LogDisplayCadence(const std::optional<VideoCore::DisplayCadence::Window>& w) {
+    if (!w) {
+        return;
+    }
+    const char* const forced = std::getenv("EDEN_NX2_NVN_DISPLAY_HZ");
+    LOG_INFO(Render_Vulkan,
+             "NVN direct: frames on the display (10 s): {} shown; intervals of 1 vblank {}, 2 {}, "
+             "3 {}, 4 {}, 5 or more {}, before the refresh was known {}; queued behind another {}; "
+             "refresh {:.2f} Hz ({}), a frame queued less than {:.1f} ms before a vblank misses it, "
+             "frames {:.1f} ms from the middle of their vblank's window on average, {:+.1f} ms of "
+             "phase corrections",
+             w->shown, w->vblanks[0], w->vblanks[1], w->vblanks[2], w->vblanks[3], w->vblanks[4],
+             w->unbinned, w->queued, w->period_ms > 0 ? 1000.0 / w->period_ms : 0.0,
+             forced != nullptr && *forced != '\0' ? "EDEN_NX2_NVN_DISPLAY_HZ"
+                                                  : "learned from present waits",
+             w->latch_ms, w->error_ms, w->correction_ms);
+}
+
 void PresentManager::PresentWaitThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresentWait");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
@@ -986,6 +1013,10 @@ void PresentManager::PresentWaitThread(std::stop_token token) {
         // a pause at each recreation.
         const bool shown = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
         const bool gone = result == VK_ERROR_OUT_OF_DATE_KHR;
+        if (shown && record.cadence) {
+            LogDisplayCadence(VideoCore::DisplayCadence::Note(record.queued,
+                                                              std::chrono::steady_clock::now()));
+        }
         {
             std::scoped_lock lock{shown_mutex};
             completed_present_id.store(record.id, std::memory_order_release);

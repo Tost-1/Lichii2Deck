@@ -43,6 +43,8 @@ add_library(video_core STATIC
     delayed_destruction_ring.h
     dirty_flags.cpp
     dirty_flags.h
+    display_cadence.cpp
+    display_cadence.h
     dma_pusher.cpp
     dma_pusher.h
     due_composites.h

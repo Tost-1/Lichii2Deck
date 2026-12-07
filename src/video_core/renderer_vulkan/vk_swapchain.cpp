@@ -672,6 +672,15 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
 
     images = swapchain.GetImages();
     image_count = static_cast<u32>(images.size());
+    // Lichii: how this swapchain shows frames (a FIFO swapchain shows a frame at the first vblank
+    // after it is queued, MAILBOX replaces a waiting one)
+    LOG_INFO(Render_Vulkan, "Swapchain {}x{}: present mode {}, {} images, present ids {}",
+             swapchain_ci.imageExtent.width, swapchain_ci.imageExtent.height,
+             string_VkPresentModeKHR(present_mode), image_count,
+             present_ids2 ? "and waits (second versions)"
+             : present_ids ? "and waits"
+             : present_ids_requested ? "refused"
+                                     : "not asked for");
 #ifdef __ANDROID__
     // Android is already ordered the same as Switch.
     image_view_format = VK_FORMAT_R8G8B8A8_UNORM;
