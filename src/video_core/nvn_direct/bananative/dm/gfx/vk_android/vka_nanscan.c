@@ -10,6 +10,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vka_selftest_spv.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -382,6 +383,120 @@ void vka_nan_commit(uint64_t fence) {   // the submission's batch is read when f
     if (b->n) vka_after(fence, report, b);
     if (g_astc_state == 1) { g_astc_state = 2; vka_after(fence, astc_report, NULL); }
     g_bi++; g_b[g_bi % NBATCH].n = 0; g_pass = 0; g_nsplit = 0;
+}
+
+// ---------- Lichii: small float targets' values (EDEN_NX2_NVN_TINY_WATCH, control file "tiny [n]") ----------
+// For the white view after looking at the sky (an exposure chain's small targets, read the next frame, are the suspects): after each dispatch its storage images,
+// and after each render pass its colour attachments, of at most 64x64 texels in a float format, have the level written copied into host memory (one span a
+// submission; an image cut to the rows that fit), read once the submission is done. EDEN_NX2_NVN_TINY_WATCH (live): 1 = a line when an image's bytes changed and
+// it holds NaN or infinite texels, 2 = a line whenever an image's bytes change; "tiny [n]" in the control file: 2 for the next n frames (default 30). At most
+// TINY_LINES lines a session. Each: the frame, the writer (a dispatch's compute shader, or the last fragment shader of a pass), the image, NaN and infinite texels,
+// each channel's minimum and maximum, the first texels
+enum { TINY_NB = 32, TINY_REC = 64, TINY_SPAN = 256 << 10, TINY_TEXELS = 64 * 64, TINY_LINES = 4000, TINY_SEEN = 1024 };
+typedef struct { uint64_t frame, serial, key; uint32_t off, bytes, w, rows, h, lv; VkFormat fmt; int pass; } tiny_rec;
+typedef struct { tiny_rec r[TINY_REC]; int n; uint32_t used; unsigned gen; _Atomic int pending; } tiny_batch;
+static tiny_batch g_tb[TINY_NB]; static unsigned g_tbi; static vka_span g_tspan; static int g_tready;
+static _Atomic long g_tiny_frames; static _Atomic int g_tiny_lines;
+static pthread_mutex_t g_tseen_mu = PTHREAD_MUTEX_INITIALIZER; static struct { uint64_t id, hash; } g_tseen[TINY_SEEN];
+uint64_t vka_tiny_fs;   // the last draw's fragment shader (vka_draw.c): a pass's writer
+void vka_tiny_frames(long n) { atomic_store(&g_tiny_frames, n); }
+int vka_tiny_mode(void) {
+    const int m = VKA_ENV("EDEN_NX2_NVN_TINY_WATCH", 0);
+    return m < 2 && atomic_load_explicit(&g_tiny_frames, memory_order_relaxed) > 0 ? 2 : m;
+}
+void vka_tiny_frame(void) {   // a frame begins (vka_ctl_frame)
+    if (atomic_load_explicit(&g_tiny_frames, memory_order_relaxed) > 0 && atomic_fetch_sub(&g_tiny_frames, 1) == 1) VLOG("ctl: tiny: done");
+}
+static int tiny_bpp(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R16_SFLOAT: return 2;
+    case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 4;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+    default: return 0;
+    }
+}
+static float tiny_small(uint32_t v, int mbits, int sign) {   // a half (sign 1) or an unsigned 11- / 10-bit float
+    const uint32_t e = v >> mbits & 31, m = v & ((1u << mbits) - 1); const float s = sign && (v >> (mbits + 5) & 1) ? -1.0f : 1.0f;
+    if (e == 31) return m ? NAN : s * INFINITY;
+    return s * (e ? ldexpf(1.0f + (float)m / (float)(1u << mbits), (int)e - 15) : ldexpf((float)m / (float)(1u << mbits), -14));
+}
+static int tiny_texel(const uint8_t *p, VkFormat f, float c[4]) {   // its channels
+    uint32_t u; uint16_t h[4]; float x[4];
+    switch (f) {
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT: {
+        const int n = f == VK_FORMAT_R16_SFLOAT ? 1 : f == VK_FORMAT_R16G16_SFLOAT ? 2 : 4; memcpy(h, p, 2 * (size_t)n);
+        for (int i = 0; i < n; i++) c[i] = tiny_small(h[i], 10, 1);
+        return n; }
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT: {
+        const int n = f == VK_FORMAT_R32_SFLOAT ? 1 : f == VK_FORMAT_R32G32_SFLOAT ? 2 : 4; memcpy(x, p, 4 * (size_t)n);
+        for (int i = 0; i < n; i++) c[i] = x[i];
+        return n; }
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        memcpy(&u, p, 4); c[0] = tiny_small(u & 2047, 6, 0); c[1] = tiny_small(u >> 11 & 2047, 6, 0); c[2] = tiny_small(u >> 22, 5, 0);
+        return 3;
+    default: return 0;
+    }
+}
+// After a dispatch (pass 0: key its compute shader, ims its storage images) or a render pass (pass 1: key its last fragment shader, ims its colour attachments at
+// levels lvs, layers l0s), with their writes made visible by the caller's barrier
+void vka_tiny_after(VkCommandBuffer cb, uint64_t key, int pass, vka_img *const *ims, const uint32_t *lvs, const uint32_t *l0s, int n) {
+    if (!g_tready) {
+        g_tready = vka_static((VkDeviceSize)TINY_NB * TINY_SPAN, 256, &g_tspan) ? 1 : -1;
+        VLOG("tiny targets: %s", g_tready > 0 ? "float images of at most 64x64 texels are read back after each dispatch and render pass that writes them" : "no host memory for the read back");
+    }
+    tiny_batch *b = &g_tb[g_tbi % TINY_NB];
+    if (g_tready < 0 || atomic_load_explicit(&b->pending, memory_order_acquire)) return;   // (its last submission not read yet)
+    if (b->gen != g_tbi + 1) { b->gen = g_tbi + 1; b->n = 0; b->used = 0; }   // (this submission's first use of it)
+    int copied = 0;
+    for (int i = 0; i < n; i++) {
+        vka_img *im = ims[i];
+        if (!im || im->f.kind || im->samples > 1 || im->f.bw > 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || im->d.target == NVN_TEXTURE_TARGET_3D) continue;
+        const int bpp = tiny_bpp(im->f.vk); uint32_t lv = lvs ? lvs[i] : 0;
+        if (!bpp || (!lvs && !vka_img_lv(im, &lv)) || lv >= im->levels) continue;
+        const uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, row = w * (uint32_t)bpp;
+        if ((uint64_t)w * h > TINY_TEXELS || b->n == TINY_REC || b->used + row > TINY_SPAN) continue;
+        const uint32_t rows = b->used + row * h > TINY_SPAN ? (TINY_SPAN - b->used) / row : h;
+        if (!copied++) vka_barrier(cb);
+        VkBufferImageCopy c = {g_tspan.off + (VkDeviceSize)(g_tbi % TINY_NB) * TINY_SPAN + b->used, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, lv, l0s ? l0s[i] : 0, 1}, {0, 0, 0}, {w, rows, 1}};
+        vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_tspan.buf, 1, &c);
+        b->r[b->n++] = (tiny_rec){vka_frame(), im->serial, key, b->used, row * rows, w, rows, h, lv, im->f.vk, pass};
+        b->used += (row * rows + 15) & ~15u;
+    }
+    if (copied) vka_barrier(cb);
+}
+static void tiny_report(void *arg) {   // the submission is done (the completion thread)
+    tiny_batch *b = arg; const uint8_t *base = g_tspan.ptr + (size_t)(b - g_tb) * TINY_SPAN; const int mode = vka_tiny_mode();
+    for (int i = 0; i < b->n; i++) {
+        const tiny_rec *r = &b->r[i]; const uint8_t *p = base + r->off; const int bpp = tiny_bpp(r->fmt);
+        uint64_t hash = 0xcbf29ce484222325ull; for (uint32_t k = 0; k < r->bytes; k++) hash = (hash ^ p[k]) * 0x100000001b3ull;
+        const uint64_t id = r->serial * 0x9E3779B97F4A7C15ull ^ r->key ^ r->lv; int changed;
+        pthread_mutex_lock(&g_tseen_mu);
+        { const unsigned s = (unsigned)(id >> 54) % TINY_SEEN; changed = g_tseen[s].id != id || g_tseen[s].hash != hash; g_tseen[s].id = id; g_tseen[s].hash = hash; }
+        pthread_mutex_unlock(&g_tseen_mu);
+        if (!changed || !mode) continue;
+        uint32_t nan = 0, inf = 0; float lo[4] = {INFINITY, INFINITY, INFINITY, INFINITY}, hi[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY}, c[4]; int nc = 0;
+        char first[160]; size_t fk = 0; first[0] = 0;
+        for (uint32_t t = 0; t < r->bytes / (uint32_t)bpp; t++) {
+            nc = tiny_texel(p + (size_t)t * bpp, r->fmt, c);
+            for (int k = 0; k < nc; k++) { if (isnan(c[k])) nan++; else { if (isinf(c[k])) inf++; if (c[k] < lo[k]) lo[k] = c[k]; if (c[k] > hi[k]) hi[k] = c[k]; } }
+            if (t < 4 && fk < sizeof first) fk += (size_t)snprintf(first + fk, sizeof first - fk, " (%g %g %g %g)", c[0], nc > 1 ? c[1] : 0.0f, nc > 2 ? c[2] : 0.0f, nc > 3 ? c[3] : 0.0f);
+        }
+        if (mode < 2 && !nan && !inf) continue;
+        const int line = atomic_fetch_add(&g_tiny_lines, 1);
+        if (line >= TINY_LINES) { if (line == TINY_LINES) VLOG("tiny targets: %d lines, no more", TINY_LINES); break; }
+        VLOG("tiny targets: frame %llu, %s %016llx wrote serial %llu VkFormat %d %ux%u level %u%s: %u NaN, %u infinite; min (%g %g %g %g) max (%g %g %g %g); first texels%s",
+             (unsigned long long)r->frame, r->pass ? "a pass with fragment shader" : "compute shader", (unsigned long long)r->key, (unsigned long long)r->serial, r->fmt, r->w, r->h, r->lv,
+             r->rows < r->h ? " (first rows only)" : "", nan, inf, lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3], first);
+    }
+    atomic_store_explicit(&b->pending, 0, memory_order_release);
+}
+void vka_tiny_commit(uint64_t fence) {   // the submission's copies are read when fence is done
+    tiny_batch *b = &g_tb[g_tbi % TINY_NB];
+    if (!b->n) return;
+    atomic_store_explicit(&b->pending, 1, memory_order_release);
+    vka_after(fence, tiny_report, b);
+    g_tbi++;
 }
 
 // Lichii: the teardown (vka_dev.c vka_destroy)

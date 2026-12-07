@@ -626,6 +626,13 @@ void vka_tex_watch_dispatch(uint64_t key);         // DM_VK_NANSCAN: compute sha
 void vka_nan_draw(uint64_t vs, uint64_t fs);
 void vka_nan_pass(VkCommandBuffer cb, vka_img *const *ims, const uint32_t *lvs, const uint32_t *l0s, int n);
 void vka_nan_commit(uint64_t fence);
+// Lichii: small float targets' values (vka_nanscan.c, EDEN_NX2_NVN_TINY_WATCH / control file "tiny [n]")
+extern uint64_t vka_tiny_fs;
+int vka_tiny_mode(void);
+void vka_tiny_frames(long n);
+void vka_tiny_frame(void);
+void vka_tiny_after(VkCommandBuffer cb, uint64_t key, int pass, vka_img *const *ims, const uint32_t *lvs, const uint32_t *l0s, int n);
+void vka_tiny_commit(uint64_t fence);
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines);
 
 // ---------- Present (vka_present.c) ----------

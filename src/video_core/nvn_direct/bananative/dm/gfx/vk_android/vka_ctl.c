@@ -8,6 +8,7 @@
 //   "capture <n>"     the next n frames, one log line each: draws, skipped draws, render passes, full barriers, clears / copies, submissions, recording ms, GPU ms
 //   "screenshot [p]"  the next presented game frame (the window texture, before the present's scaling) as a PNG, by default ctl-shot-<frame>.png beside the control file
 //   "stats"           one log line now: the last 60 frames' averages, the frame rate, placed memory, pipelines, the switches set live
+//   "tiny [n]"        (Lichii) the next n frames (default 30): a line whenever a small float target a dispatch or pass wrote changes (vka_nanscan.c)
 // Every answer is a log line starting "[vk] ctl:" (android/tools/nxctl.sh waits for them)
 // Lichii has no hle_hid.c: its reader is the control file below (EDEN_NX2_NVN_CTL)
 #if defined(__ANDROID__)
@@ -71,7 +72,7 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "EDEN_NX2_NVN_LET_GO", "EDEN_NX2_NVN_LET_GO_ZERO", "FRITCHII_RT_SUPERSEDE", "FRITCHII_RT_SUPERSEDE_IDLE", "EDEN_NX2_NVN_RT_SUPERSEDE_NAMED",
                                      "EDEN_NX2_NVN_RT_COVER_PCT", "EDEN_NX2_NVN_RT_KEEP_MB", "EDEN_NX2_NVN_RT_PARK", "EDEN_NX2_NVN_RT_PARK_IDLE", "EDEN_NX2_NVN_RT_PARK_COVER_PCT",
                                      "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_BC", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
-                                     "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_WAIT_SPIN_US",
+                                     "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_WAIT_SPIN_US", "EDEN_NX2_NVN_TINY_WATCH",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 
@@ -196,7 +197,7 @@ static void cf_apply(const char *text, const char *old) {
             char *l = cf_trim(b); const int fresh = *l && *l != '#' && !cf_has_line(old, l);
             char *eq = strchr(l, '=');
             if (*l && *l != '#' && eq) { *eq = 0; cf_switch(cf_trim(l), cf_trim(eq + 1), fresh); }
-            else if (fresh && !dm_gfx_ctl(l)) VLOG("ctl file: \"%s\" is neither KEY=VALUE nor a command (capture [n], stats, screenshot [path])", l);
+            else if (fresh && !dm_gfx_ctl(l)) VLOG("ctl file: \"%s\" is neither KEY=VALUE nor a command (capture [n], tiny [n], stats, screenshot [path])", l);
         }
         if (!e) break;
         p = e + 1;
@@ -207,7 +208,7 @@ static void *cf_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-ctl");
     enum { MAXF = 16384 };
     static char cur[MAXF], old[MAXF]; old[0] = 0;
-    VLOG("ctl file: %s, read once a second (KEY=VALUE for live switches; capture [n], stats, screenshot [path])", g_cf_path);
+    VLOG("ctl file: %s, read once a second (KEY=VALUE for live switches; capture [n], tiny [n], stats, screenshot [path])", g_cf_path);
     while (!vka_leaving()) {
         FILE *f = fopen(g_cf_path, "rb"); size_t n = 0;
         if (f) { n = fread(cur, 1, MAXF - 1, f); fclose(f); }
@@ -224,6 +225,7 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
         if (c && *c) { snprintf(g_cf_path, sizeof g_cf_path, "%s", c); if (vka_thread(cf_main, NULL, NULL)) VRED("ctl file: its reader was not started"); }
     }
     snap(&g_rec[f % NREC], f);
+    vka_tiny_frame();
     long c = atomic_load_explicit(&g_capture, memory_order_relaxed);
     if (c > 0) { if (!g_cap_from) { g_cap_from = f; g_cap_to = f + (uint64_t)c; VLOG("ctl: capture of frames %llu-%llu begins", (unsigned long long)f, (unsigned long long)(g_cap_to - 1)); } atomic_store(&g_capture, 0); }
     if (g_cap_from && f >= 9 && f - 9 >= g_cap_from) {   // GPU time is in 8 frames late
@@ -365,6 +367,10 @@ int dm_gfx_ctl(const char *line) {   // the control thread (hle_hid.c ctl_main):
         dm_gfx_shot_at(1, p); VLOG("ctl: screenshot of the next frame queued%s%s", *p ? " → " : "", p); return 1;
     }
     if (!strcmp(line, "stats")) { atomic_store(&g_stats, 1); return 1; }
+    if (!strncmp(line, "tiny", 4) && (!line[4] || line[4] == ' ')) {   // Lichii: the small float targets' values for n frames (vka_nanscan.c)
+        long n = line[4] ? atol(line + 5) : 30; if (n <= 0) n = 30;
+        vka_tiny_frames(n); VLOG("ctl: tiny: the small float targets' values logged for the next %ld frames", n); return 1;
+    }
     return 0;
 }
 

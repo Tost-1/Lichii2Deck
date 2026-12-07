@@ -431,6 +431,7 @@ void vka_rp_end(void) {
         g_nbcrt_pass = 0; vka_barrier(g_cb);
     }
     if (vka_nan_on()) vka_nan_pass(g_cb, R.cim, R.clv, R.cl0, R.nci);
+    if (vka_tiny_mode()) vka_tiny_after(g_cb, vka_tiny_fs, 1, R.cim, R.clv, R.cl0, R.nci);
 }
 static void rt_range(const vka_img *im, const view_t *v, int has_v, uint32_t *lv, uint32_t *l0, uint32_t *nl) {
     *lv = has_v && v->set_levels ? v->base_level : 0;
@@ -2121,6 +2122,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
     if (!p) { g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
     if (!DY.valid || !g_dyn_filter || DY.pipe != p) { vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); DY.pipe = p; VB.vin_stale = 1; }
     if (vka_nan_on()) vka_nan_draw(mesh ? sh[7]->key : sh[0]->key, fs ? fs->key : 0);
+    vka_tiny_fs = fs ? fs->key : 0;
     PT(5);
     if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_GRAPHICS, NULL)) { g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
     PT(6);
@@ -2503,6 +2505,11 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (sb || VKA_ENV("DM_VK_CS_BAR", 1)) vka_barrier_from(g_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);   // (Fritchii: after the dispatch's writes)   // DM_VK_CS_BAR=0: only the game's barriers (~0.6 ms less in Ocarina of Time, but its HUD flickered)   // (also frees the shared memory spill buffer for the next dispatch). DM_VK_CS_BAR=0: only the game's own barriers
     for (int i = 0; i < pnb; i++) { void vka_cs_probe_buf(VkCommandBuffer, uint64_t, int, VkBuffer, VkDeviceSize, VkDeviceSize, int); vka_cs_probe_buf(g_cb, sh[5]->key, 1, pbuf[i].buffer, pbuf[i].offset, pbuf[i].range, pbb[i]); }
     if (pn) { void vka_cs_probe_dump(VkCommandBuffer, uint64_t, int, vka_img *const *, const int *, int); int vka_probe_turn(uint64_t, int); vka_cs_probe_dump(g_cb, sh[5]->key, 1, pims, pbs, pn); vka_probe_turn(sh[5]->key, 1); }
+    if (vka_tiny_mode()) {   // Lichii: its small float storage images (vka_nanscan.c)
+        vka_img *ti[16]; int tn = 0;
+        for (int i = 0; i < g_wk.n[5] && tn < 16; i++) if (g_wk.r[5][i].tid && g_wk.r[5][i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ti[tn++] = vka_tex_id_img(g_wk.r[5][i].tid, g_cb);
+        vka_tiny_after(g_cb, sh[5]->key, 0, ti, NULL, NULL, tn);
+    }
     g_dispatches++;
 }
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {

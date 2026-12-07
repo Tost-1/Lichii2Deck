@@ -693,6 +693,7 @@ uint64_t vka_rp_sub_commit(uint64_t reserved) {
     memset(&g_psy, 0, sizeof g_psy);
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence; g_crumb_fence[(g_slot_i - 1) % NSLOT] = fence;
     if (vka_nan_on()) vka_nan_commit(fence);
+    vka_tiny_commit(fence);
     vka_scratch_retire(fence);
     vka_tbuf_retire(fence);   // (Lichii)
     if (r) {
