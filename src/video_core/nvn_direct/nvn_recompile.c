@@ -959,11 +959,11 @@ const vka_mesh_fb* vka_rc_mesh_fb(const prog_t* p, unsigned i, uint64_t key, uns
         if (ok && (!o.vs_spirv || !o.mesh_block_words || !o.mesh_group_vertices)) snprintf(why, sizeof why, "no emulation output");
         if (ok && !*why) {
             f->cs = fb_shader(key ^ 0x63736d65736866ull ^ tkey, DMSH_VK_STAGE_CS, 7, &o, control, c1, c1_len, why, sizeof why);
-            // (the vertex shader reads the output, and with a task program the arguments' first output word)
+            // (the vertex shader reads the output, and the arguments' first output word)
             nvn_direct_shader_desc out[2] = {{.kind = NVN_DIRECT_DESC_MESH_OUT, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_OUT_SLOT, .count = 1},
                                              {.kind = NVN_DIRECT_DESC_MESH_ARGS, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_ARGS_SLOT, .count = 1}};
             nvn_direct_shader vo; memset(&vo, 0, sizeof vo);
-            vo.spirv = o.vs_spirv; vo.spirv_words = o.vs_words; vo.descs = out; vo.desc_count = tkey ? 2 : 1; vo.ssbo_align = o.ssbo_align;
+            vo.spirv = o.vs_spirv; vo.spirv_words = o.vs_words; vo.descs = out; vo.desc_count = 2; vo.ssbo_align = o.ssbo_align;
             if (f->cs && !*why) f->vs = fb_shader(key ^ 0x76736d65736866ull ^ tkey, DMSH_VK_STAGE_VS, 0, &vo, control, NULL, 0, why, sizeof why);
             f->block_words = o.mesh_block_words; f->group_vertices = o.mesh_group_vertices; f->topology = o.mesh_topology; f->payload_words = words;
         }

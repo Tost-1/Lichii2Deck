@@ -259,6 +259,7 @@ static VkDescriptorPool g_dp[NSLOT][MAXPOOLS]; static int g_ndp[NSLOT], g_cur_dp
 static VkDescriptorBufferInfo g_mesh_out;   // Fritchii: the mesh emulation draw's output range (VKA_R_MESH_OUT, mesh_fb_compute)
 static VkDescriptorBufferInfo g_mesh_aux[3];   // Lichii: with a task program, its payloads, each task's first mesh workgroup and the draw's arguments (VKA_R_MESH_AUX, mesh_fb_task)
 static uint64_t g_pre_want[16], g_pre_seen[16]; static uint32_t g_pre_done;   // Fritchii: SET_RT ordinals with emulated mesh draws (the frame before, this one)
+static int g_pre_pass;   // Lichii: the open pass is the first of a part with a pre command buffer (rp_begin): its emulated draws' compute goes there (mesh_fb_compute)
 void vka_dyn_invalidate(void);
 static void drv_memo_reset(void);
 static void fsc_reset(void);
@@ -419,6 +420,7 @@ void vka_rp_end(void) {
     if (!R.on) return;
     { void vka_oq_pass_end(VkCommandBuffer cb); vka_oq_pass_end(g_cb); }   // Lichii: samples-passed counters (vka_exec.c)
     vk.vkCmdEndRendering(g_cb);
+    g_pre_pass = 0;   // (Lichii: the part's pre command buffer is for its first pass only: mesh_fb_compute)
     if (VKA_ENV("DM_VK_RP_BAR", 1))   // Fritchii: after the pass's own stages and writes only (vka_barrier_from)
         vka_barrier_from(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);   // the pass's writes before whatever reads them next (copies, the present, the next pass's samples). DM_VK_RP_BAR=0: only the game's barriers
     R.on = 0; vka_tex_feedback(NULL, NULL, 0);
@@ -673,9 +675,13 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
     {   // Fritchii: a pass whose SET_RT had emulated mesh draws in the frame before gets a part of its own with a pre command buffer (vka_exec.c vka_pre_split)
         extern uint32_t g_setrt_n; int vka_pre_split(void); uint64_t vka_frame(void);
         static uint64_t fr = ~0ull; if (vka_frame() != fr) { fr = vka_frame(); memcpy(g_pre_want, g_pre_seen, sizeof g_pre_want); memset(g_pre_seen, 0, sizeof g_pre_seen); g_pre_done = ~0u; }
-        static int on = -1; if (on < 0) on = (int)VKA_ENV("DM_VK_MESH_PRE", 0);
+        // Lichii: on by default (DM_VK_MESH_PRE=0: off), with the command encoder too; only this pass's draws use it, not those of a pass that opens again later in the
+        // part, after whatever ended this one (a game dispatch, an update of a buffer the emulation may read)
+        static int on = -1; if (on < 0) on = (int)VKA_ENV("DM_VK_MESH_PRE", 1);
         const uint32_t o = g_setrt_n & 1023; R.setrt = o;
-        if (on && g_pre_done != o && (g_pre_want[o >> 6] >> (o & 63) & 1)) { g_pre_done = o; vka_pre_split(); }
+        VkCommandBuffer vka_pre_cb(void);
+        g_pre_pass = 0;
+        if (on && g_pre_done != o && (g_pre_want[o >> 6] >> (o & 63) & 1)) { g_pre_done = o; vka_pre_split(); g_pre_pass = vka_pre_cb() != VK_NULL_HANDLE; }
     }
     vk.vkCmdBeginRendering(g_cb, &ri);
     { void vka_oq_pass_begin(VkCommandBuffer cb); vka_oq_pass_begin(g_cb); }   // Lichii: samples-passed counters (vka_exec.c)
@@ -1547,15 +1553,18 @@ static int mesh_records(const p_draw *dw, vka_span *s) {
     return 1;
 }
 // ---------- Fritchii: the mesh emulation ----------
-// A mesh draw without a task program, on a device where native mesh draws lose the device (DM_VK_MESH_FB, default 1): the mesh program's compute shader writes each
-// workgroup's block into the submission slot's output buffer (device-local, mesh_fb_cap a slot, given back with the slot's fence), then the draw goes on as a draw of
-// group_vertices vertices a workgroup with the emulation's vertex shader (nvn_recompile.c vka_rc_mesh_fb). An indirect draw's count is the GPU's: a one-invocation pass
-// (vulkan_nvn_direct_mesh_args.comp) turns its record into the dispatch's and the draw's arguments. A draw that does not fit the room left is drawn natively
+// A mesh draw on a device where native mesh draws lose the device, or that has none (DM_VK_MESH_FB, default 1): the mesh program's compute shader writes each
+// workgroup's block of output, then the draw goes on as a draw of group_vertices vertices a workgroup with the emulation's vertex shader (nvn_recompile.c vka_rc_mesh_fb).
+// Both read the draw's first output word from its arguments (MESH_EMULATION_ARGS_BASE). Lichii: a draw whose workgroups the CPU knows takes its output from the ring
+// (below) and its arguments from a zero block; a draw the GPU sizes (an indirect one, whose record vulkan_nvn_direct_mesh_args.comp turns into the dispatch's and the
+// draw's arguments, or one with a task program, mesh_fb_task) takes on the GPU what it asks for from the submission's arena (mesh_arena). They took room for 2048
+// workgroups each from the ring before: Ocarina of Time on the Steam Deck filled 512 MiB within one submission, and the draws past it (a sixth of its mesh draws)
+// were not drawn
 #include "video_core/host_shaders/vulkan_nvn_direct_mesh_args_comp_spv.h"
-enum { MESH_FB_MAX_IND = 2048, MESH_FB_SEGS = 8 };   // MESH_FB_MAX_IND: the workgroups an indirect draw gets room for (its count is clamped there)
-// Lichii: the ring's size, EDEN_NX2_NVN_MESH_RING_MB: 1024 MiB (the PR's), 512 on an integrated GPU, whose device-local memory is the system's (read once: the ring is made once)
+enum { MESH_FB_SEGS = 8 };
+// Lichii: the ring's size, EDEN_NX2_NVN_MESH_RING_MB: 512 MiB, 256 on an integrated GPU, whose device-local memory is the system's (read once: the ring is made once)
 static VkDeviceSize mesh_fb_cap(void) {
-    static VkDeviceSize cap; if (!cap) { int mb = VKA_ENV("EDEN_NX2_NVN_MESH_RING_MB", vka_integrated() ? 512 : 1024); cap = (VkDeviceSize)(mb < 64 ? 64 : mb) << 20; }
+    static VkDeviceSize cap; if (!cap) { int mb = VKA_ENV("EDEN_NX2_NVN_MESH_RING_MB", vka_integrated() ? 256 : 512); cap = (VkDeviceSize)(mb < 64 ? 64 : mb) << 20; }
     return cap;
 }
 // One device-local ring every submission slot shares (mesh_fb_cap): a slot's submission keeps the ranges it took until its fence; a range wanted again is waited for first
@@ -1564,7 +1573,7 @@ static struct { VkDeviceSize lo[MESH_FB_SEGS], hi[MESH_FB_SEGS]; int n; } g_mseg
 static uint64_t g_fb_draws, g_fb_native, g_fb_tasks;   // (g_fb_tasks: of the draws emulated, those with a task program)
 uint64_t vka_mesh_ring_bytes(void) { return g_mr.buf ? mesh_fb_cap() : 0; }
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; int failed; } g_margs;
-static struct { const vka_mesh_fb *fb; uint32_t groups; VkDeviceSize args; int ind; } g_fbd;   // the draw in progress (vka_draw); ind: drawn from the arguments at args
+static struct { const vka_mesh_fb *fb; uint32_t groups; VkBuffer ab; VkDeviceSize args; int ind; } g_fbd;   // the draw in progress (vka_draw); ind: drawn from the arguments at ab, args
 static VkDeviceSize g_mo_peak, g_mo_req_max, g_mo_full, g_mo_sub, g_mo_waits; static unsigned g_mo_subs;
 uint64_t vka_slot_fence(unsigned slot);   // vka_exec.c: the fence of the slot's last submission (0: the one being recorded)
 enum { MESH_FB_NR = 12 };
@@ -1573,9 +1582,36 @@ static void fb_not(const char *why) {
     int i = 0; while (i < MESH_FB_NR && g_fb_rs[i] && strcmp(g_fb_rs[i], why)) i++;
     if (i < MESH_FB_NR) { g_fb_rs[i] = why; g_fb_rn[i]++; }
 }
+// Lichii: a submission's arena, as Lichii's own emulation's (vk_rasterizer.cpp AcquireMeshArena): a range of the ring taken at the submission's first draw that needs it,
+// handed out on the GPU by the counter words of the slot's, in host memory: 0 the words handed out, 1 the workgroups that did not fit (not drawn), 2 the words asked for.
+// They are read when the slot's fence is done: arenas grow to what a submission asked for and a quarter, at most half the ring. 64 MiB at first: Lichii's own never grew
+// past that in Ocarina of Time on the Steam Deck
+static struct { VkDeviceSize off, size; int on; } g_ar;   // this submission's
+static VkDeviceSize g_ar_size, g_ar_slot[NSLOT];   // the next arena's size; the one each slot's submission took (0: none)
+static vka_span g_arc; static VkDeviceSize g_arc_stride;   // the counters, a block a slot
+static VkDeviceSize g_ar_peak; static uint64_t g_ar_drop, g_ar_taken;   // since the last 600-submission line: the most a submission asked for, workgroups not drawn, arenas taken
+static vka_span g_zargs;   // the arguments of a draw the CPU sizes: its output from word 0 of its range
+// Lichii, the cost (the 600-submission line): draws whose compute went to their part's pre command buffer (vka_exec.c vka_pre_split) or in line, the passes ended for
+// those in line and the barriers between their steps, the replay thread's time in mesh_fb_compute
+static uint64_t g_fb_pre, g_fb_inl, g_fb_splits, g_fb_bars, g_fb_ns;
+void vka_pre_gpu(uint64_t *ns, uint64_t *n); VkCommandBuffer vka_pre_phase(int ph);
+enum { PH_ARGS, PH_TASK, PH_SUMS, PH_MESH };
 void vka_mesh_fb_sub_begin(unsigned slot) {
     if (g_mo_sub > g_mo_peak) g_mo_peak = g_mo_sub;
     g_mo_sub = 0; g_mseg[slot % NSLOT].n = 0;   // (its last submission is done: vka_exec.c waits for its fence before reusing the slot)
+    g_ar.on = 0;
+    if (g_ar_slot[slot % NSLOT]) {   // what that submission's draws asked of its arena
+        uint32_t *c = (uint32_t *)(void *)(g_arc.ptr + (slot % NSLOT) * g_arc_stride);
+        const VkDeviceSize asked = (VkDeviceSize)c[2] * 4, most = mesh_fb_cap() / 2;
+        if (asked > g_ar_peak) g_ar_peak = asked;
+        g_ar_drop += c[1];
+        if (asked > g_ar_slot[slot % NSLOT] && g_ar_size < most) {
+            VkDeviceSize b = 1; while (b < asked + asked / 4) b <<= 1;
+            g_ar_size = b < most ? b : most;
+            VLOG("mesh emulation: a submission asked for %.1f MiB of output, arenas grow to %llu MiB", asked / 1048576.0, (unsigned long long)(g_ar_size >> 20));
+        }
+        c[0] = c[1] = c[2] = 0; g_ar_slot[slot % NSLOT] = 0;
+    }
     if (++g_mo_subs % 600 == 0) {
         char rs[384]; size_t o = 0; rs[0] = 0;
         for (int i = 0; i < MESH_FB_NR && g_fb_rs[i] && o < sizeof rs - 48; i++) o += (size_t)snprintf(rs + o, sizeof rs - o, "%s%s %llu", i ? ", " : " (", g_fb_rs[i], (unsigned long long)g_fb_rn[i]);
@@ -1583,10 +1619,20 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
         VLOG("mesh emulation: %llu draws emulated (%llu with a task program), %llu %s%s; output ring %llu MiB (%s), peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring",
              (unsigned long long)g_fb_draws, (unsigned long long)g_fb_tasks, (unsigned long long)g_fb_native, V.mesh ? "native" : "not emulated (skipped)", rs, (unsigned long long)(mesh_fb_cap() >> 20),
              g_mr.buf ? "made" : g_mr.failed ? "could not be made" : "not made yet", g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits);
+        uint64_t vka_frame(void); static uint64_t f0, gn0, gc0;
+        uint64_t gns = 0, gcn = 0, f = vka_frame(); vka_pre_gpu(&gns, &gcn);
+        const double fr = f > f0 && f0 ? (double)(f - f0) : 0;
+        if (fr > 0 && (g_fb_pre || g_fb_inl))
+            VLOG("mesh emulation cost per frame: GPU %.2f ms in %.1f pre-passes (%.1f draws there), %.1f draws in line (%.1f passes ended for them, %.1f barriers between their steps), CPU %.2f ms recording; "
+                 "arena %llu MiB (%.1f taken a frame), a submission asked for up to %.1f MiB, %llu workgroups not drawn",
+                 (gns - gn0) / 1e6 / fr, (gcn - gc0) / fr, g_fb_pre / fr, g_fb_inl / fr, g_fb_splits / fr, g_fb_bars / fr, g_fb_ns / 1e6 / fr,
+                 (unsigned long long)(g_ar_size >> 20), g_ar_taken / fr, g_ar_peak / 1048576.0, (unsigned long long)g_ar_drop);
+        f0 = f; gn0 = gns; gc0 = gcn; g_fb_pre = g_fb_inl = g_fb_splits = g_fb_bars = g_fb_ns = 0; g_ar_peak = 0; g_ar_drop = g_ar_taken = 0;
         g_mo_peak = 0;
     }
 }
-static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
+// n bytes of the ring at *off (at most a quarter of it, big: half); 0 = no room this submission
+static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off, int big) {
     const VkDeviceSize cap = mesh_fb_cap();
     if (!g_mr.buf && !g_mr.failed) {
         g_mr.failed = 1;
@@ -1603,7 +1649,7 @@ static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
     }
     if (!g_mr.buf) return 0;
     if (n > g_mo_req_max) g_mo_req_max = n;
-    if (n > cap / 4) { g_mo_full++; return 0; }
+    if (n > (big ? cap / 2 : cap / 4)) { g_mo_full++; return 0; }
     VkDeviceSize at = (g_mr.head + align - 1) / align * align;
     if (at + n > cap) at = 0;   // (wraps)
     typeof(g_mseg[0]) *me = &g_mseg[g_slot];
@@ -1622,12 +1668,36 @@ static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
     g_mr.head = at + n; g_mo_sub += n;
     *off = at; return 1;
 }
+// The submission's arena (taken at its first use) and the counters of its slot; 0: no room
+static int mesh_arena(VkDescriptorBufferInfo *out, VkDescriptorBufferInfo *cnt) {
+    if (!g_arc.buf) {
+        g_arc_stride = V.sb_align > 16 ? V.sb_align : 16;
+        if (!vka_static(NSLOT * g_arc_stride, g_arc_stride, &g_arc)) { g_arc.buf = VK_NULL_HANDLE; return 0; }
+        memset(g_arc.ptr, 0, (size_t)(NSLOT * g_arc_stride));
+    }
+    if (!g_ar.on) {
+        if (!g_ar_size) g_ar_size = (VkDeviceSize)64 << 20 < mesh_fb_cap() / 2 ? (VkDeviceSize)64 << 20 : mesh_fb_cap() / 2;
+        if (!mesh_fb_room(g_ar_size, V.sb_align ? V.sb_align : 16, &g_ar.off, 1)) return 0;
+        g_ar.size = g_ar_size; g_ar.on = 1; g_ar_slot[g_slot] = g_ar_size; g_ar_taken++;
+    }
+    *out = (VkDescriptorBufferInfo){g_mr.buf, g_ar.off, g_ar.size};
+    *cnt = (VkDescriptorBufferInfo){g_arc.buf, g_arc.off + g_slot * g_arc_stride, 16};
+    return 1;
+}
+// A step's compute writes before the next step's reads (compute, dispatch and draw arguments, the draw's vertex shader): in line, between a draw's steps. In a pre
+// command buffer the phases are ordered at its end (vka_exec.c pre_end)
+static void fb_bar(VkCommandBuffer cb) {
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    g_fb_bars++;
+}
 static int mesh_args_pipeline(void) {
     if (g_margs.pipe || g_margs.failed) return g_margs.pipe != VK_NULL_HANDLE;
     g_margs.failed = 1;
-    const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = V.push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = 2, .pBindings = b};
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+    VkDescriptorSetLayoutBinding b[3];
+    for (uint32_t i = 0; i < 3; i++) b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = V.push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = 3, .pBindings = b};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
     VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof VULKAN_NVN_DIRECT_MESH_ARGS_COMP_SPV, .pCode = VULKAN_NVN_DIRECT_MESH_ARGS_COMP_SPV};
     VkShaderModule m = VK_NULL_HANDLE; VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_margs.dsl);
     VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_margs.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -1645,10 +1715,10 @@ static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline p
 static int mesh_tasks_pipeline(void) {
     if (g_mtasks.pipe || g_mtasks.failed) return g_mtasks.pipe != VK_NULL_HANDLE;
     g_mtasks.failed = 1;
-    VkDescriptorSetLayoutBinding b[4];
-    for (uint32_t i = 0; i < 4; i++) b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
-    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = V.push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = 4, .pBindings = b};
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkDescriptorSetLayoutBinding b[5];
+    for (uint32_t i = 0; i < 5; i++) b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = V.push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = 5, .pBindings = b};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
     VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof VULKAN_NVN_DIRECT_MESH_TASKS_COMP_SPV, .pCode = VULKAN_NVN_DIRECT_MESH_TASKS_COMP_SPV};
     VkShaderModule m = VK_NULL_HANDLE; VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_mtasks.dsl);
     VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_mtasks.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -1662,8 +1732,8 @@ static int mesh_tasks_pipeline(void) {
 }
 // Binds n storage buffer ranges at set 0 bindings 0.. of a host pass's layout (push descriptors, else a set of this slot's pools): 0 when no set could be had
 static int host_bufs(VkPipelineLayout layout, VkDescriptorSetLayout dsl, const VkDescriptorBufferInfo *bi, uint32_t n) {
-    VkWriteDescriptorSet w[4];
-    for (uint32_t i = 0; i < n && i < 4; i++) w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[i]};
+    VkWriteDescriptorSet w[5]; if (n > 5) n = 5;
+    for (uint32_t i = 0; i < n; i++) w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[i]};
     if (V.push_desc) { vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, n, w); return 1; }
     VkDescriptorSet st = set_alloc(dsl); if (!st) return 0;
     for (uint32_t i = 0; i < n; i++) w[i].dstSet = st;
@@ -1673,18 +1743,32 @@ static int host_bufs(VkPipelineLayout layout, VkDescriptorSetLayout dsl, const V
 static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]);
 static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, VkPipelineBindPoint bp, c0_at *c0);
 static const char *g_fb_why;
+// Where a draw's steps go: the pass stays open and they go to the phases of the part's pre command buffer (g_pre_pass), or the pass ends and they go in line,
+// a barrier after each (fb_bar). 1 = the pre command buffer
+static int fb_where(void) {
+    { extern uint32_t g_setrt_n; const uint32_t o = R.on ? R.setrt : g_setrt_n & 1023; g_pre_seen[o >> 6] |= 1ull << (o & 63); }
+    VkCommandBuffer vka_pre_cb(void);
+    if (R.on && g_pre_pass && vka_pre_cb()) { g_fb_pre++; return 1; }
+    if (R.on) g_fb_splits++;
+    vka_rp_end(); g_fb_inl++;
+    return 0;
+}
+// The bind caches after a draw's compute: in line, everything (as before); in a pre command buffer, only what its compute binds touched (the compute push
+// descriptors, the push constants), the part's own graphics state stays
+static void fb_inval(int pre) { if (!pre) { vka_dyn_invalidate(); return; } g_pd[1].n = 0; g_scale_pushed.valid = 0; g_area_pushed.valid = 0; }
+#define FB_STEP(ph) (g_cb = pre ? vka_pre_phase(ph) : part)
+#define FB_FAIL(why) do { g_cb = part; fb_inval(pre); g_fb_why = (why); return 0; } while (0)
 // Lichii: a mesh draw with a task program (as Lichii's own emulation, vk_graphics_pipeline.cpp): the task program's compute shader writes each task workgroup's payload,
 // its mesh workgroup count at word 1 (fb->payload_words words a workgroup); vulkan_nvn_direct_mesh_tasks.comp sums the counts into each task's first mesh workgroup and
-// the mesh dispatch's and the draw's arguments; the mesh program's compute shader runs that many workgroups, each finding its task and payload by those sums. The output
-// has room for MESH_FB_MAX_IND mesh workgroups (what the tasks ask for past it is not drawn); an indirect draw's task count is the GPU's (vulkan_nvn_direct_mesh_args.comp,
-// at most MESH_FB_MAX_TASKS). EDEN_NX2_NVN_MESH_TASK=0: such draws are not emulated
+// the mesh dispatch's and the draw's arguments, and takes their output from the arena; the mesh program's compute shader runs that many workgroups, each finding its task
+// and payload by those sums. An indirect draw's task count is the GPU's (vulkan_nvn_direct_mesh_args.comp, at most MESH_FB_MAX_TASKS). EDEN_NX2_NVN_MESH_TASK=0: such
+// draws are not emulated
 enum { MESH_FB_MAX_TASKS = 4096 };
 static int mesh_fb_task(const vka_dstate *d, const vka_mesh_fb *fb, const p_draw *dw) {
-    const VkDeviceSize bw = (VkDeviceSize)fb->block_words * 4, pw = (VkDeviceSize)fb->payload_words * 4, room = mesh_fb_cap() / 4, al = V.sb_align ? V.sb_align : 16;
-    uint32_t maxg = (uint32_t)((room / 4) / bw); if (maxg > V.props.limits.maxComputeWorkGroupCount[0]) maxg = V.props.limits.maxComputeWorkGroupCount[0];
-    if (maxg > MESH_FB_MAX_IND) maxg = MESH_FB_MAX_IND;
+    const VkDeviceSize pw = (VkDeviceSize)fb->payload_words * 4, al = V.sb_align ? V.sb_align : 16;
+    const uint32_t maxg = V.props.limits.maxComputeWorkGroupCount[0];
     uint32_t t = 0; VkBuffer rb = VK_NULL_HANDLE; VkDeviceSize ro = 0, rbase = 0;
-    if (!dw->ind) { t = (uint32_t)dw->count; if (!t || t > MESH_FB_MAX_TASKS || t > V.props.limits.maxComputeWorkGroupCount[0]) { g_fb_why = "task count past the room"; return 0; } }
+    if (!dw->ind) { t = (uint32_t)dw->count; if (!t || t > MESH_FB_MAX_TASKS || t > maxg) { g_fb_why = "task count past the room"; return 0; } }
     else {
         if (!mesh_args_pipeline() || !vka_addr(dw->ind, 4, &rb, &ro, NULL) || (ro & 3)) { g_fb_why = "record not placed"; return 0; }
         rbase = ro / al * al;
@@ -1695,111 +1779,114 @@ static int mesh_fb_task(const vka_dstate *d, const vka_mesh_fb *fb, const p_draw
     VkPipeline tp = vka_cs_pipeline(fb->ts, &tlay); if (!tp) { g_fb_why = "no compute pipeline (yet)"; return 0; }
     c5[5] = fb->cs; if (!vka_layout_of(c5, 1, &mlay)) { g_fb_why = "no layout"; return 0; }
     VkPipeline mpl = vka_cs_pipeline(fb->cs, &mlay); if (!mpl) { g_fb_why = "no compute pipeline (yet)"; return 0; }
-    // One range of the ring: the output, the payloads and the first mesh workgroups of the tasks there is room for, the arguments (64 bytes), the task dispatch's (32)
+    VkDescriptorBufferInfo out, cnt;
+    if (!mesh_arena(&out, &cnt)) { g_fb_why = "output buffer full"; return 0; }
+    // One range of the ring: the payloads and the first mesh workgroups of the tasks there is room for, the arguments (64 bytes), the task dispatch's (32)
     const uint32_t tn = dw->ind ? MESH_FB_MAX_TASKS : t;
     #define AL(x) (((x) + al - 1) / al * al)
-    const VkDeviceSize outn = (VkDeviceSize)maxg * bw, o_pay = AL(outn), o_off = o_pay + AL(tn * pw), o_args = o_off + AL((VkDeviceSize)tn * 4), o_targs = o_args + AL(64), n = o_targs + 32;
+    const VkDeviceSize o_off = AL(tn * pw), o_args = o_off + AL((VkDeviceSize)tn * 4), o_targs = o_args + AL(64), n = o_targs + 32;
     #undef AL
     VkDeviceSize base = 0;
-    if (!mesh_fb_room(n, al, &base)) { g_fb_why = "output buffer full"; return 0; }
-    { extern uint32_t g_setrt_n; const uint32_t o = R.on ? R.setrt : g_setrt_n & 1023; g_pre_seen[o >> 6] |= 1ull << (o & 63); }
-    VkCommandBuffer vka_pre_cb(void); VkCommandBuffer pre = R.on ? vka_pre_cb() : VK_NULL_HANDLE, part = g_cb;
-    if (pre) g_cb = pre;   // (the pass stays open in the part: these run before it)
-    else vka_rp_end();
+    if (!mesh_fb_room(n, al, &base, 0)) { g_fb_why = "output buffer full"; return 0; }
+    const int pre = fb_where(); VkCommandBuffer part = g_cb;
     const VkBuffer ob = g_mr.buf;
     const VkDescriptorBufferInfo args = {ob, base + o_args, 64}, targs = {ob, base + o_targs, 32};
     if (dw->ind) {   // the record's task count, as the task dispatch's arguments
-        const VkDescriptorBufferInfo bi[2] = {{rb, rbase, ro - rbase + 4}, targs};
+        FB_STEP(PH_ARGS);
+        const VkDescriptorBufferInfo bi[3] = {{rb, rbase, ro - rbase + 4}, targs, cnt};
         vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.pipe);
-        if (!host_bufs(g_margs.layout, g_margs.dsl, bi, 2)) { g_cb = part; vka_dyn_invalidate(); g_fb_why = "descriptors not bound"; return 0; }
-        const uint32_t pc[3] = {(uint32_t)((ro - rbase) / 4), 0, MESH_FB_MAX_TASKS};
+        if (!host_bufs(g_margs.layout, g_margs.dsl, bi, 3)) FB_FAIL("descriptors not bound");
+        const uint32_t pc[5] = {(uint32_t)((ro - rbase) / 4), 0, MESH_FB_MAX_TASKS, 0, 0};
         vk.vkCmdPushConstants(g_cb, g_margs.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vk.vkCmdDispatch(g_cb, 1, 1, 1);
-        vka_barrier(g_cb);
+        if (!pre) fb_bar(g_cb);
     }
-    g_mesh_out = (VkDescriptorBufferInfo){ob, base, outn};
-    g_mesh_aux[0] = (VkDescriptorBufferInfo){ob, base + o_pay, tn * pw}; g_mesh_aux[1] = (VkDescriptorBufferInfo){ob, base + o_off, (VkDeviceSize)tn * 4}; g_mesh_aux[2] = args;
+    g_mesh_out = out;
+    g_mesh_aux[0] = (VkDescriptorBufferInfo){ob, base, tn * pw}; g_mesh_aux[1] = (VkDescriptorBufferInfo){ob, base + o_off, (VkDeviceSize)tn * 4}; g_mesh_aux[2] = args;
     c0_at c0 = {0};
     vka_shader *w[VKA_NSTAGE] = {0}; w[6] = fb->ts;   // (walked as the task stage: its constant buffers, textures and storage buffers)
+    FB_STEP(PH_TASK);
     walk_all(d, w);
-    vka_dyn_invalidate();   // (a host pass's descriptors and push constants are not the shaders': pushed again, not deduplicated)
-    if (!bind_sets(d, w, &tlay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_cb = part; vka_dyn_invalidate(); g_fb_why = "descriptors not bound"; return 0; }
+    fb_inval(pre);   // (the descriptors and push constants are bound to this command buffer again, not deduplicated against another's)
+    if (!bind_sets(d, w, &tlay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) FB_FAIL("descriptors not bound");
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, tp);
     if (dw->ind) vk.vkCmdDispatchIndirect(g_cb, ob, targs.offset); else vk.vkCmdDispatch(g_cb, t, 1, 1);
-    vka_barrier(g_cb);
-    {   // the sums
-        const VkDescriptorBufferInfo bi[4] = {g_mesh_aux[0], g_mesh_aux[1], args, dw->ind ? targs : args};
+    if (!pre) fb_bar(g_cb);
+    {   // the sums, and the output taken from the arena
+        FB_STEP(PH_SUMS);
+        const VkDescriptorBufferInfo bi[5] = {g_mesh_aux[0], g_mesh_aux[1], args, dw->ind ? targs : args, cnt};
         vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_mtasks.pipe);
-        if (!host_bufs(g_mtasks.layout, g_mtasks.dsl, bi, 4)) { g_cb = part; vka_dyn_invalidate(); g_fb_why = "descriptors not bound"; return 0; }
-        const uint32_t pc[4] = {dw->ind ? ~0u : t, fb->payload_words, fb->group_vertices, maxg};
+        if (!host_bufs(g_mtasks.layout, g_mtasks.dsl, bi, 5)) FB_FAIL("descriptors not bound");
+        const uint32_t pc[6] = {dw->ind ? ~0u : t, fb->payload_words, fb->group_vertices, maxg, fb->block_words, (uint32_t)(out.range / 4)};
         vk.vkCmdPushConstants(g_cb, g_mtasks.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vk.vkCmdDispatch(g_cb, 1, 1, 1);
-        vka_barrier(g_cb);
+        if (!pre) fb_bar(g_cb);
     }
     w[6] = NULL; w[7] = fb->cs;   // (walked as the mesh stage)
+    FB_STEP(PH_MESH);
     walk_all(d, w);
-    vka_dyn_invalidate();
-    if (!bind_sets(d, w, &mlay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_cb = part; vka_dyn_invalidate(); g_fb_why = "descriptors not bound"; return 0; }
+    fb_inval(pre);
+    if (!bind_sets(d, w, &mlay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) FB_FAIL("descriptors not bound");
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, mpl);
     vk.vkCmdDispatchIndirect(g_cb, ob, args.offset);
-    if (!pre) vka_barrier(g_cb);   // (a pre command buffer ends with one: vka_exec.c pre_submit)
+    if (!pre) fb_bar(g_cb);   // (a pre command buffer ends with a full barrier: vka_exec.c pre_end)
     g_cb = part;
-    vka_dyn_invalidate();
-    g_fbd.fb = fb; g_fbd.groups = 0; g_fbd.args = args.offset; g_fbd.ind = 1;
+    fb_inval(pre);
+    g_fbd.fb = fb; g_fbd.groups = 0; g_fbd.ab = ob; g_fbd.args = args.offset; g_fbd.ind = 1;
     g_fb_tasks++;
     return 1;
 }
-// The emulation's compute pass of mesh draw dw (no pass open after): 1 with g_fbd and g_mesh_out set for the draw; 0: draw it natively
+// The emulation's compute pass of mesh draw dw: 1 with g_fbd and g_mesh_out set for the draw; 0: not emulated (g_fb_why)
 static int mesh_fb_compute(const vka_dstate *d, const vka_mesh_fb *fb, const p_draw *dw) {
     g_fb_why = "";
     if (fb->ts) return mesh_fb_task(d, fb, dw);
-    const VkDeviceSize bw = (VkDeviceSize)fb->block_words * 4, room = mesh_fb_cap() / 4;
-    uint32_t maxg = (uint32_t)((room / 4) / bw); if (maxg > V.props.limits.maxComputeWorkGroupCount[0]) maxg = V.props.limits.maxComputeWorkGroupCount[0];
-    if (dw->ind && maxg > MESH_FB_MAX_IND) maxg = MESH_FB_MAX_IND;
+    const VkDeviceSize bw = (VkDeviceSize)fb->block_words * 4, al = V.sb_align ? V.sb_align : 16;
+    const uint32_t maxg = V.props.limits.maxComputeWorkGroupCount[0];
     uint32_t g = 0; VkBuffer rb = VK_NULL_HANDLE; VkDeviceSize ro = 0, rbase = 0;
-    if (!dw->ind) { g = (uint32_t)dw->count; if (!g || g > maxg) { g_fb_why = "count past the room"; return 0; } }
+    if (!dw->ind) { g = (uint32_t)dw->count; if (!g || g > maxg || (VkDeviceSize)g * bw > mesh_fb_cap() / 4) { g_fb_why = "count past the room"; return 0; } }
     else {
         if (!mesh_args_pipeline() || !vka_addr(dw->ind, 4, &rb, &ro, NULL) || (ro & 3)) { g_fb_why = "record not placed"; return 0; }
-        rbase = ro / V.sb_align * V.sb_align;
+        rbase = ro / al * al;
     }
     vka_shader *c5[VKA_NSTAGE] = {0}; c5[5] = fb->cs;
     vka_layout lay; if (!vka_layout_of(c5, 1, &lay)) { g_fb_why = "no layout"; return 0; }
     VkPipeline p = vka_cs_pipeline(fb->cs, &lay); if (!p) { g_fb_why = "no compute pipeline (yet)"; return 0; }
-    VkDeviceSize out = 0, args = 0, outn = dw->ind ? (VkDeviceSize)maxg * bw : (VkDeviceSize)g * bw;
-    if (!mesh_fb_room(outn, V.sb_align, &out)) { g_fb_why = "output buffer full"; return 0; }
-    if (dw->ind && !mesh_fb_room(32, V.sb_align, &args)) { g_fb_why = "output buffer full"; return 0; }
-    { extern uint32_t g_setrt_n; const uint32_t o = R.on ? R.setrt : g_setrt_n & 1023; g_pre_seen[o >> 6] |= 1ull << (o & 63); }
-    VkCommandBuffer vka_pre_cb(void); VkCommandBuffer pre = R.on ? vka_pre_cb() : VK_NULL_HANDLE, part = g_cb;
-    if (pre) g_cb = pre;   // (the pass stays open in the part: these run before it)
-    else vka_rp_end();
-    VkBuffer ob = g_mr.buf;
-    if (dw->ind) {   // the record's count, as the dispatch's and the draw's arguments
-        VkDescriptorBufferInfo bi[2] = {{rb, rbase, ro - rbase + 4}, {ob, args, 32}};
-        VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0]},
-                                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]}};
+    if (!g_zargs.buf) { if (!vka_static(64, al, &g_zargs)) { g_zargs.buf = VK_NULL_HANDLE; g_fb_why = "no memory for the arguments"; return 0; } memset(g_zargs.ptr, 0, 64); }
+    VkDescriptorBufferInfo out, cnt = {0}, args = {g_zargs.buf, g_zargs.off, 64};
+    if (!dw->ind) { VkDeviceSize o = 0; if (!mesh_fb_room((VkDeviceSize)g * bw, al, &o, 0)) { g_fb_why = "output buffer full"; return 0; } out = (VkDescriptorBufferInfo){g_mr.buf, o, (VkDeviceSize)g * bw}; }
+    else {
+        VkDeviceSize a = 0;
+        if (!mesh_arena(&out, &cnt) || !mesh_fb_room(64, al, &a, 0)) { g_fb_why = "output buffer full"; return 0; }
+        args = (VkDescriptorBufferInfo){g_mr.buf, a, 64};
+    }
+    const int pre = fb_where(); VkCommandBuffer part = g_cb;
+    if (dw->ind) {   // the record's count, as the dispatch's and the draw's arguments, and its output taken from the arena
+        FB_STEP(PH_ARGS);
+        const VkDescriptorBufferInfo bi[3] = {{rb, rbase, ro - rbase + 4}, args, cnt};
         vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.pipe);
-        if (V.push_desc) vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.layout, 0, 2, w);
-        else { VkDescriptorSet st = set_alloc(g_margs.dsl); if (!st) { g_cb = part; g_fb_why = "descriptors not bound"; return 0; }
-               w[0].dstSet = w[1].dstSet = st; vk.vkUpdateDescriptorSets(V.dev, 2, w, 0, NULL); vk.vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_margs.layout, 0, 1, &st, 0, NULL); }
-        const uint32_t pc[3] = {(uint32_t)((ro - rbase) / 4), fb->group_vertices, maxg};
+        if (!host_bufs(g_margs.layout, g_margs.dsl, bi, 3)) FB_FAIL("descriptors not bound");
+        const uint32_t pc[5] = {(uint32_t)((ro - rbase) / 4), fb->group_vertices, maxg, fb->block_words, (uint32_t)(out.range / 4)};
         vk.vkCmdPushConstants(g_cb, g_margs.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vk.vkCmdDispatch(g_cb, 1, 1, 1);
-        vka_barrier(g_cb);
-        vka_dyn_invalidate();   // (Lichii: this pass's descriptors and push constants are not the program's: pushed again below)
+        if (!pre) fb_bar(g_cb);
     }
-    g_mesh_out = (VkDescriptorBufferInfo){ob, out, outn};
+    g_mesh_out = out; g_mesh_aux[2] = args;
     vka_shader *w7[VKA_NSTAGE] = {0}; w7[7] = fb->cs;   // (walked as the mesh stage: its constant buffers, textures and storage buffers)
+    FB_STEP(PH_MESH);
     walk_all(d, w7);
+    fb_inval(pre);
     c0_at c0 = {0};
-    if (!bind_sets(d, w7, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_cb = part; vka_dyn_invalidate(); g_fb_why = "descriptors not bound"; return 0; }
+    if (!bind_sets(d, w7, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) FB_FAIL("descriptors not bound");
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    if (dw->ind) vk.vkCmdDispatchIndirect(g_cb, ob, args); else vk.vkCmdDispatch(g_cb, g, 1, 1);
-    if (!pre) vka_barrier(g_cb);   // (a pre command buffer ends with one: vka_exec.c pre_submit)
+    if (dw->ind) vk.vkCmdDispatchIndirect(g_cb, args.buffer, args.offset); else vk.vkCmdDispatch(g_cb, g, 1, 1);
+    if (!pre) fb_bar(g_cb);   // (a pre command buffer ends with a full barrier: vka_exec.c pre_end)
     g_cb = part;
-    vka_dyn_invalidate();   // (the compute pipeline's push constants and descriptors disturb the draws' ones)
-    g_fbd.fb = fb; g_fbd.groups = g; g_fbd.args = args; g_fbd.ind = dw->ind != 0;
+    fb_inval(pre);   // (the compute pipeline's push constants and descriptors disturb the draws' ones)
+    g_fbd.fb = fb; g_fbd.groups = g; g_fbd.ab = args.buffer; g_fbd.args = args.offset; g_fbd.ind = dw->ind != 0;
     return 1;
 }
+#undef FB_STEP
+#undef FB_FAIL
 void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw *dw, const p_draw_idx *di) {
     if (!g_cb || !draws_on() || !statics()) { g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
     if (!d->inited) vka_dstate_reset(d);
@@ -1858,7 +1945,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
             }
             const vka_mesh_fb *fb = no ? NULL : vka_prog_mesh_fb(mp);
             if (!no && !fb) no = "no emulation made";
-            if (!no && !mesh_fb_compute(d, fb, dw)) no = g_fb_why;
+            if (!no) { const uint64_t t0 = cntvct(); if (!mesh_fb_compute(d, fb, dw)) no = g_fb_why; g_fb_ns += cntvct() - t0; }
             if (!no) { sh[0] = fb->vs; sh[6] = sh[7] = NULL; mesh = 0; g_fb_draws++; }
             else { g_fb_native++; fb_not(no); static uint64_t seen[128]; static int ns; const uint64_t sk = sh[7]->key ^ (uint64_t)(uintptr_t)no * 0x9E3779B97F4A7C15ull;   // (once per program and why)
                    int k2 = 0; for (; k2 < ns && seen[k2] != sk; k2++) {}
@@ -2106,7 +2193,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
     if (mesh) vka_n_mesh_draws++;   // Lichii: the GPU profiler's mesh draws (vka_gprof.c)
     if (g_fbd.fb) {   // Fritchii: the mesh emulation's draw (mesh_fb_compute)
         if (!g_fbd.ind) vk.vkCmdDraw(g_cb, g_fbd.groups * g_fbd.fb->group_vertices, 1, 0, 0);
-        else vk.vkCmdDrawIndirect(g_cb, g_mesh_out.buffer, g_fbd.args + 16, 1, 16);
+        else vk.vkCmdDrawIndirect(g_cb, g_fbd.ab, g_fbd.args + 16, 1, 16);
     } else if (mesh && !ind) {   // count workgroups of the task shader, or of the mesh shader without one (the device's limit per dimension: maxTaskWorkGroupCount / maxMeshWorkGroupCount, 65535 on the Adreno 840)
         const int d3 = dw->prim == NVN_PRIM_MESH_3D;
         const uint32_t g[3] = {(uint32_t)dw->count, d3 ? (uint32_t)dw->instances : 1, d3 ? (uint32_t)dw->base_instance : 1}, *maxg = sh[6] ? V.task_groups : V.mesh_groups;

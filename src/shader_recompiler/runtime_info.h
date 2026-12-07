@@ -146,7 +146,8 @@ struct RuntimeInfo {
     /// task workgroup. Each mesh workgroup finds its task by a binary search of the offsets
     /// buffer (first mesh workgroup of each task) and copies that task's payload. The arguments
     /// buffer holds the draw's output base and task count (MESH_EMULATION_ARGS_*). ~0 when there
-    /// is no task program.
+    /// is no task program. NVN2 direct mode also gives a mesh program without a task the
+    /// arguments buffer alone, for the output base its draw was given on the GPU.
     u32 mesh_task_payload_binding{~0U};
     u32 mesh_task_offsets_binding{~0U};
     u32 mesh_task_args_binding{~0U};

@@ -2675,6 +2675,10 @@ void EmitContext::DefineMeshEmulationOutput() {
             interfaces.push_back(mesh_group_index);
         }
         DefineMeshTaskLookup();
+    } else if (runtime_info.mesh_task_args_binding != ~0U) {
+        // Without a task: only the draw's output base (NVN2 direct mode).
+        mesh_task_args_buffer =
+            define(runtime_info.mesh_task_args_binding, "mesh_emulation_task_args");
     }
 }
 

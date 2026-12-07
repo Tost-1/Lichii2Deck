@@ -562,7 +562,9 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
     // shader writing its blocks, drawn by EmitMeshEmulationVertex's shader (upstream PR #2369)
     // A task program the same way, its payload to a buffer (Lichii, as Lichii's own emulation):
     // its mesh program's workgroups find their task and payload there. Whole draws are
-    // dispatched, so no workgroup base is pushed.
+    // dispatched, so no workgroup base is pushed. Every mesh program reads its draw's first
+    // output word from the arguments buffer: the replay hands out output on the GPU, by what a
+    // draw's tasks or indirect record ask for.
     const bool mesh_fallback = (stage == Shader::Stage::Mesh || stage == Shader::Stage::Task) &&
                                source.mesh_fallback != 0;
     const bool task_buffers =
@@ -580,6 +582,8 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
         runtime_info.mesh_task_offsets_binding = source.first_binding + NVN_DIRECT_MESH_OFFSETS_SLOT;
         runtime_info.mesh_task_args_binding = source.first_binding + NVN_DIRECT_MESH_ARGS_SLOT;
         runtime_info.mesh_task_payload_stride = payload_words;
+    } else if (mesh_fallback && stage == Shader::Stage::Mesh) {
+        runtime_info.mesh_task_args_binding = source.first_binding + NVN_DIRECT_MESH_ARGS_SLOT;
     }
     Shader::Maxwell::ConvertLegacyToGeneric(program, runtime_info);
     Shader::Backend::Bindings bindings;
@@ -741,13 +745,19 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
             add({.kind = NVN_DIRECT_DESC_MESH_ARGS, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1}, 1);
         }
         shader.mesh_payload_words = payload_words;
+    } else if (mesh_fallback && stage == Shader::Stage::Mesh) {
+        if (binding > source.first_binding + NVN_DIRECT_MESH_ARGS_SLOT) {
+            throw Shader::RuntimeError("{} bindings, the mesh emulation's stage range has {}",
+                                       binding - source.first_binding, NVN_DIRECT_MESH_ARGS_SLOT);
+        }
+        binding = source.first_binding + NVN_DIRECT_MESH_ARGS_SLOT;
+        add({.kind = NVN_DIRECT_DESC_MESH_ARGS, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1}, 1);
     }
     if (mesh_fallback && stage == Shader::Stage::Mesh) {
         binding = source.first_binding + NVN_DIRECT_MESH_OUT_SLOT;
         add({.kind = NVN_DIRECT_DESC_MESH_OUT, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1, .is_written = 1}, 1);
         vs_spirv = Shader::Backend::SPIRV::EmitMeshEmulationVertex(
-            profile, program.mesh, NVN_DIRECT_MESH_OUT_SLOT,
-            task_buffers ? NVN_DIRECT_MESH_ARGS_SLOT : ~0U,
+            profile, program.mesh, NVN_DIRECT_MESH_OUT_SLOT, NVN_DIRECT_MESH_ARGS_SLOT,
             runtime_info.convert_depth_mode && !profile.support_native_ndc);
         shader.mesh_block_words = Shader::Backend::SPIRV::MeshEmulationBlockWords(program.mesh);
         shader.mesh_group_vertices = program.mesh.max_primitives * program.mesh.PrimitiveVertices();

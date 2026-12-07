@@ -20,7 +20,7 @@ static qstate g_qs[NQS]; static int g_nqs;
 enum { NSLOT = 8 };
 enum { NCHUNK = 96 };   // (parts: every queue event signal and wait ends one when the NVN queues are Vulkan queues)
 static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; } g_slot[NSLOT];
-enum { NPRE = 64 };
+enum { NPRE = 64, NPHASE = 4 };
 static VkCommandBuffer g_pre_cbs[NSLOT][NPRE], g_pre; static int g_npre;   // Fritchii: pre command buffers (vka_pre_split)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
 static int g_chunk_draws = -1, g_nx; static uint64_t g_chunk_d0;   // chunk(): draws a part, parts this submission, draws at its part's start
@@ -428,6 +428,7 @@ static int queue_move(int n) {
 // The submission's slot: the next in turn once its last submission is done. Lichii: with the NVN queues as Vulkan queues, the first in turn whose own last submission
 // is done, not every fence before it as well (vka_done is in fence order): a submission whose part waits on the GPU for an event signalled by a submission 8 or more
 // later, on another queue as the console allows, held the replay thread here before it could submit that signal. It still waits while every slot's submission runs
+static void pre_slot_done(unsigned k);
 static unsigned slot_take(void) {
     while (V.multi) {
         for (unsigned i = 0; i < NSLOT; i++) { unsigned k = (g_slot_i + i) % NSLOT; if (!g_slot[k].fence || vka_wait_fence(g_slot[k].fence, 0)) { g_slot_i = k + 1; return k; } }
@@ -456,6 +457,7 @@ void vka_rp_sub_begin(void) {
     }
     unsigned k = slot_take();
     if (g_slot_ts[k]) gpu_slot_done(k);
+    pre_slot_done(k);
     uint64_t done = vka_done();
     for (unsigned i = 0; i < NSLOT; i++) if (g_slot_ts[i] && g_slot[i].fence <= done) gpu_slot_done(i);
     g_cb = g_slot[k].cb;
@@ -522,17 +524,61 @@ static void part_begin(const void *a) {
 }
 static void labels_close(void);
 // Fritchii: a part's pre command buffer (vka_pre_split): the mesh emulation's compute passes of the draws of the part's first pass, recorded while that pass is open
-// and submitted just before the part, so the pass is not ended at each emulated mesh draw (vka_draw.c mesh_fb_compute)
+// and submitted just before the part, so the pass is not ended at each emulated mesh draw (vka_draw.c mesh_fb_compute).
+// Lichii: in phases (vka_pre_phase), one secondary command buffer each: the draws' argument passes, task dispatches, task sums and mesh dispatches, each phase run
+// after the one before with one compute barrier, not each draw's steps after each other with a full barrier between every two (4 a draw with a task program). The
+// pre command buffers have a pool of their own, used by the replay thread alone, so they are recorded while the command encoder records the part (vka_enc.c); their
+// submit goes through the encoder, in order with the part's. A timestamp before and after each one measures the emulation's GPU time (vka_pre_gpu)
 uint32_t g_setrt_n;   // OP_SET_RT ops replayed in this frame (vka_draw.c keys passes by it)
 VkCommandBuffer vka_pre_cb(void) { return g_pre; }
 uint64_t vka_slot_fence(unsigned slot) { return g_slot[slot % NSLOT].fence; }   // (Fritchii: the mesh emulation ring, vka_draw.c)
-static void pre_submit(int queue) {   // the part's pre command buffer to the queue, before the part
-    if (!g_pre) return;
+static VkCommandPool g_pre_pool;
+static VkCommandBuffer g_pre_ph[NSLOT][NPRE][NPHASE]; static uint8_t g_pre_used;   // (g_pre_used: the phases of g_pre that have commands)
+static PFN_vkCmdExecuteCommands g_exec_cmds;
+static VkQueryPool g_pqp; static uint32_t g_pre_q;   // (g_pre_q: g_pre's first timestamp + 1, 0 = none)
+static uint32_t g_pre_qn[NSLOT];   // the pre command buffers of the slot's submission with timestamps
+static uint64_t g_pre_gpu_ns, g_pre_gpu_n;
+void vka_pre_gpu(uint64_t *ns, uint64_t *n) { *ns = g_pre_gpu_ns; *n = g_pre_gpu_n; }
+static void pre_slot_done(unsigned k) {   // the slot's submission is done: its pre command buffers' GPU time
+    uint32_t n = g_pre_qn[k]; g_pre_qn[k] = 0;
+    if (!n || !g_pqp) return;
+    for (uint32_t i = 0; i < n; i++) { uint64_t t[2] = {0, 0};
+        if (!qf.get(V.dev, g_pqp, (k * NPRE + i) * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) && t[1] > t[0]) { g_pre_gpu_ns += (uint64_t)((t[1] - t[0]) * g_ts_ns); g_pre_gpu_n++; } }
+}
+VkCommandBuffer vka_pre_phase(int ph) {   // the phase's command buffer of g_pre (NULL without one): 0 argument passes, 1 task dispatches, 2 task sums, 3 mesh dispatches
+    if (!g_pre || ph < 0 || ph >= NPHASE) return VK_NULL_HANDLE;
+    g_pre_used |= (uint8_t)(1u << ph);
+    return g_pre_ph[(g_slot_i - 1) % NSLOT][g_npre - 1][ph];
+}
+static int pre_end(void) {   // (the replay thread) g_pre's phases in order, then its end; 0: not ended
+    unsigned k = (g_slot_i - 1) % NSLOT; int first = 1;
+    for (int ph = 0; ph < NPHASE; ph++) {
+        VkCommandBuffer c = g_pre_ph[k][g_npre - 1][ph];
+        vk.vkEndCommandBuffer(c);
+        if (!(g_pre_used >> ph & 1)) continue;
+        if (!first) {   // the phase before's compute writes before this one's reads (dispatch arguments among them)
+            VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+            vk.vkCmdPipelineBarrier(g_pre, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
+        g_exec_cmds(g_pre, 1, &c); first = 0;
+    }
     vka_barrier(g_pre);   // its writes before the part
+    if (g_pre_q) qf.write(g_pre, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pqp, g_pre_q);
     VkResult r = vk.vkEndCommandBuffer(g_pre);
-    part_sync none; memset(&none, 0, sizeof none);
-    if (!r) r = submit_part(queue, g_pre, 0, &none);
     if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("mesh emulation pre-pass command buffer: %d", r); }
+    return !r;
+}
+typedef struct { VkCommandBuffer cb; int queue; } pre_arg;
+static void pre_submit_q(const void *a) {   // (the encoder thread when it is on) an ended pre command buffer to the queue
+    pre_arg pa; memcpy(&pa, a, sizeof pa);
+    part_sync none; memset(&none, 0, sizeof none);
+    VkResult r = submit_part(pa.queue, pa.cb, 0, &none);
+    if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("mesh emulation pre-pass command buffer: %d", r); }
+}
+static void pre_submit(int queue) {   // the part's pre command buffer to the queue, before the part (through the encoder when it is on: in order with the part's submit)
+    if (!g_pre) return;
+    pre_arg pa = {g_pre, queue};
+    if (pre_end() && !vka_enc_call(pre_submit_q, &pa, sizeof pa)) pre_submit_q(&pa);
     g_pre = VK_NULL_HANDLE;
 }
 static int chunk(void) {   // 1 = the part was ended and submitted
@@ -552,8 +598,9 @@ static int chunk(void) {   // 1 = the part was ended and submitted
     if (ts) g_slot_parts[k] = part + 1;
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
     // With the encoder the part's end, its submit and the next part's reset and begin are made on its thread, in order with the calls before: the replay thread goes on
+    pre_submit(g_qi);   // (the part's pre command buffer first)
     if (vka_enc_call(part_submit, &pe, sizeof pe)) { vka_enc_call(part_begin, &pb, sizeof pb); vka_enc_switch(next); }
-    else { pre_submit(g_qi); part_submit(&pe); part_begin(&pb); }
+    else { part_submit(&pe); part_begin(&pb); }
     g_cb = next;
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
@@ -570,21 +617,44 @@ static inline void chunk_check(void) {
     int cp = VKA_ENV("DM_VK_CHUNK_PASS", 600);
     if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); }
 }
-// Fritchii: the part ends here (no pass open) and the next one gets a pre command buffer (above chunk); 0 = not done (the encoder on, no command buffer left)
+// Fritchii: the part ends here (no pass open) and the next one gets a pre command buffer (above chunk); 0 = not done (no command buffer left)
 int vka_pre_split(void) {
-    if (!g_cb || vka_enc_on() || g_npre >= NPRE) return 0;
-    if (g_pre) pre_submit(g_qi);   // (not expected: a part has one)
-    if (!chunk()) return 0;
+    if (!g_cb || g_npre >= NPRE) return 0;
+    if (!g_pre_pool) {   // (Lichii: the replay thread's own, see above)
+        VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
+        g_exec_cmds = (PFN_vkCmdExecuteCommands)vk.vkGetDeviceProcAddr(V.dev, "vkCmdExecuteCommands");
+        if (!g_exec_cmds || vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pre_pool)) { g_pre_pool = VK_NULL_HANDLE; g_npre = NPRE; VRED_ONCE("mesh emulation pre-pass command pool not made: emulated mesh draws end their pass"); return 0; }
+    }
+    if (!chunk()) return 0;   // (it hands over the part ending here with its pre command buffer)
     unsigned k = (g_slot_i - 1) % NSLOT;
+    if (!g_pre_ph[k][g_npre][0]) {
+        VkCommandBufferAllocateInfo si = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pre_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = NPHASE};
+        if (vk.vkAllocateCommandBuffers(V.dev, &si, g_pre_ph[k][g_npre])) { memset(g_pre_ph[k][g_npre], 0, sizeof g_pre_ph[k][g_npre]); return 1; }
+    }
     if (!g_pre_cbs[k][g_npre]) {
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pre_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_pre_cbs[k][g_npre])) { g_pre_cbs[k][g_npre] = VK_NULL_HANDLE; return 1; }
     }
-    g_pre = g_pre_cbs[k][g_npre++];
-    vk.vkResetCommandBuffer(g_pre, 0);
+    VkCommandBuffer pre = g_pre_cbs[k][g_npre];
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    if (vk.vkBeginCommandBuffer(g_pre, &bi)) { g_pre = VK_NULL_HANDLE; return 1; }
+    VkCommandBufferInheritanceInfo ii = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    VkCommandBufferBeginInfo si = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, .pInheritanceInfo = &ii};
+    vk.vkResetCommandBuffer(pre, 0);
+    if (vk.vkBeginCommandBuffer(pre, &bi)) return 1;
+    for (int ph = 0; ph < NPHASE; ph++) {
+        vk.vkResetCommandBuffer(g_pre_ph[k][g_npre][ph], 0);
+        if (vk.vkBeginCommandBuffer(g_pre_ph[k][g_npre][ph], &si)) { for (int j = 0; j < ph; j++) vk.vkEndCommandBuffer(g_pre_ph[k][g_npre][j]); vk.vkEndCommandBuffer(pre); return 1; }
+    }
+    g_pre = pre; g_npre++; g_pre_used = 0; g_pre_q = 0;
     vka_barrier(g_pre);   // after the earlier parts' writes
+    if (ts_init() && !g_pqp) {
+        VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = NSLOT * NPRE * 2};
+        if (qf.create(V.dev, &ci, NULL, &g_pqp)) g_pqp = VK_NULL_HANDLE;
+    }
+    if (g_pqp && g_pre_qn[k] < NPRE) {
+        const uint32_t q = (k * NPRE + g_pre_qn[k]++) * 2;
+        qf.reset(g_pre, g_pqp, q, 2); qf.write(g_pre, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pqp, q); g_pre_q = q + 1;
+    }
     return 1;
 }
 static uint64_t g_cur_fence;
@@ -1393,6 +1463,7 @@ void vka_rp_exec(const uint8_t *handle, uint64_t fence) {
 // conversion's semaphores, the masked stencil clear's pipelines, the timestamp query pools
 void vka_exec_destroy(void) {
     if (g_pool) vk.vkDestroyCommandPool(V.dev, g_pool, NULL);
+    if (g_pre_pool) vk.vkDestroyCommandPool(V.dev, g_pre_pool, NULL);
     for (int i = 0; i < g_nevs; i++) {
         for (int q = 0; q < NVN_DIRECT_MAX_QUEUES; q++) if (g_evs[i].qs[q]) vk.vkDestroySemaphore(V.dev, g_evs[i].qs[q], NULL);
         for (int k = 0; k < g_evs[i].ng; k++) vk.vkDestroySemaphore(V.dev, g_evs[i].g[k].sem, NULL);
@@ -1404,6 +1475,7 @@ void vka_exec_destroy(void) {
     PFN_vkDestroyQueryPool destroy_qp = (PFN_vkDestroyQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkDestroyQueryPool");
     if (g_qp) destroy_qp(V.dev, g_qp, NULL);
     if (g_sqp) destroy_qp(V.dev, g_sqp, NULL);
+    if (g_pqp) destroy_qp(V.dev, g_pqp, NULL);
     free(g_post); free(g_qt);
 }
 #endif

@@ -3,7 +3,10 @@
 
 // NVN2 direct mode, the mesh emulation of an indirect mesh draw: the workgroup count the GPU
 // wrote into the game's record, as the emulation's dispatch arguments (words 0-2) and its draw's
-// (words 4-7: that many workgroups' vertices). Counts past the output buffer's room are clamped.
+// (words 4-7: that many workgroups' vertices). With block_words, the workgroups' output is taken
+// from the submission's arena (its counter words: 0 the words handed out, 1 the workgroups that
+// did not fit and are not drawn, 2 the words asked for) and its first word goes to word 8
+// (MESH_EMULATION_ARGS_BASE). Without, the count alone (a task dispatch's), clamped at max_groups.
 
 #version 450
 
@@ -15,15 +18,36 @@ layout(std430, binding = 0) readonly buffer Record {
 layout(std430, binding = 1) writeonly buffer Args {
     uint args[];
 };
+layout(std430, binding = 2) buffer Arena {
+    uint arena[];
+};
 
 layout(push_constant) uniform PushConstants {
     uint record_word;     // the count's word in the record buffer
     uint group_vertices;  // vertices a workgroup draws
-    uint max_groups;      // workgroups the output buffer has room for
+    uint max_groups;      // workgroups a dispatch may have
+    uint block_words;     // output words a workgroup writes; 0: no output taken
+    uint capacity_words;  // words of the arena
 };
 
 void main() {
-    const uint groups = min(record[record_word], max_groups);
+    const uint asked = record[record_word];
+    uint groups = min(asked, max_groups);
+    if (block_words != 0) {
+        // (one request is at most the arena, so the counter stays far from wrapping)
+        const uint want = min(groups, capacity_words / block_words);
+        uint base = 0;
+        groups = 0;
+        atomicAdd(arena[2], want * block_words);
+        if (want != 0 && arena[0] < capacity_words) {
+            base = atomicAdd(arena[0], want * block_words);
+            groups = base < capacity_words ? min(want, (capacity_words - base) / block_words) : 0;
+        }
+        if (groups < asked) {
+            atomicAdd(arena[1], asked - groups);
+        }
+        args[8] = base;
+    }
     args[0] = groups;
     args[1] = 1;
     args[2] = 1;
