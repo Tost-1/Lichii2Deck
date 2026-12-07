@@ -71,7 +71,7 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "EDEN_NX2_NVN_LET_GO", "EDEN_NX2_NVN_LET_GO_ZERO", "FRITCHII_RT_SUPERSEDE", "FRITCHII_RT_SUPERSEDE_IDLE", "EDEN_NX2_NVN_RT_SUPERSEDE_NAMED",
                                      "EDEN_NX2_NVN_RT_COVER_PCT", "EDEN_NX2_NVN_RT_KEEP_MB", "EDEN_NX2_NVN_RT_PARK", "EDEN_NX2_NVN_RT_PARK_IDLE", "EDEN_NX2_NVN_RT_PARK_COVER_PCT",
                                      "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_BC", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
-                                     "EDEN_NX2_NVN_IMEM_RT_BLOCKS",
+                                     "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_WAIT_SPIN_US",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 
