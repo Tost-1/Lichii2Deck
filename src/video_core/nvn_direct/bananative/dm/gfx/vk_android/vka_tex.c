@@ -2110,6 +2110,8 @@ static void blocks_compact(void) {
     for (int i = 0; c && i < g_nlive; i++) { vka_img *im = g_live[i];
         if (im->m.blk && !im->gpu_owned && !im->holds && !im->wb_pending && !im->m.z && !im->vpool && !im->rs && !im->pdead && im->used + BUDGET_IDLE < g_tick
             && vka_imem_block_use(im->m.blk) < 0.5) c[nc++] = im; }
+    // (a texture sampled only through the pool does not move its used tick: while shaders read the pool by index, the images an ID names stay, as for the budget)
+    if (nc && g_pread_tick + BUDGET_IDLE >= g_tick) nc = named_mark(c, nc);
     qsort(c, (size_t)nc, sizeof *c, compact_cmp);
     uint64_t freed = 0; int n = 0;
     for (int k = 0; k < nc && freed < waste / 2; k++) { vka_img *im = c[k]; uint64_t bytes = im->bytes; int refs = im->refs;
