@@ -1590,11 +1590,12 @@ static void sb_frame(void) {   // caller holds g_tmu
     g_sb_frame = f; g_sb_bytes = g_sb_made = g_sb_held_now = 0; g_sb_mw = 0; atomic_store_explicit(&g_sb_ns, 0, memory_order_relaxed);
 }
 // Lichii: while a spare image block is being made for a texture that could wait (vka_imgmem.c), the textures that may wait wait for it rather than allocate a block on
-// this thread; latched for the frame like the budget (EDEN_NX2_NVN_IMEM_WAIT=0: they allocate in line as before)
+// this thread; latched for the frame like the budget (EDEN_NX2_NVN_IMEM_WAIT=0: they allocate in line as before). Latched only by a texture refused in this frame
+// (vka_tex_get): each frame's first texture that may wait tries, so one whose memory type and size class has room in a block is made while another list waits,
+// and a wait that is never answered cannot hold textures for good (it was latched from any list's pending wait, for every frame until it ended)
 static int sb_mem_wait(int kind) {   // caller holds g_tmu
     if (!kind) return 0;
     sb_frame();
-    if (!g_sb_mw && vka_imem_waiting() && VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1)) g_sb_mw = 1;
     return g_sb_mw;
 }
 static int sb_over(int kind) {   // caller holds g_tmu; 1 = this frame's budget for kind is spent

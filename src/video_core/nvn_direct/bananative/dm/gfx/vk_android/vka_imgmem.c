@@ -78,7 +78,8 @@ static int take_best(uint32_t list, uint32_t n, uint32_t al, const VkMemoryRequi
 // 1.4 s while the kernel found the pages), EDEN_NX2_NVN_IMEM_SPARES (live, default 1, at most 4) a list. A list asks for them at its first new block and again as soon as
 // one is taken. With none ready, a texture that may wait for the streaming budget waits for one instead (vka_imem_may_wait: vka_imem_bind returns VK_NOT_READY, and
 // vka_tex.c holds every such texture back until the spare is there, vka_imem_waiting); an image that cannot wait takes the spare being made if one is (counted), else
-// allocates in line (counted: "in line" in the stats and the slow-frame line)
+// allocates in line (counted: "in line" in the stats and the slow-frame line). EDEN_NX2_NVN_SPARES_TIGHT=0: none while memory is tight, as before; EDEN_NX2_NVN_IMEM_WAIT=0:
+// no image waits for a spare, not even for one being made (in line, as before)
 enum { NSPARE = 4, NLIST = 2 * VK_MAX_MEMORY_TYPES };
 static iblock *g_spare[NLIST][NSPARE]; static int g_nspare[NLIST]; static uint64_t g_spare_size[NLIST]; static uint8_t g_spare_want[NLIST], g_spare_busy[NLIST], g_spare_mw[NLIST];
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_scv = PTHREAD_COND_INITIALIZER, g_sdone = PTHREAD_COND_INITIALIZER; static int g_spare_thr;
@@ -115,7 +116,8 @@ static void *spare_main(void *arg) {
 static iblock *spare_take(uint32_t list, uint64_t bsize, int *wait) {
     static int on = -1; if (on < 0) on = (int)VKA_ENV("FRITCHII_IMEM_SPARE", 1);
     *wait = 0;
-    if (!on || !spares_want()) return NULL;
+    if (!on || !spares_want() || (vka_mem_tight() && !VKA_ENV("EDEN_NX2_NVN_SPARES_TIGHT", 1))) return NULL;
+    const int wait_on = VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1) != 0;
     pthread_mutex_lock(&g_smu);
     if (!g_spare_thr) { pthread_t t; g_spare_thr = pthread_create(&t, NULL, spare_main, NULL) ? -1 : 1; if (g_spare_thr > 0) pthread_detach(t); }
     g_spare_size[list] = bsize; g_spare_want[list] = 1; pthread_cond_signal(&g_scv);
@@ -124,7 +126,7 @@ static iblock *spare_take(uint32_t list, uint64_t bsize, int *wait) {
         if (!g_spare_mw[list]) { g_spare_mw[list] = 1; atomic_fetch_add(&g_mwait, 1); }
         SP.held++; pthread_mutex_unlock(&g_smu); *wait = 1; return NULL;
     }
-    if (!g_nspare[list] && g_spare_busy[list]) {   // one is being made: waited for (no second allocation beside it)
+    if (!g_nspare[list] && g_spare_busy[list] && wait_on) {   // one is being made: waited for (no second allocation beside it)
         const uint64_t t0 = now_ns();
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 5;
         while (!g_nspare[list] && g_spare_busy[list]) if (pthread_cond_timedwait(&g_sdone, &g_smu, &dl)) break;
@@ -138,7 +140,7 @@ int vka_imem_waiting(void) { return atomic_load_explicit(&g_mwait, memory_order_
 void vka_imem_spares_drop(void) {
     iblock *gone[NLIST * NSPARE]; int n = 0;
     pthread_mutex_lock(&g_smu);
-    for (int l = 0; l < NLIST; l++) { while (g_nspare[l]) gone[n++] = g_spare[l][--g_nspare[l]]; g_spare_want[l] = 0; }
+    for (int l = 0; l < NLIST; l++) { while (g_nspare[l]) gone[n++] = g_spare[l][--g_nspare[l]]; g_spare_want[l] = 0; mw_clear(l); }   // (Lichii: no texture waits for a spare no longer asked for)
     pthread_mutex_unlock(&g_smu);
     for (int i = 0; i < n; i++) { vk.vkFreeMemory(V.dev, gone[i]->dm, NULL); vke_fini(&gone[i]->free); free(gone[i]); }
 }
