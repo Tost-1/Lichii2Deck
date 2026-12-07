@@ -254,14 +254,12 @@ void Bump(std::atomic<u64>& counter, u64 by = 1) {
 }
 
 // EDEN_NX2_WAIT_SPIN_US: how much of an idle poll waits in hardware (Common::WaitForFlag), the
-// rest yielding. Unset: 20 us on a host of at most 8 hardware threads (the Deck: its 6 guest cores
-// spent 8-9 % of all its CPU time there while walking, beside a replay thread short of CPU),
-// elsewhere -1, the whole poll in hardware as before. Read again every 10 s (live).
+// rest yielding. Unset: -1, the whole poll in hardware (on the Deck, 20 us gave 18 % of frames
+// over 36.7 ms against 4 % with the whole poll in hardware, walking in comparable places).
+// Read again every 10 s (live).
 long long WaitSpinNs() {
     const char* text = std::getenv("EDEN_NX2_WAIT_SPIN_US");
-    const long long us = text != nullptr && *text != '\0' ? std::strtoll(text, nullptr, 10)
-                         : std::thread::hardware_concurrency() <= 8 ? 20
-                                                                    : -1;
+    const long long us = text != nullptr && *text != '\0' ? std::strtoll(text, nullptr, 10) : -1;
     return us < 0 ? -1 : us * 1000;
 }
 constexpr long long Unread = -2;
