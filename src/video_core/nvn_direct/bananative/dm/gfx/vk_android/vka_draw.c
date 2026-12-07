@@ -1069,6 +1069,8 @@ static int bind_trace(const vka_shader *sh) {
     char kx[17]; snprintf(kx, sizeof kx, "%016llx", (unsigned long long)sh->key);
     static _Atomic int n; return strstr(e, kx) && atomic_load(&n) < 16 * 64 && (atomic_fetch_add(&n, 1), 1);
 }
+// Lichii: the texture view memo entry the draw's dry pass found for each binding of the walk (make_images), handed to the binding's write; any entry is checked again
+static const void *g_th[VKA_NSTAGE][512];
 // One stage's results as descriptor writes. 0 = the draw cannot run (logged)
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
     for (int i = 0; i < n; i++) {
@@ -1141,7 +1143,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             VkImageView v = VK_NULL_HANDLE; VkSampler s = VK_NULL_HANDLE; VkImageLayout lay = VK_IMAGE_LAYOUT_GENERAL;
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) ? r[i].tid : 0, scaled = 0;
-                if (tid) v = vka_tex_id_view_rec(tid, g_cb, r[i].dim, storage, &lay, &scaled);
+                if (tid) v = vka_tex_id_view_rec_h(tid, g_cb, r[i].dim, storage, &lay, &scaled, i < 512 ? g_th[st][i] : NULL);
                 if (tid && v && !storage && VKA_ENV("EDEN_NX2_NVN_STALE_LOG", 0)) vka_tex_stale_note(tid, sh->key, st, (int)r[i].binding);   // (Lichii: diagnostic)
                 {   // Fritchii, FRITCHII_SAMPLE_LOG=<w>x<h>x<d>: each shader that binds an image of that size (once per shader and binding)
                     static int sw = -1, shh, sd; if (sw < 0) { const char *ev = getenv("FRITCHII_SAMPLE_LOG"); sw = 0; if (ev) sscanf(ev, "%dx%dx%d", &sw, &shh, &sd); }
@@ -1377,7 +1379,7 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
         if (!sh[st]) continue;
         const vka_res *r = g_wk.r[st];
         for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) && r[i].tid
-                                                 && ((r[i].what == VKA_R_IMG ? vka_tex_id_pending(r[i].tid) : vka_tex_id_pending_rec(r[i].tid, r[i].dim)) || (r[i].what == VKA_R_IMG && vka_tex_id_storage_pending(r[i].tid)))) {   // (an image remade with storage use copies its content: outside the pass)
+                                                 && ((r[i].what == VKA_R_IMG ? vka_tex_id_pending(r[i].tid) : vka_tex_id_pending_rec(r[i].tid, r[i].dim, &g_th[st][i])) || (r[i].what == VKA_R_IMG && vka_tex_id_storage_pending(r[i].tid)))) {   // (an image remade with storage use copies its content: outside the pass)
             any = 1; if (dry) return 1;
             vka_tex_id_view(r[i].tid, g_cb, r[i].dim, r[i].what == VKA_R_IMG, NULL);
         }

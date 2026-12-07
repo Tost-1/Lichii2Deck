@@ -2871,10 +2871,30 @@ int vka_tex_id_in_pass(int id) {
     return r;
 }
 typedef struct { int id; uint8_t dim; uint32_t ver, gen; vka_img *im; VkImageView v; } vmemo;
-static vmemo g_vm[2048]; static struct { int id; uint32_t ver; VkSampler s; } g_sm[512];
+// Lichii: 16,384 entries in sets of two (a set is one cache line), the newest of a set first: ~6,000 live images missed the 2,048 direct-mapped slots often. And the
+// lookup of a texture binding probes once: the memo before the tag check (an ID the memo holds was registered, registrations are never dropped, and tag_id leaves a
+// registered ID as it is), and the draw's dry pass (vka_draw.c make_images) hands the entry it found to the binding's write, which checks it again in full.
+// EDEN_NX2_NVN_TEX_LOOKUP=0 (live): the 2,048 slots and the tag check first, as before
+enum { VM_SETS = 8192 };
+static _Alignas(64) vmemo g_vm[VM_SETS * 2]; static struct { int id; uint32_t ver; VkSampler s; } g_sm[512];
+static uint64_t g_vm_n[3];   // view lookups of the recording thread: hits, of them through the dry pass's entry, misses (vka_tex_memo_counts)
+void vka_tex_memo_counts(uint64_t n[3]) { memcpy(n, g_vm_n, sizeof g_vm_n); }
 static inline vmemo *vm_slot(int id, uint8_t dim) { return &g_vm[((unsigned)id * 7u + dim) & 2047]; }
+static inline vmemo *vm_set(int id, uint8_t dim) { return &g_vm[((((uint32_t)id * 0x9E3779B1u) ^ (dim * 0x85EBCA77u)) >> 19) * 2]; }
 static inline int vm_hit(const vmemo *m, int id, uint8_t dim) {
     return m->id == id && m->dim == dim && g_tver && m->ver == atomic_load_explicit(&g_tver[id], memory_order_acquire) && m->gen == atomic_load_explicit(&g_tgen, memory_order_acquire) && !in_fb(m->im);
+}
+static inline int vm_new(void) { return VKA_ENV("EDEN_NX2_NVN_TEX_LOOKUP", 1) != 0; }
+static inline vmemo *vm_find(int id, uint8_t dim, int nw) {   // the valid entry of (id, dim), NULL = none
+    if (!nw) { vmemo *m = vm_slot(id, dim); return vm_hit(m, id, dim) ? m : NULL; }
+    vmemo *s = vm_set(id, dim);
+    return vm_hit(&s[0], id, dim) ? &s[0] : vm_hit(&s[1], id, dim) ? &s[1] : NULL;
+}
+static inline void vm_store(const vmemo *e, int nw) {
+    if (!nw) { *vm_slot(e->id, e->dim) = *e; return; }
+    vmemo *s = vm_set(e->id, e->dim);
+    if (s[0].id != e->id || s[0].dim != e->dim) s[1] = s[0];   // (an older entry of the same ID and shape is replaced, not kept beside)
+    s[0] = *e;
 }
 // vka_tex_id_view for the recording thread (one thread at a time: the replay worker, or the submitting thread inline), with the memo; storage images take the full path
 // Fritchii: an ID the game never registered whose pool slot holds a registration's tag (hle_nvn.c tpool_tag: a descriptor the game copied there): that registration's ID
@@ -2888,21 +2908,28 @@ static int tag_id(int id) {
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("texture ID %d: not registered, its pool slot holds texture ID %u's descriptor: drawn as that", id, tag[1]);
     return (int)tag[1];
 }
-VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled) {
-    id = tag_id(id);
+VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled) { return vka_tex_id_view_rec_h(id, cb, dim, storage, layout, scaled, NULL); }
+VkImageView vka_tex_id_view_rec_h(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled, const void *hint) {
+    const int nw = vm_new(), id0 = id;
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
     *scaled = 0;
+    if (nw && !storage && id > 0 && id < (1 << 20) && VKA_ENV("DM_VK_TEX_MEMO", 1)) {   // (the memo before the tag check: see g_vm)
+        const vmemo *m = hint;
+        if (m && vm_hit(m, id, dim)) g_vm_n[1]++; else m = vm_find(id, dim, 1);
+        if (m) { g_vm_n[0]++; m->im->used = g_tick; *scaled = m->im->scaled; return m->v; }
+    }
+    id = tag_id(id);
     vka_img *im = NULL;
     if (storage || id <= 0 || id >= (1 << 20) || !VKA_ENV("DM_VK_TEX_MEMO", 1)) { VkImageView v = id_view(id, cb, dim, storage, &im); *scaled = v && im && im->scaled; return v; }
-    vmemo *m = vm_slot(id, dim);
-    if (vm_hit(m, id, dim)) { m->im->used = g_tick; *scaled = m->im->scaled; return m->v; }
+    if (!nw || id != id0) { const vmemo *m = vm_find(id, dim, nw); if (m) { g_vm_n[0]++; m->im->used = g_tick; *scaled = m->im->scaled; return m->v; } }
+    g_vm_n[2]++;
     uint32_t gen = atomic_load_explicit(&g_tgen, memory_order_acquire), ver = g_tver ? atomic_load_explicit(&g_tver[id], memory_order_acquire) : 0;
     VkImageView v = id_view(id, cb, dim, 0, &im);
     if (im && im->remade) { im->remade = 0;   // Fritchii, FRITCHII_RT_REMADE_LOG=1: a target superseded_targets let go of, sampled again: drawn into first, or not (its content undefined)?
         static _Atomic int nr, nb; atomic_fetch_add(&nr, 1); if (!im->drawn[0]) atomic_fetch_add(&nb, 1);
         vka_mutex_lock(&g_tmu); g_rt_sampled++; g_rt_nodraw += !im->drawn[0]; pthread_mutex_unlock(&g_tmu);   // (Lichii: the memory line)
         if (VKA_ENV("FRITCHII_RT_REMADE_LOG", 0)) VLOG("superseded target serial %llu %ux%u sampled again, %s (%d so far, %d before a draw): let go of %u ticks ago after %u idle; %s", (unsigned long long)im->serial, im->w, im->h, im->drawn[0] ? "drawn into first" : "BEFORE A DRAW", atomic_load(&nr), atomic_load(&nb), im->remade_after, im->remade_idle, im->drawn[0] ? "" : g_rt_gone_why[im->serial % 4096]); }
-    if (v && im && g_tver && !in_fb(im)) *m = (vmemo){id, dim, ver, gen, im, v};
+    if (v && im && g_tver && !in_fb(im)) vm_store(&(vmemo){id, dim, ver, gen, im, v}, nw);
     *scaled = v && im && im->scaled;
     return v;
 }
@@ -2936,8 +2963,9 @@ void vka_tex_stale_note(int id, uint64_t key, int stage, int binding) {
     if (line[0]) VLOG("%s", line);
 }
 static int id_pending(int id, int sampled);
-int vka_tex_id_pending_rec(int id, uint8_t dim) {   // 0 at once when the memo holds the ID (its image was made)
-    if (id > 0 && id < (1 << 20) && VKA_ENV("DM_VK_TEX_MEMO", 1) && vm_hit(vm_slot(id, dim), id, dim)) return 0;
+int vka_tex_id_pending_rec(int id, uint8_t dim, const void **hint) {   // 0 at once when the memo holds the ID (its image was made); *hint: its entry, for vka_tex_id_view_rec_h
+    if (hint) *hint = NULL;
+    if (id > 0 && id < (1 << 20) && VKA_ENV("DM_VK_TEX_MEMO", 1)) { const int nw = vm_new(); const vmemo *m = vm_find(id, dim, nw); if (m) { if (hint && nw) *hint = m; return 0; } }
     return id_pending(id, 1);
 }
 VkSampler vka_samp_id_rec(int id) {

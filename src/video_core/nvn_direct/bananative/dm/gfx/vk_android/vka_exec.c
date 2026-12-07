@@ -60,9 +60,14 @@ void mtl_set_frame(uint64_t f) {
         double n = (double)(f - f0);
         if (f0 && VKA_ENV("DM_VK_BAR_SITES", 0)) { void vka_bar_sites_log(double); vka_bar_sites_log(n); }
         { extern uint64_t vka_bar_deduped; static uint64_t dd0; if (f0) VLOG("full barriers left out as right after another: %.0f a frame", (vka_bar_deduped - dd0) / n); dd0 = vka_bar_deduped; }
-        if (f0) VLOG("replay up to frame %llu: per frame %.0f draws, %.0f render passes, %.0f clears / copies (%.0f in a pass), %.0f full barriers, %.0f inline uniform updates, %.1f submissions (%.1f parts); recording %.2f ms a frame (%.2f us a draw)",
+        // (Lichii: and the texture view memo's lookups, vka_tex.c g_vm: hits, through the draw's dry pass, misses)
+        static uint64_t vm0[3]; uint64_t vm[3]; vka_tex_memo_counts(vm); const double vmn = (double)(vm[0] - vm0[0] + vm[2] - vm0[2]);
+        if (f0) VLOG("replay up to frame %llu: per frame %.0f draws, %.0f render passes, %.0f clears / copies (%.0f in a pass), %.0f full barriers, %.0f inline uniform updates, %.1f submissions (%.1f parts); recording %.2f ms a frame (%.2f us a draw); "
+                     "texture view lookups %.0f a frame, %.1f %% memo hits (%.1f %% through the dry pass), %.0f misses",
                      (unsigned long long)f, (g_stat_draws - d0) / n, (vka_n_rp - rp0) / n, (g_stat_ops - o0) / n, (g_n_pclear - pc0) / n, (vka_n_bar - b0) / n, (g_n_ub - ub0) / n, (g_n_sub - s0) / n, (g_n_sub - s0 + g_n_chunks - ch0) / n, (g_rec_ns - r0) / n / 1e6,
-                     g_stat_draws > d0 ? (g_rec_ns - r0) / 1e3 / (double)(g_stat_draws - d0) : 0.0);
+                     g_stat_draws > d0 ? (g_rec_ns - r0) / 1e3 / (double)(g_stat_draws - d0) : 0.0,
+                     vmn / n, vmn > 0 ? 100.0 * (vm[0] - vm0[0]) / vmn : 0.0, vmn > 0 ? 100.0 * (vm[1] - vm0[1]) / vmn : 0.0, (vm[2] - vm0[2]) / n);
+        memcpy(vm0, vm, sizeof vm);
         { char pb[400]; void vka_draw_prof(char *b, size_t n, double draws); vka_draw_prof(pb, sizeof pb, (double)(g_stat_draws - d0)); if (pb[0]) VLOG("draw path per draw (us): %s", pb);
           vka_enc_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_floor_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb);

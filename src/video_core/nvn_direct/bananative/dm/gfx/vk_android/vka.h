@@ -439,7 +439,9 @@ int vka_tex_id_target(int id);                      // the NVN target texture ID
 int vka_tex_id_pending(int id);                     // texture ID id is registered and its image is not made yet (its first use records commands)
 extern _Thread_local int vka_tex_nowait;   // Lichii: the textures bound now are made at once, not held back for the streaming budget (a dispatch's: vka_draw.c)
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled);   // the same on the recording thread, through a memo (DM_VK_TEX_MEMO); *scaled: its image is (vka_img.scaled)
-int vka_tex_id_pending_rec(int id, uint8_t dim);
+VkImageView vka_tex_id_view_rec_h(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled, const void *hint);   // Lichii: hint, the memo entry vka_tex_id_pending_rec found (checked again)
+int vka_tex_id_pending_rec(int id, uint8_t dim, const void **hint);
+void vka_tex_memo_counts(uint64_t n[3]);           // Lichii: the recording thread's view lookups so far: hits, of them through a hint, misses
 int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
 VkFormat vka_tex_id_buffer(int id, int storage, uint64_t *addr, uint64_t *bytes, uint32_t *texel);   // Lichii: texture ID id's storage as a texel buffer and its Vulkan format (VK_FORMAT_UNDEFINED = none)
 void vka_tbuf_retire(uint64_t fence);               // Lichii: the texel buffer views made since the last call belong to fence (vka_draw.c tbuf_view)
