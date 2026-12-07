@@ -476,7 +476,26 @@ static int ul_create(uint32_t cnt, uintptr_t lo, VkDeviceSize n) {   // the udma
     if (d < 0) VRED("pool memory %#lx+%#llx: udmabuf of %u runs of guest memory: %s", (unsigned long)lo, (unsigned long long)n, cnt, strerror(errno));
     return d;
 }
-static int udmabuf_of(uintptr_t lo, VkDeviceSize n) { uint32_t cnt = 0; return ul_add(&cnt, lo, n) ? ul_create(cnt, lo, n) : -1; }
+// Lichii (diagnostic): guest memory a udmabuf pinned first (not again in a pack), and of it the pages the guest had never touched: holes in its memory file, which the
+// pin allocates (a page in swap is not a hole). Read through a file description of its own (/proc/self/fd), so the memory file's offset is not moved.
+// EDEN_NX2_NVN_PIN_SCAN=0: not looked at
+static _Atomic uint64_t g_ub_bytes, g_ub_new;
+static uint64_t ul_holes(uint32_t cnt) {   // caller holds g_pl
+    static int src = -1, fd = -1; uint64_t h = 0;
+    for (uint32_t i = 0; i < cnt; i++) { const struct udmabuf_create_item *e = &g_ul->list[i];
+        if ((int)e->memfd != src) { if (fd >= 0) close(fd); char p[64]; snprintf(p, sizeof p, "/proc/self/fd/%d", (int)e->memfd); fd = open(p, O_RDONLY | O_CLOEXEC); src = (int)e->memfd; }
+        if (fd < 0) return 0;
+        off_t a = (off_t)e->offset; const off_t end = (off_t)(e->offset + e->size);
+        while (a < end) { const off_t hs = lseek(fd, a, SEEK_HOLE); if (hs < 0 || hs >= end) break;
+            off_t ds = lseek(fd, hs, SEEK_DATA); if (ds < 0 || ds > end) ds = end;
+            h += (uint64_t)(ds - hs); a = ds; } }
+    return h;
+}
+static int udmabuf_of(uintptr_t lo, VkDeviceSize n) {
+    uint32_t cnt = 0; if (!ul_add(&cnt, lo, n)) return -1;
+    if (VKA_ENV("EDEN_NX2_NVN_PIN_SCAN", 1)) { atomic_fetch_add(&g_ub_bytes, n); atomic_fetch_add(&g_ub_new, ul_holes(cnt)); }
+    return ul_create(cnt, lo, n);
+}
 #endif
 
 // Lichii: [lo, hi) (guest addresses; no segment overlaps it; caller holds g_pl) as guest memory imported with VK_EXT_external_memory_host or, where the driver refuses
@@ -1310,6 +1329,10 @@ void vka_mem_place_stats(char *o, size_t n) {
     pthread_mutex_lock(&g_pmu);
     for (int i = 0; i < g_npool; i++) { const pool_ent *p = &g_pool[i]; if (p->part) { np++; pb += p->lazy ? p->pbytes : p->size; ps += p->size; } else if (p->lazy) { nl++; lb += p->size; } }
     pthread_mutex_unlock(&g_pmu);
+#if !defined(_WIN32)
+    if (k < n && atomic_load(&g_ub_bytes)) k += (size_t)snprintf(o + k, n - k, " pinned by udmabufs %.0f MiB, of it never touched by the guest before %.0f MiB (the pin allocated it);",
+                                                                  atomic_load(&g_ub_bytes) / 1048576.0, atomic_load(&g_ub_new) / 1048576.0);
+#endif
     if (k < n) snprintf(o + k, n - k, " held back from placing ahead %llu (%.0f MiB), of them placed later %llu (%.0f MiB); by parts (from %llu MiB, %llu MiB granules) %d pools, %.0f of %.0f MiB placed; %d whole pools not placed (%.0f MiB)",
                         (unsigned long long)atomic_load(&g_held_n), atomic_load(&g_held_b) / 1048576.0, (unsigned long long)atomic_load(&g_held_later_n), atomic_load(&g_held_later_b) / 1048576.0,
                         (unsigned long long)(part_min() >> 20), (unsigned long long)(part_gran() >> 20), np, pb / 1048576.0, ps / 1048576.0, nl, lb / 1048576.0);
