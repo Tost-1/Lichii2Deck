@@ -163,7 +163,11 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
     if (al & (al - 1)) return dedicated(img, type, mr, m);   // (Vulkan alignments are powers of two)
     // (Lichii: large images take 64 MiB blocks too while memory is tight: a new 256 MiB block is mostly room no image uses yet. Also while the system's available
     // memory is low, vka_mem_sys_low: the Steam Deck's heaps stayed under the tight mark while it swapped, with a 256 MiB spare block and 256 MiB blocks)
-    const uint32_t sl = type * 2 + (mr->size >= VKA_IMEM_MAX), list = sl * 2 + (vka_imem_rt && rt_blocks()); const uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
+    const uint32_t sl = type * 2 + (mr->size >= VKA_IMEM_MAX), list = sl * 2 + (vka_imem_rt && rt_blocks()); uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
+    // (Lichii: while the system's available memory is low, the small images' blocks and their spare are EDEN_NX2_NVN_LOW_BLOCK_MB, default 32: a block allocated then
+    // waits for the kernel to find its pages, and the Steam Deck's submits stalled behind it, up to 0.8 s for 64 MiB. Every image under VKA_IMEM_MAX fits any of them;
+    // the large images keep 64 MiB blocks. 0 or 64: as before)
+    if (mr->size < VKA_IMEM_MAX && vka_mem_sys_low()) { const uint64_t lb = (uint64_t)VKA_ENV("EDEN_NX2_NVN_LOW_BLOCK_MB", 32) << 20; if (lb >= 2 * VKA_IMEM_MAX && lb < bsize) bsize = lb; }
     pthread_mutex_lock(&g_imu);
     int got = 0;
     got = take_best(list, n, al, mr, m);
