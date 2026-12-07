@@ -468,8 +468,9 @@ vka_shader *vka_rc_shader(const prog_t *p, unsigned i, uint64_t key, uint32_t pr
 int vka_rc_stage(uint64_t key);         // NVN stage of a kept control section, -1 none
 uint32_t vka_rc_prim(uint64_t key);     // a recompiled mesh shader's generic outputs per primitive
 // Fritchii: a mesh program's emulation (nvn_recompile.c): its compute shader (resources read as the mesh stage's: walked at stage 7) and the vertex shader drawing its blocks
-typedef struct { vka_shader *cs, *vs; uint32_t block_words, group_vertices, topology; } vka_mesh_fb;
-const vka_mesh_fb *vka_rc_mesh_fb(const prog_t *p, unsigned i, uint64_t key, int gl_depth);
+// Lichii: ts, payload_words: a program with a task program, the task as compute and the payload words each of its workgroups writes (NULL, 0: no task program)
+typedef struct { vka_shader *cs, *vs, *ts; uint32_t block_words, group_vertices, topology, payload_words; } vka_mesh_fb;
+const vka_mesh_fb *vka_rc_mesh_fb(const prog_t *p, unsigned i, uint64_t key, unsigned ti, uint64_t tkey, int gl_depth);
 const vka_mesh_fb *vka_prog_mesh_fb(const prog_t *p);   // vka_shader.c: the emulation of p's mesh stage, NULL when it has none or it was not made
 vka_shader *vka_rc_by_key(uint64_t key, int gl_depth, uint32_t gs_in, uint64_t vin_types);
 unsigned vka_rc_stage_keys(int st, uint64_t **out);   // the kept translations' shader keys of NVN stage st (malloc'd)

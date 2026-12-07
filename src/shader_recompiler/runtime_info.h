@@ -138,6 +138,9 @@ struct RuntimeInfo {
     /// EmitMeshEmulationVertex for the layout), for a vertex shader to draw them.
     bool mesh_as_compute{};
     u32 mesh_output_binding{};
+    /// mesh_as_compute: the workgroup index adds the base pushed at MESH_EMULATION_BASE_OFFSET
+    /// (a chunked dispatch). NVN2 direct mode dispatches whole draws and pushes no base there.
+    bool mesh_emulation_base{true};
     /// Mesh emulation with a task program (mesh_as_compute on both). The task's compute shader
     /// writes its payload (count at word 1) to the payload buffer, task_payload_words words per
     /// task workgroup. Each mesh workgroup finds its task by a binary search of the offsets

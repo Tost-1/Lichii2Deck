@@ -1725,7 +1725,7 @@ void EmitContext::DefineRescalingInputPushConstant(const Info& info, bool mesh_r
         members.push_back(F32[4]);
         render_are_member_index = member_index++;
     }
-    if (UsesMeshPushConstants()) {
+    if (UsesMeshBase()) {
         members.push_back(U32[1]);
         mesh_base_member_index = member_index++;
     }
@@ -1752,7 +1752,7 @@ void EmitContext::DefineRescalingInputPushConstant(const Info& info, bool mesh_r
                        render_area_member_offset);
         MemberName(push_constant_struct, render_are_member_index, "render_area");
     }
-    if (UsesMeshPushConstants()) {
+    if (UsesMeshBase()) {
         MemberDecorate(push_constant_struct, mesh_base_member_index, spv::Decoration::Offset,
                        MESH_EMULATION_BASE_OFFSET);
         MemberName(push_constant_struct, mesh_base_member_index, "mesh_base");

@@ -609,7 +609,7 @@ Id EmitWorkgroupId(EmitContext& ctx) {
                                         zero, zero);
     }
     const Id workgroup{ctx.OpLoad(ctx.U32[3], ctx.workgroup_id)};
-    if (ctx.runtime_info.mesh_as_compute) {
+    if (ctx.runtime_info.mesh_as_compute && ctx.runtime_info.mesh_emulation_base) {
         const Id x{ctx.OpCompositeExtract(ctx.U32[1], workgroup, 0U)};
         return ctx.OpCompositeInsert(
             ctx.U32[3], ctx.OpIAdd(ctx.U32[1], x, LoadMeshEmulationBase(ctx)), workgroup, 0U);

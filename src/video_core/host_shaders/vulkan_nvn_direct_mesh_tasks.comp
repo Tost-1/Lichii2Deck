@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// NVN2 direct mode, the mesh emulation of a draw with a task program, between the task and the
+// mesh dispatches: each task workgroup's first mesh workgroup (the sum of the counts before it,
+// at word 1 of each payload), then the mesh dispatch's arguments (words 0-2: as many workgroups
+// as the output has room for), the workgroups asked for (3), the draw's (4-7), the draw's first
+// output word (8, Shader::Backend::SPIRV::MESH_EMULATION_ARGS_BASE: its own range) and the task
+// count (9, MESH_EMULATION_ARGS_TASKS), as the mesh workgroups and the vertex shader read them.
+
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Payload {
+    uint payload[];
+};
+layout(std430, binding = 1) writeonly buffer Offsets {
+    uint offsets[];
+};
+layout(std430, binding = 2) writeonly buffer Args {
+    uint args[];
+};
+layout(std430, binding = 3) readonly buffer TaskArgs {
+    uint task_args[];  // an indirect draw's task dispatch arguments (vulkan_nvn_direct_mesh_args.comp)
+};
+
+layout(push_constant) uniform PushConstants {
+    uint tasks;           // task workgroups; ~0: task_args[0]
+    uint payload_words;   // words of each task workgroup's payload
+    uint group_vertices;  // vertices a mesh workgroup draws
+    uint max_groups;      // mesh workgroups the output has room for
+};
+
+void main() {
+    const uint count = tasks == 0xffffffffu ? task_args[0] : tasks;
+    uint total = 0;
+    for (uint task = 0; task < count; ++task) {
+        offsets[task] = total;
+        // (a native task launches at most 65535; the sum stays far from overflowing)
+        total += min(payload[task * payload_words + 1], 65535u);
+    }
+    const uint groups = min(total, max_groups);
+    args[0] = groups;
+    args[1] = 1;
+    args[2] = 1;
+    args[3] = total;
+    args[4] = groups * group_vertices;
+    args[5] = 1;
+    args[6] = 0;
+    args[7] = 0;
+    args[8] = 0;
+    args[9] = count;
+}

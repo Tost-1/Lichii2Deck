@@ -380,13 +380,15 @@ int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
 const vka_mesh_fb *vka_prog_mesh_fb(const prog_t *p) {   // Fritchii (vka.h)
     if (!p || !p->serial) return NULL;
     const int gl_depth = !vka_depth_zero();
+    unsigned mi = 0, ti = 0; uint64_t mkey = 0, tkey = 0;   // (Lichii: and its task program's, if any)
     for (unsigned i = 0; i < p->nstage && i < 6; i++) {
         uint8_t md[8];
         if (!prog_key(p, i, md)) continue;
-        uint64_t key = vka_shlib_key(md);
-        if (vka_rc_stage(key) == 7) return vka_rc_mesh_fb(p, i, key, gl_depth);
+        uint64_t key = vka_shlib_key(md); const int st = vka_rc_stage(key);
+        if (st == 7 && !mkey) { mi = i; mkey = key; }
+        else if (st == 6 && !tkey) { ti = i; tkey = key; }
     }
-    return NULL;
+    return mkey ? vka_rc_mesh_fb(p, mi, mkey, ti, tkey, gl_depth) : NULL;
 }
 // Lichii: the teardown (vka_dev.c vka_destroy, after the pipelines): every shader's modules, the static blocks, the tables
 void vka_shader_destroy(void) {

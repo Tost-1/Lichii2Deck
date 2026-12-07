@@ -68,8 +68,14 @@ typedef struct nvn_direct_shader_source {
     int (*texture_info)(void* context, uint32_t handle, uint32_t* nvn_target, int32_t* vk_format);
     /// Fritchii, mesh: emit the program as a compute shader writing the mesh emulation's blocks
     /// (Shader::Backend::SPIRV::MeshEmulationBlockWords) to its NVN_DIRECT_DESC_MESH_OUT buffer,
-    /// and the vertex shader that draws them (nvn_direct_shader::vs_spirv)
+    /// and the vertex shader that draws them (nvn_direct_shader::vs_spirv). Lichii, task: emit it
+    /// as a compute shader writing each workgroup's payload to its NVN_DIRECT_DESC_MESH_PAYLOAD
+    /// buffer (nvn_direct_shader::mesh_payload_words a workgroup, its mesh workgroup count at word 1)
     uint32_t mesh_fallback;
+    /// Lichii, mesh_fallback of a mesh program after a task program: the payload words of a task
+    /// workgroup (its task's nvn_direct_shader::mesh_payload_words); its workgroups find their
+    /// task and payload in the NVN_DIRECT_DESC_MESH_PAYLOAD, _OFFSETS and _ARGS buffers. 0: no task
+    uint32_t mesh_task_payload_words;
 } nvn_direct_shader_source;
 
 #define NVN_DIRECT_NVN2_CONTROL_SIZE 0xd8
@@ -85,6 +91,12 @@ enum {
     NVN_DIRECT_DESC_IMAGE,
     NVN_DIRECT_DESC_LOOP_GUARD,     ///< storage buffer whose first word a loop's safety check sets when it ends a loop (at first_binding + NVN_DIRECT_LOOP_GUARD_SLOT)
     NVN_DIRECT_DESC_MESH_OUT,       ///< Fritchii: the mesh emulation's output buffer (at first_binding + NVN_DIRECT_MESH_OUT_SLOT)
+    /// Lichii, the mesh emulation of a program with a task: the task payloads, the first mesh
+    /// workgroup of each task and the draw's arguments (Shader::RuntimeInfo::mesh_task_*_binding),
+    /// at first_binding + NVN_DIRECT_MESH_PAYLOAD_SLOT, _OFFSETS_SLOT and _ARGS_SLOT
+    NVN_DIRECT_DESC_MESH_PAYLOAD,
+    NVN_DIRECT_DESC_MESH_OFFSETS,
+    NVN_DIRECT_DESC_MESH_ARGS,
 };
 #define NVN_DIRECT_LOOP_GUARD_SLOT 62
 /// The texture and sampler pools a texture with the pool flag is read from, by the texture and sampler
@@ -105,6 +117,9 @@ enum {
     NVN_DIRECT_UNSUPPORTED_BYTE_ADDRESSED, ///< an image addressed in bytes
 };
 #define NVN_DIRECT_MESH_OUT_SLOT 63
+#define NVN_DIRECT_MESH_PAYLOAD_SLOT 59
+#define NVN_DIRECT_MESH_OFFSETS_SLOT 60
+#define NVN_DIRECT_MESH_ARGS_SLOT 61
 typedef struct nvn_direct_shader_desc {
     uint8_t kind;              ///< NVN_DIRECT_DESC_*
     uint8_t vk_type;           ///< VkDescriptorType
@@ -143,6 +158,7 @@ typedef struct nvn_direct_shader {
     uint32_t* vs_spirv;
     size_t vs_words;
     uint32_t mesh_block_words, mesh_group_vertices, mesh_topology;
+    uint32_t mesh_payload_words; ///< Lichii, task with mesh_fallback: the payload words a workgroup writes
     char error[256];           ///< why it was not translated
 } nvn_direct_shader;
 

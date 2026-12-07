@@ -120,6 +120,9 @@ Id WorkgroupX(EmitContext& ctx) {
 // Mesh emulation: the task workgroup's payload (its mesh workgroup count at word 1) goes to its
 // block of the task payload buffer, for the distribution pass and the mesh workgroups.
 void ComputeTaskEpilogue(EmitContext& ctx) {
+    if (!Sirit::ValidId(ctx.mesh_task_payload_buffer)) {
+        throw LogicError("Task emulation without a payload buffer");
+    }
     Barrier(ctx);
     const u32 stride{ctx.runtime_info.mesh_task_payload_stride};
     const u32 words{(std::min)(ctx.mesh_info.payload_words, stride)};
@@ -167,6 +170,11 @@ Id OutputWord(EmitContext& ctx, Id index) {
 /// slots past the primitive count get the marker the vertex shader culls.
 void ComputeMeshEpilogue(EmitContext& ctx) {
     const MeshInfo& mesh{ctx.mesh_info};
+    // An undefined buffer here would abort the process in Sirit (id 0), not fail the translation.
+    if (!Sirit::ValidId(ctx.mesh_output_buffer) || !Sirit::ValidId(ctx.mesh_attributes) ||
+        !Sirit::ValidId(ctx.mesh_map) || !Sirit::ValidId(ctx.mesh_primitive_count)) {
+        throw LogicError("Mesh emulation without its output buffer or stage buffers");
+    }
     Barrier(ctx);
     const u32 vertex_lines{static_cast<u32>(mesh.vertex_lines.size())};
     const u32 vertex_words{mesh.max_vertices * vertex_lines};
