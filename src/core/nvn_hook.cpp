@@ -106,6 +106,7 @@ struct State {
     VideoCore::PresentIntervals present_intervals;
     u64 start_holds{};
     u64 start_resets{};
+    u64 start_shown{}; ///< frames taken and shown at a hold's end (nvn_direct_present_take_ready)
     std::chrono::nanoseconds start_held{};
 
     Kernel::KProcess* process{};
@@ -937,7 +938,8 @@ void LogStubCensus(State& state, u64 present) {
 // interval from the previous deadline once its frame was handed to the presenter: the hold delays
 // the start of its next frame, never a frame that is ready, so frames start on an even cadence.
 // EDEN_NX2_NVN_PACE=0: not held, as before. Every 10 s: the intervals between its presents.
-void PaceDirectStart(Core::System& system, State& state, Service::Nx2PresentBookkeeping& present,
+// True when it held the present.
+bool PaceDirectStart(Core::System& system, State& state, Service::Nx2PresentBookkeeping& present,
                      bool paced) {
     const auto now = std::chrono::steady_clock::now();
     const u32 hz = Service::Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
@@ -949,20 +951,22 @@ void PaceDirectStart(Core::System& system, State& state, Service::Nx2PresentBook
     if (auto line = state.present_intervals.Note(now, interval)) {
         LOG_INFO(Core,
                  "NVN direct: game presents (10 s): {}; held for the {} Hz frame rate limit {} "
-                 "times, {:.1f} ms on average, {} restarts of the cadence ({}{})",
+                 "times, {:.1f} ms on average, {} restarts of the cadence, {} frames shown at the "
+                 "hold's end ({}{})",
                  *line, hz, state.start_holds,
                  state.start_holds
                      ? std::chrono::duration<double, std::milli>(state.start_held).count() /
                            static_cast<double>(state.start_holds)
                      : 0.0,
-                 state.start_resets, on ? "EDEN_NX2_NVN_PACE on" : "EDEN_NX2_NVN_PACE=0",
+                 state.start_resets, state.start_shown,
+                 on ? "EDEN_NX2_NVN_PACE on" : "EDEN_NX2_NVN_PACE=0",
                  paced ? ", paced by the speed or FPS limit" : unlocked ? "" : ", frame rate locked");
-        state.start_holds = state.start_resets = 0;
+        state.start_holds = state.start_resets = state.start_shown = 0;
         state.start_held = {};
     }
     if (!on || paced || !unlocked) {
         state.start_pacer = {};
-        return;
+        return false;
     }
     const auto step = state.start_pacer.Advance(now, interval);
     state.start_resets += step.reset;
@@ -971,7 +975,9 @@ void PaceDirectStart(Core::System& system, State& state, Service::Nx2PresentBook
         ++state.start_holds;
         state.start_held += wait;
         present.SleepFor(wait);
+        return true;
     }
+    return false;
 }
 
 void PresentDirect(Core::System& system, State& state) {
@@ -1004,7 +1010,10 @@ void PresentDirect(Core::System& system, State& state) {
     // The game's present waits for the previous frame's composite (as many images as the window
     // has are in flight between the replay and Lichii's presenter). The wait fails once the GPU
     // stopped (a sync request failed), and nothing is composited then, as in HardwareComposer.
-    if (acquired && system.GPU().WaitForComposite()) {
+    const auto composite = [&system](const nvn_direct_frame& frame) {
+        if (!system.GPU().WaitForComposite()) {
+            return;
+        }
         u32 crop_width = frame.crop[2] > 0 ? static_cast<u32>(frame.crop[2]) : frame.width;
         u32 crop_height = frame.crop[3] > 0 ? static_cast<u32>(frame.crop[3]) : frame.height;
         if (frame.crop[2] <= 0 && !Settings::IsDockedMode()) {
@@ -1038,12 +1047,29 @@ void PresentDirect(Core::System& system, State& state) {
                                                              Service::g_nx2_told_hdr.load()),
         }};
         system.GPU().RequestComposite(std::move(layers), {});
+    };
+    if (acquired) {
+        composite(frame);
     }
     present.Finish(own);
     const auto pacing =
         present.PresentInterval((frame.interval << 16) | 60, system.ApplicationProcess(), own, nullptr);
     present.PaceToVblank(pacing);
-    PaceDirectStart(system, state, present, pacing.has_value());
+    // Lichii: frames are taken a present late (nvn_direct_present_take's lag), so a hold here
+    // also kept this present's own frame, often filled during the hold, from the screen until
+    // the game's next present: up to an interval of latency. Shown at the hold's end instead when
+    // it is filled by then (EDEN_NX2_NVN_PACE_SHOW=0: at the next present, as before).
+    if (PaceDirectStart(system, state, present, pacing.has_value())) {
+        static const bool show = [] {
+            const char* const value = std::getenv("EDEN_NX2_NVN_PACE_SHOW");
+            return value == nullptr || std::atoi(value) != 0;
+        }();
+        nvn_direct_frame ready{};
+        if (show && nvn_direct_present_take_ready(&ready) != 0) {
+            ++state.start_shown;
+            composite(ready);
+        }
+    }
     {
         // Shown once paced to its vblank, as nx2:vi2's present records its timestamp recorder.
         std::scoped_lock lock{state.frames_mutex};

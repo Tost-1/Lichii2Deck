@@ -396,6 +396,9 @@ typedef struct nvn_direct_frame {
 /// the replay reached it and keeps a reference to it for Lichii. 0: nothing to show (the null
 /// backend, or a texture the replay never drew or uploaded).
 int nvn_direct_present_take(nvn_direct_frame* frame);
+/// Lichii: the present nvn_direct_present_take's lag left for its next call, if the replay has
+/// filled it already (never waits): 1 and the frame, as nvn_direct_present_take gives it.
+int nvn_direct_present_take_ready(nvn_direct_frame* frame);
 
 /// On Lichii's GPU thread, once per composite: the frame taken with id (the newest one held if it
 /// was let go already), once the GPU finished drawing it (waits, bounded). 0: no usable frame (none

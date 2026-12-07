@@ -196,18 +196,34 @@ static VkImageView frame_view(const vka_img* im, VkFormat format) {
     return vk.vkCreateImageView(V.dev, &vi, NULL, &v) ? VK_NULL_HANDLE : v;
 }
 
+// Fritchii: the image of the present before this one (FRITCHII_NVN_PRESENT_LAG, default 1; 0: this one). Waiting for this present's own
+// ticket held the game until the replay worker had recorded its whole frame (8.9 ms of each 20 ms frame in Ocarina of Time): with the
+// previous one, normally filled already, the game records its next frame meanwhile, at a frame of latency
+static int present_lag(void) { static int lag = -1; if (lag < 0) { const char *e = getenv("FRITCHII_NVN_PRESENT_LAG"); lag = e ? atoi(e) != 0 : 1; } return lag; }
+static uint64_t g_pending;   // (the presenting thread) the present the lag has not taken yet
+static int take_ticket(uint64_t tk, nvn_direct_frame* out);
 int nvn_direct_present_take(nvn_direct_frame* out) {
     memset(out, 0, sizeof *out);
     out->interval = t_interval ? t_interval : 1;
-    // Fritchii: the image of the present before this one (FRITCHII_NVN_PRESENT_LAG, default 1; 0: this one). Waiting for this present's own
-    // ticket held the game until the replay worker had recorded its whole frame (8.9 ms of each 20 ms frame in Ocarina of Time): with the
-    // previous one, normally filled already, the game records its next frame meanwhile, at a frame of latency
-    static int lag = -1; if (lag < 0) { const char *e = getenv("FRITCHII_NVN_PRESENT_LAG"); lag = e ? atoi(e) != 0 : 1; }
-    static uint64_t pending;
     uint64_t tk = t_ticket;
     t_ticket = 0;
-    if (lag) { const uint64_t now = tk; tk = pending; pending = now; }
+    if (present_lag()) { const uint64_t now = tk; tk = g_pending; g_pending = now; }
     if (!tk) return 0;
+    return take_ticket(tk, out);
+}
+// Lichii: the present the lag left for the next call, taken now if the replay has filled it (never waits). The frame pacer holds a game's present after it
+// (core/nvn_hook.cpp PaceDirectStart): a frame filled meanwhile is shown at the hold's end, not a whole game frame later at the next present
+int nvn_direct_present_take_ready(nvn_direct_frame* out) {
+    memset(out, 0, sizeof *out);
+    out->interval = t_interval ? t_interval : 1;
+    if (!present_lag() || !g_pending) return 0;
+    pthread_mutex_lock(&g_mu); const int filled = g_filled >= g_pending; pthread_mutex_unlock(&g_mu);
+    if (!filled) return 0;
+    const uint64_t tk = g_pending;
+    g_pending = 0;
+    return take_ticket(tk, out);
+}
+static int take_ticket(uint64_t tk, nvn_direct_frame* out) {
     pthread_mutex_lock(&g_mu);
     while (g_filled < tk && !vka_stopping()) pthread_cond_wait(&g_cv, &g_mu);
     const pres_t p = g_pres[tk % NPRES];
