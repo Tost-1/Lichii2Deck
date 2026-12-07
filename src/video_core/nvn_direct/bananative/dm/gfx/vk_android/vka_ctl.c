@@ -9,6 +9,7 @@
 //   "screenshot [p]"  the next presented game frame (the window texture, before the present's scaling) as a PNG, by default ctl-shot-<frame>.png beside the control file
 //   "stats"           one log line now: the last 60 frames' averages, the frame rate, placed memory, pipelines, the switches set live
 // Every answer is a log line starting "[vk] ctl:" (android/tools/nxctl.sh waits for them)
+// Lichii has no hle_hid.c: its reader is the control file below (EDEN_NX2_NVN_CTL)
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vk_android.h"
@@ -65,6 +66,8 @@ static const char *const g_restart[] = {"DM_VK_VALIDATE", "DM_VK_DRIVER", "DM_VK
 static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S", "DM_VK_HANG_EXIT", "DM_VK_FRAME_RATE", "DM_VK_FRAME_RATE_HOLD", "DM_VK_PCACHE_SAVE_S", "DM_VK_GPL_GIVEUP", "DM_VK_GPL_PROBE", "DM_VK_PREWARM_KEEP", "DM_VK_PRETRANSFORM", "DM_VK_TEX_TRACK",
                                      "DM_VK_CHUNK", "DM_VK_PASS_CLEARS", "DM_VK_PASS_KEEP", "DM_VK_DYN_FILTER", "DM_VK_PROF", "DM_VK_ROWS", "DM_VK_SYNCLOG", "DM_VK_UBWC", "DM_VK_IMG_UPGRADE", "DM_VK_DONE_LAST", "DM_VK_AFF_REPLAY", "DM_VK_AFF_ALL",
                                      "DM_VK_NANSCAN_DUMP", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_BAR_KEEP", "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN",
+                                     "DM_VK_ENC", "DM_VK_TEX_MEMO", "DM_VK_CHUNK_PASS", "EDEN_NX2_NVN_TEX_LOOKUP", "EDEN_NX2_NVN_ENC_SPIN_US", "EDEN_NX2_NVN_ENC_NAP_US", "EDEN_NX2_NVN_ENC_DRAIN",
+                                     "EDEN_NX2_NVN_WALK_PREFETCH",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 
@@ -146,7 +149,76 @@ static void stats_line(uint64_t f) {
     { char im[600]; vka_imem_stats(im, sizeof im); VLOG("ctl: %s", im); }
     { char bs[1000]; vka_tex_big_stats(bs, sizeof bs); if (bs[0]) VLOG("ctl: %s", bs); }
 }
+// ---------- Lichii: the control file ----------
+// EDEN_NX2_NVN_CTL=<path>: a thread reads that file once a second while a game runs on the direct NVN renderer. Each time its content changes:
+//   KEY=VALUE   a switch of the live table (g_live) takes that value from the next frame (dm_gfx_ctl_env), when it differs from the one the file set last ("KEY=": unset).
+//               A key taken out of the file, or the whole file, goes back to its value at the start. Other switches are refused (logged): they need a restart
+//   capture [n], stats, screenshot [path]   run once each time the line is new in the file
+//   # ...       a comment
+int dm_gfx_ctl(const char *line);
+static char g_cf_path[1024]; static int g_cf_started;
+static struct { char key[64], val[256], orig[256]; int orig_set, set, on; } g_cf[NOVR];   // the keys the file named (set: the file's value is applied; on: in the file now)
+static int g_ncf;
+static char *cf_trim(char *b) { while (*b == ' ' || *b == '\t') b++; size_t n = strlen(b); while (n && (b[n - 1] == ' ' || b[n - 1] == '\t' || b[n - 1] == '\r')) b[--n] = 0; return b; }
+static int cf_has_line(const char *text, const char *line) {   // line is one of text's lines (trimmed)
+    char b[512];
+    for (const char *p = text; *p;) {
+        const char *e = strchr(p, '\n'); size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n < sizeof b) { memcpy(b, p, n); b[n] = 0; if (!strcmp(cf_trim(b), line)) return 1; }
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+static void cf_switch(char *k, char *v, int fresh) {
+    if (!in(g_live, k)) { if (fresh) VLOG("ctl file: %s is not a live switch: set it in nx2_switches.txt and start the game again", k); return; }
+    if (strlen(k) >= sizeof g_cf[0].key || strlen(v) >= sizeof g_cf[0].val) { if (fresh) VLOG("ctl file: %s: key or value too long", k); return; }
+    int i = 0; while (i < g_ncf && strcmp(g_cf[i].key, k)) i++;
+    if (i == g_ncf) {
+        if (g_ncf == NOVR) { if (fresh) VLOG("ctl file: more than %d switches: %s left out", NOVR, k); return; }
+        memset(&g_cf[i], 0, sizeof g_cf[i]); snprintf(g_cf[i].key, sizeof g_cf[i].key, "%s", k); g_ncf++;
+        g_cf[i].orig_set = str_get(k, g_cf[i].orig, sizeof g_cf[i].orig);   // (its value before the file set it)
+    }
+    if (!g_cf[i].set || strcmp(g_cf[i].val, v)) { snprintf(g_cf[i].val, sizeof g_cf[i].val, "%s", v); g_cf[i].set = 1; dm_gfx_ctl_env(k, v); }
+    g_cf[i].on = 1;
+}
+static void cf_apply(const char *text, const char *old) {
+    for (int i = 0; i < g_ncf; i++) g_cf[i].on = 0;
+    char b[512];
+    for (const char *p = text; *p;) {
+        const char *e = strchr(p, '\n'); size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n < sizeof b) {
+            memcpy(b, p, n); b[n] = 0;
+            char *l = cf_trim(b); const int fresh = *l && *l != '#' && !cf_has_line(old, l);
+            char *eq = strchr(l, '=');
+            if (*l && *l != '#' && eq) { *eq = 0; cf_switch(cf_trim(l), cf_trim(eq + 1), fresh); }
+            else if (fresh && !dm_gfx_ctl(l)) VLOG("ctl file: \"%s\" is neither KEY=VALUE nor a command (capture [n], stats, screenshot [path])", l);
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    for (int i = 0; i < g_ncf; i++) if (g_cf[i].set && !g_cf[i].on) { g_cf[i].set = 0; dm_gfx_ctl_env(g_cf[i].key, g_cf[i].orig_set ? g_cf[i].orig : ""); }   // back to the start
+}
+static void *cf_main(void *arg) {
+    (void)arg; pthread_setname_np(pthread_self(), "vk-ctl");
+    enum { MAXF = 16384 };
+    static char cur[MAXF], old[MAXF]; old[0] = 0;
+    VLOG("ctl file: %s, read once a second (KEY=VALUE for live switches; capture [n], stats, screenshot [path])", g_cf_path);
+    while (!vka_leaving()) {
+        FILE *f = fopen(g_cf_path, "rb"); size_t n = 0;
+        if (f) { n = fread(cur, 1, MAXF - 1, f); fclose(f); }
+        cur[n] = 0;   // (no file: as an empty one, so every switch it set goes back to its start value)
+        if (strcmp(cur, old)) { cf_apply(cur, old); memcpy(old, cur, n + 1); }
+        for (int i = 0; i < 20 && !vka_leaving(); i++) usleep(50000);
+    }
+    return NULL;
+}
+
 void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
+    if (!g_cf_started) {   // (Lichii: the control file's reader, from a game's first frame)
+        g_cf_started = 1; const char *c = getenv("EDEN_NX2_NVN_CTL");
+        if (c && *c) { snprintf(g_cf_path, sizeof g_cf_path, "%s", c); if (vka_thread(cf_main, NULL, NULL)) VRED("ctl file: its reader was not started"); }
+    }
     snap(&g_rec[f % NREC], f);
     long c = atomic_load_explicit(&g_capture, memory_order_relaxed);
     if (c > 0) { if (!g_cap_from) { g_cap_from = f; g_cap_to = f + (uint64_t)c; VLOG("ctl: capture of frames %llu-%llu begins", (unsigned long long)f, (unsigned long long)(g_cap_to - 1)); } atomic_store(&g_capture, 0); }
@@ -179,7 +251,7 @@ static struct { int on, w, h, fmt, flip; uint64_t frame; char path[1024]; } g_re
 static char g_ctl_dir[1024];
 static void ctl_dir(void) {
     if (g_ctl_dir[0]) return;
-    const char *c = getenv("DM_CTL"); snprintf(g_ctl_dir, sizeof g_ctl_dir, "%s", c && *c ? c : getenv("HOME") ? getenv("HOME") : "/data/local/tmp/x");
+    const char *c = getenv("DM_CTL"); if (!c || !*c) c = getenv("EDEN_NX2_NVN_CTL"); snprintf(g_ctl_dir, sizeof g_ctl_dir, "%s", c && *c ? c : getenv("HOME") ? getenv("HOME") : "/data/local/tmp/x");
     char *s = strrchr(g_ctl_dir, '/'); if (s) *s = 0;
 }
 void dm_gfx_shot_at(long k, const char *path) {   // the Mac's "shot <path>" too (k: frames ahead; the next frame here)
