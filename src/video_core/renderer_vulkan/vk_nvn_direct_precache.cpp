@@ -7,8 +7,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -81,9 +83,17 @@ void NvnDirectShaders::LoadDiskResources(const Device& device, u64 title_id, std
         u64{Settings::values.disable_shader_loop_safety_checks.GetValue()},
         u64{Settings::values.renderer_debug.GetValue()},
     };
-    const u64 variant = Common::CityHash64WithSeed(
+    u64 variant = Common::CityHash64WithSeed(
         reinterpret_cast<const char*>(variant_inputs.data()), sizeof(variant_inputs),
         Common::CityHash64(reinterpret_cast<const char*>(uuid.data()), uuid.size()));
+    // Lichii: EDEN_NX2_TENSOR_DOT2=0 on a device with f16 dot products translates the software
+    // HMMA differently (TranslationVariant), so the marker follows it. Only then: the marker of
+    // every other run stays as it was.
+    const char* const dot2_env = std::getenv("EDEN_NX2_TENSOR_DOT2");
+    if (dot2_env != nullptr && std::string_view{dot2_env} == "0" &&
+        device.IsValveShaderMixedFloatDotProductSupported() && device.IsFloat16Supported()) {
+        variant ^= 0x9E3779B97F4A7C15ULL;
+    }
     const auto stamp =
         count ? Warm::CurrentWarmStamp(file, *count, device.GetDriverVersion(),
                                        device.GetDeviceID(), Warm::NativeWarmVersion, variant)
