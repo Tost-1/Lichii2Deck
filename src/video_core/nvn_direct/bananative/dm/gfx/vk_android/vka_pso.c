@@ -854,7 +854,7 @@ static int pw_rec_ok(const pwrec *r, const uint8_t *kb) {
 }
 static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_pw_buf; static size_t g_pw_len, g_pw_cap; static uint32_t g_pw_n; static int g_pw_dirty;   // every record (loaded, then new), under g_pw_mu
-static uint64_t *g_pw_set; static size_t g_pw_setcap, g_pw_setn;   // their hashes
+static uint64_t *g_pw_set; static size_t *g_pw_seto, g_pw_setcap, g_pw_setn;   // their hashes, and each one's record's offset in g_pw_buf
 static uint8_t *g_pw_load; static size_t g_pw_load_len; static uint32_t g_pw_load_n;   // the loaded records, read by the prewarm threads (not changed after pw_load)
 static _Atomic uint32_t g_pw_next, g_pw_done, g_pw_workers_done, g_pw_made, g_pw_had, g_pw_bad;
 static uint32_t g_pw_threads, g_pw_total; static uint64_t g_pw_t0;
@@ -865,16 +865,17 @@ void nvn_direct_prewarm_progress(uint32_t *done, uint32_t *total) {
     *done = atomic_load(&g_pw_workers_done) == g_pw_threads ? *total : atomic_load(&g_pw_done);
 }
 static size_t pw_size(const pwrec *r) { return sizeof *r + ((r->klen + 7) & ~(size_t)7); }
-static int pw_set_add(uint64_t h) {   // 1 = new
+static int pw_set_add(uint64_t h, size_t off, size_t *had) {   // 1 = new (its record goes at off); 0: *had is the record's offset (SIZE_MAX: none)
     if (!h) h = 1;
+    *had = SIZE_MAX;
     if (2 * (g_pw_setn + 1) > g_pw_setcap) {
-        size_t nc = g_pw_setcap ? 2 * g_pw_setcap : 1024; uint64_t *n = calloc(nc, sizeof *n); if (!n) return 0;
-        for (size_t i = 0; i < g_pw_setcap; i++) if (g_pw_set[i]) { size_t j = g_pw_set[i] & (nc - 1); while (n[j]) j = (j + 1) & (nc - 1); n[j] = g_pw_set[i]; }
-        free(g_pw_set); g_pw_set = n; g_pw_setcap = nc;
+        size_t nc = g_pw_setcap ? 2 * g_pw_setcap : 1024; uint64_t *n = calloc(nc, sizeof *n); size_t *no = calloc(nc, sizeof *no); if (!n || !no) { free(n); free(no); return 0; }
+        for (size_t i = 0; i < g_pw_setcap; i++) if (g_pw_set[i]) { size_t j = g_pw_set[i] & (nc - 1); while (n[j]) j = (j + 1) & (nc - 1); n[j] = g_pw_set[i]; no[j] = g_pw_seto[i]; }
+        free(g_pw_set); free(g_pw_seto); g_pw_set = n; g_pw_seto = no; g_pw_setcap = nc;
     }
     size_t j = h & (g_pw_setcap - 1);
-    for (; g_pw_set[j]; j = (j + 1) & (g_pw_setcap - 1)) if (g_pw_set[j] == h) return 0;
-    g_pw_set[j] = h; g_pw_setn++; return 1;
+    for (; g_pw_set[j]; j = (j + 1) & (g_pw_setcap - 1)) if (g_pw_set[j] == h) { *had = g_pw_seto[j]; return 0; }
+    g_pw_set[j] = h; g_pw_seto[j] = off; g_pw_setn++; return 1;
 }
 // Every record is kept in memory for the run (the loaded ones first, then the new ones); DM_VK_PREWARM_KEEP applies when the list is written (pw_save keeps the newest).
 // The cap was checked here against the count including the loaded records, so a list that had reached it took no new key ever again: it froze
@@ -890,8 +891,13 @@ static void pw_note(int kind, vka_shader *const sh[5], const void *kb, uint32_t 
     for (int i = 0; i < 5; i++) r.key[i] = sh[i] ? sh[i]->key : 0;
     r.gs_in = sh[2] ? sh[2]->gs_in : 0;
     uint64_t h = fnv(kb, klen, fnv(&r, sizeof r, 1469598103934665603ull));
+    size_t had;
     pthread_mutex_lock(&g_pw_mu);
-    if (pw_set_add(h)) { pw_append(&r, kb); g_pw_dirty = 1; }
+    if (pw_set_add(h, g_pw_len, &had)) { pw_append(&r, kb); g_pw_dirty = 1; }
+    // Lichii: a loaded record the prewarm threads found broken (its shaders not in the library: a build that changed the recompiler's stamp throws its translations
+    // away) is good again once the frame path made its pipeline. It stayed marked, so the save dropped it: in Ocarina of Time a run after such a build wrote a list of
+    // 4 keys where the earlier one had 1,443, and the next run made those pipelines on the frame path again
+    else if (had != SIZE_MAX && had + sizeof(pwrec) <= g_pw_len && g_pw_buf[had + offsetof(pwrec, bad)]) { g_pw_buf[had + offsetof(pwrec, bad)] = 0; g_pw_dirty = 1; }
     pthread_mutex_unlock(&g_pw_mu);
 }
 static void pw_load(void) {
@@ -912,7 +918,7 @@ static void pw_load(void) {
         if (!pw_rec_ok(&r, d + o + sizeof r)) { skipped++; o += pw_size(&r); n++; g_pw_dirty = 1; continue; }
         r.bad = 0;
         uint64_t hh = fnv(d + o + sizeof r, r.klen, fnv(&r, sizeof r, 1469598103934665603ull));
-        if (pw_set_add(hh)) pw_append(&r, d + o + sizeof r);
+        size_t had; if (pw_set_add(hh, g_pw_len, &had)) pw_append(&r, d + o + sizeof r);
         o += pw_size(&r); n++;
     }
     if (skipped) VLOG("prewarm list %s: %u records with impossible values skipped (dropped at the next save)", g_pw_path, skipped);
