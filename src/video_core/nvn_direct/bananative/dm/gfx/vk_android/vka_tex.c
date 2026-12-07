@@ -1727,8 +1727,8 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                 pthread_mutex_unlock(&g_tmu); nvn_pool_use(0); vka_fph_end(ff, VS_MAJF_TEX);
                 return NULL;
             }
-            if (im && tb && im->base) { const int bc = !f.astc_bw; g_trim_n[bc]++; g_trim_b[bc] += im->bytes; }
-            if (im && bc1x && im->f.bpb == 8) { g_bc1x_n++; g_bc1x_b += im->bytes; }
+            if (im && tb && im->base) { const int bc = !f.astc_bw; g_trim_n[bc]++; g_trim_b[bc] += im->bytes; im->made_as |= bc ? 1 : 2; }
+            if (im && bc1x && im->f.bpb == 8) { g_bc1x_n++; g_bc1x_b += im->bytes; im->made_as |= 4; }
             if (im && g_ev_gone[t->serial % 4096] == t->serial) { g_ev_gone[t->serial % 4096] = 0; g_ev_remade_n++; g_ev_remade_b += im->bytes; } }
         if (im && !im->inited) {
             im->vmin = view_vmin(im, vmin);
@@ -2207,8 +2207,35 @@ static int named_mark(vka_img **c, int nc) {   // caller holds g_tmu: the candid
     for (int k = m; k < nc; k++) c[k]->evmark = 0;
     return m;
 }
+// Lichii: the switches that decide how a texture's image is made, turned off live through the control file (EDEN_NX2_NVN_CTL): the images made the other way are let go of
+// as compaction does (their IDs written again, null until their next use) and made again from their storage at their next use, so one launch can compare both while the
+// player looks at the same thing. EDEN_NX2_NVN_TEX_TRIM_BC=0 or EDEN_NX2_NVN_TEX_TRIM=0: the textures made without their finest level; EDEN_NX2_NVN_ASTC_EXACT_ALPHA=0:
+// the ASTC ones made BC1 by the exact alpha test. Turned on again, the images made from then on follow it; those kept stay as they are
+static void remake_on_switch(void) {
+    static int last[3] = {-2, -2, -2};
+    const int now[3] = {VKA_ENV("EDEN_NX2_NVN_TEX_TRIM_BC", 1) != 0, VKA_ENV("EDEN_NX2_NVN_TEX_TRIM", -1) != 0, VKA_ENV("EDEN_NX2_NVN_ASTC_EXACT_ALPHA", 1) != 0};
+    unsigned bits = 0;
+    if (last[0] == 1 && !now[0]) bits |= 1;
+    if (last[1] == 1 && !now[1]) bits |= 1 | 2;
+    if (last[2] == 1 && !now[2]) bits |= 4;
+    memcpy(last, now, sizeof last);
+    if (!bits) return;
+    vka_mutex_lock(&g_tmu);
+    vka_img **c = malloc((size_t)(g_nlive ? g_nlive : 1) * sizeof *c); int nc = 0;
+    for (int i = 0; c && i < g_nlive; i++) { vka_img *im = g_live[i]; if ((im->made_as & bits) && !im->holds && !im->wb_pending && !im->gpu_owned && !im->vpool && !im->rs) c[nc++] = im; }
+    uint64_t freed = 0;
+    for (int k = 0; k < nc; k++) { vka_img *im = c[k]; const uint64_t bytes = im->bytes; int refs = im->refs;
+        redirty_ids(im);
+        for (size_t i = 0; i < g_mapcap && refs; i++) if (g_map[i].im == im && g_map[i].serial && g_map[i].serial != ~0ull) { map_del(g_map[i].serial); refs--; unref_locked(im); }
+        freed += bytes; }
+    free(c);
+    pthread_mutex_unlock(&g_tmu);
+    VLOG("a switch went off live (%s%s%s): %d images made the other way let go of (%.0f MiB), made again from their storage at their next use", bits & 1 ? "EDEN_NX2_NVN_TEX_TRIM_BC " : "",
+         bits & 2 ? "EDEN_NX2_NVN_TEX_TRIM " : "", bits & 4 ? "EDEN_NX2_NVN_ASTC_EXACT_ALPHA" : "", nc, freed / 1048576.0);
+}
 void vka_tex_budget(void) {
     if (++g_tick % 4) return;   // (the use read about once a frame)
+    remake_on_switch();
     { uint64_t vka_present_filled(void); g_tick_frame[(g_tick / 4) % 1024] = vka_present_filled() + 1; }
     uint64_t usage, budget;
     int have = vka_mem_budget(&usage, &budget);

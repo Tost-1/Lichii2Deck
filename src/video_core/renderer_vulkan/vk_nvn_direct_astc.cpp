@@ -370,16 +370,14 @@ void NvnDirectAstc::FlushSmall(VkCommandBuffer raw_cmdbuf) {
 
 // 1: no block has an alpha endpoint mode; 2 (Lichii): some have, but their alpha endpoints all
 // decode to 255, so every texel's alpha is 1 all the same (EDEN_NX2_NVN_ASTC_EXACT_ALPHA=0: not
-// looked at, those stay BC3); 0: alpha
+// looked at, those stay BC3; read at each call, live through EDEN_NX2_NVN_CTL); 0: alpha
 int NvnDirectAstc::IsOpaque(const void* blocks, size_t size) {
     static const bool enabled = [] {
         const char* value = std::getenv("EDEN_NX2_ASTC_BC1");
         return value == nullptr || value[0] != '0';
     }();
-    static const bool exact = [] {
-        const char* value = std::getenv("EDEN_NX2_NVN_ASTC_EXACT_ALPHA");
-        return value == nullptr || value[0] != '0';
-    }();
+    const char* const exact_value = std::getenv("EDEN_NX2_NVN_ASTC_EXACT_ALPHA");
+    const bool exact = exact_value == nullptr || exact_value[0] != '0';
     if (!enabled) {
         return 0;
     }

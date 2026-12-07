@@ -68,6 +68,10 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "DM_VK_NANSCAN_DUMP", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_BAR_KEEP", "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN",
                                      "DM_VK_ENC", "DM_VK_TEX_MEMO", "DM_VK_CHUNK_PASS", "EDEN_NX2_NVN_TEX_LOOKUP", "EDEN_NX2_NVN_ENC_SPIN_US", "EDEN_NX2_NVN_ENC_NAP_US", "EDEN_NX2_NVN_ENC_DRAIN",
                                      "EDEN_NX2_NVN_WALK_PREFETCH", "EDEN_NX2_NVN_PACE", "EDEN_NX2_NVN_PACE_ALIGN", "EDEN_NX2_NVN_PACE_SHOW", "EDEN_NX2_NVN_DISPLAY_HZ", "EDEN_NX2_NVN_RT_TINY_KB",
+                                     "EDEN_NX2_NVN_LET_GO", "EDEN_NX2_NVN_LET_GO_ZERO", "FRITCHII_RT_SUPERSEDE", "FRITCHII_RT_SUPERSEDE_IDLE", "EDEN_NX2_NVN_RT_SUPERSEDE_NAMED",
+                                     "EDEN_NX2_NVN_RT_COVER_PCT", "EDEN_NX2_NVN_RT_KEEP_MB", "EDEN_NX2_NVN_RT_PARK", "EDEN_NX2_NVN_RT_PARK_IDLE", "EDEN_NX2_NVN_RT_PARK_COVER_PCT",
+                                     "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_BC", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
+                                     "EDEN_NX2_NVN_IMEM_RT_BLOCKS",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 

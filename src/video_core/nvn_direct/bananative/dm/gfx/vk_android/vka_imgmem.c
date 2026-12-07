@@ -26,14 +26,14 @@ typedef struct iblock { struct iblock *next; VkDeviceMemory dm; uint32_t type, l
 // Lichii: images with attachment use (render targets, and the few uncompressed textures that may be drawn into) take blocks of their own (vka_imem_rt). Ocarina of
 // Time makes hundreds of targets at an area change and lets them go together, while its textures live on: in shared blocks the targets' room stayed allocated around
 // the textures left in each block (225-940 MiB free in blocks on the Steam Deck, blocks under half used holding idle targets beside live textures). Apart, the targets'
-// blocks empty together and go back to the driver. EDEN_NX2_NVN_IMEM_RT_BLOCKS=0 (read once): one set of blocks for all, as before
+// blocks empty together and go back to the driver. EDEN_NX2_NVN_IMEM_RT_BLOCKS=0 (live, for the images made from then on): one set of blocks for all, as before
 static iblock *g_blocks[4 * VK_MAX_MEMORY_TYPES];   // by (memory type * 2 + size class (0: 64 MiB blocks, 1: 256 MiB blocks)) * 2 + kind (1: attachment use)
 static pthread_mutex_t g_imu = PTHREAD_MUTEX_INITIALIZER;
 // Stats (under g_imu): blocks, images in blocks (count, units' bytes, the images' own sizes), dedicated allocations (count, bytes), blocks freed, block allocations that failed;
 // Lichii: blocks' and runs' bytes by kind
 static struct { uint64_t blocks, runs, run_bytes, req_bytes, ded, ded_bytes, freed, fail, block_bytes, kb[2], kr[2]; } S;
 _Thread_local int vka_imem_rt;
-static int rt_blocks(void) { static int v = -1; if (v < 0) v = VKA_ENV("EDEN_NX2_NVN_IMEM_RT_BLOCKS", 1) != 0; return v; }
+static int rt_blocks(void) { return VKA_ENV("EDEN_NX2_NVN_IMEM_RT_BLOCKS", 1) != 0; }   // (a block keeps its list: one made before a change is freed into it)
 
 // Shared memory for the image (it fits a block): 1, or 0 (a dedicated allocation)
 static int sharable(VkImage img, uint32_t type, const VkMemoryRequirements *mr) {
