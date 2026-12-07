@@ -27,6 +27,10 @@ void BlockRangeInformation<P>::AddRange(boost::icl::discrete_interval<P> range, 
     const P first_page = first >> PageBits;
     const P last_page = last >> PageBits;
     const Range entry{first, last, location};
+    if (last_page - first_page >= MaxPagesPerRange) {
+        large_ranges.push_back(entry);
+        return;
+    }
     for (P page = first_page;; ++page) {
         page_buckets[page].push_back(entry);
         if (page == last_page) {
@@ -38,27 +42,69 @@ void BlockRangeInformation<P>::AddRange(boost::icl::discrete_interval<P> range, 
 template<typename P>
 void BlockRangeInformation<P>::ClearCache() {
     page_buckets.clear();
+    large_ranges.clear();
 }
 
 template<typename P>
-void BlockRangeInformation<P>::EraseFromOtherPages(const Range& range, P already_erased_page) {
-    const P first_page = range.first >> PageBits;
-    const P last_page = range.last >> PageBits;
-    for (P page = first_page;; ++page) {
-        if (page != already_erased_page) {
-            if (auto it = page_buckets.find(page); it != page_buckets.end()) {
-                auto& vec = it->second;
-                std::erase_if(vec, [&](const Range& entry) {
-                    return entry.first == range.first && entry.last == range.last &&
-                           entry.location == range.location;
-                });
-                if (vec.empty()) {
-                    page_buckets.erase(it);
+void BlockRangeInformation<P>::EraseFromOtherPages(const std::vector<std::pair<Range, P>>& erased) {
+    if (erased.empty()) {
+        return;
+    }
+    if (erased.size() == 1) {
+        const auto& [range, already_erased_page] = erased[0];
+        const P first_page = range.first >> PageBits;
+        const P last_page = range.last >> PageBits;
+        for (P page = first_page;; ++page) {
+            if (page != already_erased_page) {
+                if (auto it = page_buckets.find(page); it != page_buckets.end()) {
+                    auto& vec = it->second;
+                    std::erase_if(vec, [&](const Range& entry) { return entry == range; });
+                    if (vec.empty()) {
+                        page_buckets.erase(it);
+                    }
                 }
             }
+            if (page == last_page) {
+                break;
+            }
         }
-        if (page == last_page) {
-            break;
+        return;
+    }
+
+    struct RangeHash {
+        size_t operator()(const Range& r) const noexcept {
+            size_t seed = 0;
+            ::Common::HashCombine(seed, r.first);
+            ::Common::HashCombine(seed, r.last);
+            ::Common::HashCombine(seed, r.location.Value());
+            return seed;
+        }
+    };
+
+    ::Common::unordered_set<Range, RangeHash> removed;
+    removed.reserve(erased.size());
+    ::Common::unordered_set<P> affected_pages;
+    for (const auto& [range, already_erased_page] : erased) {
+        removed.insert(range);
+        const P first_page = range.first >> PageBits;
+        const P last_page = range.last >> PageBits;
+        for (P page = first_page;; ++page) {
+            if (page != already_erased_page) {
+                affected_pages.insert(page);
+            }
+            if (page == last_page) {
+                break;
+            }
+        }
+    }
+
+    for (P page : affected_pages) {
+        if (auto it = page_buckets.find(page); it != page_buckets.end()) {
+            auto& vec = it->second;
+            std::erase_if(vec, [&](const Range& entry) { return removed.contains(entry); });
+            if (vec.empty()) {
+                page_buckets.erase(it);
+            }
         }
     }
 }
@@ -66,7 +112,7 @@ void BlockRangeInformation<P>::EraseFromOtherPages(const Range& range, P already
 template<typename P>
 ::Common::unordered_set<IR::LocationDescriptor> BlockRangeInformation<P>::InvalidateRanges(const boost::icl::interval_set<P>& invalidated) {
     ::Common::unordered_set<IR::LocationDescriptor> erase_locations;
-    if (page_buckets.empty() || invalidated.empty()) {
+    if ((page_buckets.empty() && large_ranges.empty()) || invalidated.empty()) {
         return erase_locations;
     }
 
@@ -82,27 +128,32 @@ template<typename P>
         const P first_page = first >> PageBits;
         const P last_page = last >> PageBits;
         if (first_page == last_page) {
-            auto it = page_buckets.find(first_page);
-            if (it == page_buckets.end()) {
-                return erase_locations;
-            }
-            std::vector<Range> cross_page_erased;
-            auto& vec = it->second;
-            std::erase_if(vec, [&](const Range& range) {
-                if (range.first <= last && first <= range.last) {
-                    erase_locations.insert(range.location);
-                    if ((range.first >> PageBits) != (range.last >> PageBits)) {
-                        cross_page_erased.push_back(range);
+            if (auto it = page_buckets.find(first_page); it != page_buckets.end()) {
+                std::vector<std::pair<Range, P>> cross_page_erased;
+                auto& vec = it->second;
+                std::erase_if(vec, [&](const Range& range) {
+                    if (range.first <= last && first <= range.last) {
+                        erase_locations.insert(range.location);
+                        if ((range.first >> PageBits) != (range.last >> PageBits)) {
+                            cross_page_erased.emplace_back(range, first_page);
+                        }
+                        return true;
                     }
-                    return true;
+                    return false;
+                });
+                if (vec.empty()) {
+                    page_buckets.erase(it);
                 }
-                return false;
-            });
-            if (vec.empty()) {
-                page_buckets.erase(it);
+                EraseFromOtherPages(cross_page_erased);
             }
-            for (const Range& range : cross_page_erased) {
-                EraseFromOtherPages(range, first_page);
+            if (!large_ranges.empty()) {
+                std::erase_if(large_ranges, [&](const Range& range) {
+                    if (range.first <= last && first <= range.last) {
+                        erase_locations.insert(range.location);
+                        return true;
+                    }
+                    return false;
+                });
             }
             return erase_locations;
         }
@@ -140,63 +191,76 @@ template<typename P>
         return erase_locations;
     }
 
-    std::vector<std::pair<Range, P>> cross_page_erased;
-    if (total_pages <= bucket_count) {
-        for (const Interval& iv : intervals) {
-            for (P page = iv.first_page;; ++page) {
-                if (auto it = page_buckets.find(page); it != page_buckets.end()) {
-                    auto& vec = it->second;
-                    std::erase_if(vec, [&](const Range& range) {
-                        if (range.first <= iv.last && iv.first <= range.last) {
+    if (!page_buckets.empty()) {
+        std::vector<std::pair<Range, P>> cross_page_erased;
+        if (total_pages <= bucket_count) {
+            for (const Interval& iv : intervals) {
+                for (P page = iv.first_page;; ++page) {
+                    if (auto it = page_buckets.find(page); it != page_buckets.end()) {
+                        auto& vec = it->second;
+                        std::erase_if(vec, [&](const Range& range) {
+                            if (range.first <= iv.last && iv.first <= range.last) {
+                                erase_locations.insert(range.location);
+                                if ((range.first >> PageBits) != (range.last >> PageBits)) {
+                                    cross_page_erased.emplace_back(range, page);
+                                }
+                                return true;
+                            }
+                            return false;
+                        });
+                        if (vec.empty()) {
+                            page_buckets.erase(it);
+                        }
+                    }
+                    if (page == iv.last_page) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            std::vector<P> empty_pages;
+            for (auto& [page, vec] : page_buckets) {
+                const auto first_iv = std::lower_bound(
+                    intervals.begin(), intervals.end(), page,
+                    [](const Interval& iv, P p) { return iv.last_page < p; });
+                if (first_iv == intervals.end() || first_iv->first_page > page) {
+                    continue;
+                }
+                std::erase_if(vec, [&](const Range& range) {
+                    for (auto iv = first_iv; iv != intervals.end() && iv->first_page <= page; ++iv) {
+                        if (range.first <= iv->last && iv->first <= range.last) {
                             erase_locations.insert(range.location);
                             if ((range.first >> PageBits) != (range.last >> PageBits)) {
                                 cross_page_erased.emplace_back(range, page);
                             }
                             return true;
                         }
-                        return false;
-                    });
-                    if (vec.empty()) {
-                        page_buckets.erase(it);
                     }
-                }
-                if (page == iv.last_page) {
-                    break;
+                    return false;
+                });
+                if (vec.empty()) {
+                    empty_pages.push_back(page);
                 }
             }
-        }
-    } else {
-        std::vector<P> empty_pages;
-        for (auto& [page, vec] : page_buckets) {
-            const auto first_iv = std::lower_bound(
-                intervals.begin(), intervals.end(), page,
-                [](const Interval& iv, P p) { return iv.last_page < p; });
-            if (first_iv == intervals.end() || first_iv->first_page > page) {
-                continue;
-            }
-            std::erase_if(vec, [&](const Range& range) {
-                for (auto iv = first_iv; iv != intervals.end() && iv->first_page <= page; ++iv) {
-                    if (range.first <= iv->last && iv->first <= range.last) {
-                        erase_locations.insert(range.location);
-                        if ((range.first >> PageBits) != (range.last >> PageBits)) {
-                            cross_page_erased.emplace_back(range, page);
-                        }
-                        return true;
-                    }
-                }
-                return false;
-            });
-            if (vec.empty()) {
-                empty_pages.push_back(page);
+            for (P page : empty_pages) {
+                page_buckets.erase(page);
             }
         }
-        for (P page : empty_pages) {
-            page_buckets.erase(page);
-        }
+
+        EraseFromOtherPages(cross_page_erased);
     }
 
-    for (const auto& [range, page] : cross_page_erased) {
-        EraseFromOtherPages(range, page);
+    if (!large_ranges.empty()) {
+        std::erase_if(large_ranges, [&](const Range& range) {
+            const auto first_iv = std::lower_bound(
+                intervals.begin(), intervals.end(), range.first,
+                [](const Interval& iv, P addr) { return iv.last < addr; });
+            if (first_iv != intervals.end() && first_iv->first <= range.last) {
+                erase_locations.insert(range.location);
+                return true;
+            }
+            return false;
+        });
     }
     return erase_locations;
 }

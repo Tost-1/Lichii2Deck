@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include <boost/icl/interval_set.hpp>
@@ -27,6 +28,7 @@ public:
 
 private:
     static constexpr unsigned PageBits = 12;
+    static constexpr P MaxPagesPerRange = 64;
 
     /// The guest code [first, last] a block was translated from, bucketed by 4 KiB page.
     /// Keeps per-block overhead low while making frequent IC IVAU cache-line invalidations O(1).
@@ -34,11 +36,16 @@ private:
         P first;
         P last;
         IR::LocationDescriptor location;
+
+        bool operator==(const Range&) const = default;
     };
 
-    void EraseFromOtherPages(const Range& range, P already_erased_page);
+    void EraseFromOtherPages(const std::vector<std::pair<Range, P>>& erased);
 
     ::Common::unordered_map<P, std::vector<Range>> page_buckets;
+    /// Fallback for oversized ranges (e.g. a block crossing a canonical PC boundary) so AddRange
+    /// never expands across an unbounded number of pages.
+    std::vector<Range> large_ranges;
 };
 
 }  // namespace Dynarmic::Backend
