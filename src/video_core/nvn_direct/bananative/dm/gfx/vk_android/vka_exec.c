@@ -1372,10 +1372,14 @@ static void label_op(const p_debug_label *l) {
 }
 static void labels_close(void) { for (; g_label_depth > 0; g_label_depth--) label_put(LABEL_POP, NULL); }
 // Walks w until its lists end
+// (Lichii: the next record's first two cache lines are fetched while this one is replayed: the game wrote them on another core.
+// EDEN_NX2_NVN_WALK_PREFETCH=0, read at each submission: not)
 static void walk(walk_t *w) {
+    const int pf = VKA_ENV("EDEN_NX2_NVN_WALK_PREFETCH", 1);
     while (w->n > 0) {
         const uint8_t *p = w->p[w->n - 1];
         op_hdr h; memcpy(&h, p, sizeof h);
+        if (pf) { __builtin_prefetch(p + h.size); __builtin_prefetch(p + h.size + 64); }   // (a prefetch never faults)
         const void *a = p + 8;
         int bar_kept = 0;   // a game barrier taken inside the open pass (vka_rp_game_barrier): no pass end, no full barrier
         if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) chunk_check();   // before a draw that opens a new pass
