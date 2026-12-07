@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
+#include <string>
 #include <thread>
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -234,6 +236,74 @@ void PhysicalCore::LogBacktrace(KernelCore& kernel) {
     }
 }
 
+namespace {
+
+// The guest cores' idle polls, counted by each core in its own line and logged every 10 s.
+struct alignas(64) IdleCount {
+    std::atomic<u64> idles{};
+    std::atomic<u64> hw{};      ///< woken in the hardware wait
+    std::atomic<u64> yielded{}; ///< woken while yielding
+    std::atomic<u64> yields{};
+    std::atomic<u64> blocked{};
+    std::atomic<u64> poll_ns{};
+};
+std::array<IdleCount, 8> g_idle_count;
+
+void Bump(std::atomic<u64>& counter, u64 by = 1) {
+    counter.store(counter.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
+}
+
+// EDEN_NX2_WAIT_SPIN_US: how much of an idle poll waits in hardware (Common::WaitForFlag), the
+// rest yielding. Unset: 20 us on a host of at most 8 hardware threads (the Deck: its 6 guest cores
+// spent 8-9 % of all its CPU time there while walking, beside a replay thread short of CPU),
+// elsewhere -1, the whole poll in hardware as before. Read again every 10 s (live).
+long long WaitSpinNs() {
+    const char* text = std::getenv("EDEN_NX2_WAIT_SPIN_US");
+    const long long us = text != nullptr && *text != '\0' ? std::strtoll(text, nullptr, 10)
+                         : std::thread::hardware_concurrency() <= 8 ? 20
+                                                                    : -1;
+    return us < 0 ? -1 : us * 1000;
+}
+constexpr long long Unread = -2;
+std::atomic<long long> g_wait_spin_ns{Unread}; ///< (read at the first idle: nx2_switches.txt is set by then)
+std::atomic<std::chrono::steady_clock::rep> g_idle_log_at{};
+
+void LogIdleCounts(std::chrono::steady_clock::time_point now) {
+    auto at = g_idle_log_at.load(std::memory_order_relaxed);
+    if (now.time_since_epoch().count() < at) {
+        return;
+    }
+    const auto next = (now + std::chrono::seconds{10}).time_since_epoch().count();
+    if (!g_idle_log_at.compare_exchange_strong(at, next, std::memory_order_relaxed) || at == 0) {
+        return; // (another core logs; the first call only starts the window)
+    }
+    static std::array<u64, 6> last{};
+    std::array<u64, 6> sum{};
+    for (const IdleCount& c : g_idle_count) {
+        sum[0] += c.idles.load(std::memory_order_relaxed);
+        sum[1] += c.hw.load(std::memory_order_relaxed);
+        sum[2] += c.yielded.load(std::memory_order_relaxed);
+        sum[3] += c.yields.load(std::memory_order_relaxed);
+        sum[4] += c.blocked.load(std::memory_order_relaxed);
+        sum[5] += c.poll_ns.load(std::memory_order_relaxed);
+    }
+    std::array<u64, 6> d{};
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        d[i] = sum[i] - last[i];
+    }
+    last = sum;
+    const long long spin_ns = g_wait_spin_ns.load(std::memory_order_relaxed);
+    LOG_INFO(Core_ARM,
+             "Guest cores idle (10 s): {} periods; woken in the hardware wait {}, while yielding {} "
+             "({} yields), blocked {}; {:.1f} ms polled in all; hardware wait {} "
+             "(EDEN_NX2_WAIT_SPIN_US)",
+             d[0], d[1], d[2], d[3], d[4], static_cast<double>(d[5]) / 1e6,
+             spin_ns < 0 ? std::string{"the whole poll"} : fmt::format("{} us", spin_ns / 1000));
+    g_wait_spin_ns.store(WaitSpinNs(), std::memory_order_relaxed);
+}
+
+} // Anonymous namespace
+
 void PhysicalCore::Idle(KernelCore& kernel) {
     // Guest job systems hand work between cores many times per frame; blocking at once adds the
     // host's thread wake-up latency to every handoff. EDEN_NX2_IDLE_SPIN_US=<n>: poll for up to
@@ -259,13 +329,38 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     const auto start = std::chrono::steady_clock::now();
     bool polled = false;
     std::chrono::steady_clock::rep interrupt_time{};
+    IdleCount& count = g_idle_count[std::min(m_core_index, g_idle_count.size() - 1)];
+    Bump(count.idles);
     if (limit.count() > 0) {
         if (m_idle_poll.count() <= 0 || m_idle_poll > limit) {
             m_idle_poll = limit;
         }
-        polled = Common::WaitForFlag(m_is_interrupted, start + m_idle_poll);
+        // Only the first EDEN_NX2_WAIT_SPIN_US of the poll waits in hardware; the rest yields the
+        // host CPU between checks, so a thread waiting for it (the replay, its encoder) runs there.
+        const auto poll_end = start + m_idle_poll;
+        long long hw_ns = g_wait_spin_ns.load(std::memory_order_relaxed);
+        if (hw_ns == Unread) {
+            hw_ns = WaitSpinNs();
+            g_wait_spin_ns.store(hw_ns, std::memory_order_relaxed);
+        }
+        const auto hw_end = hw_ns < 0 ? poll_end
+                                      : std::min(poll_end, start + std::chrono::nanoseconds{hw_ns});
+        polled = Common::WaitForFlag(m_is_interrupted, hw_end);
+        if (polled) {
+            Bump(count.hw);
+        } else if (hw_end < poll_end) {
+            do {
+                std::this_thread::yield();
+                Bump(count.yields);
+                polled = m_is_interrupted.load(std::memory_order_acquire);
+            } while (!polled && std::chrono::steady_clock::now() < poll_end);
+            if (polled) {
+                Bump(count.yielded);
+            }
+        }
     }
     if (!polled) {
+        Bump(count.blocked);
         std::unique_lock lk{m_guard};
         m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
         // Under m_guard, as Interrupt writes it: no later interrupt can replace it yet.
@@ -275,7 +370,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     const auto poll = m_idle_poll;
     if (limit.count() > 0) {
         m_idle_poll = Common::NextPollWindow(m_idle_poll, end - start, limit);
+        Bump(count.poll_ns, std::min<std::chrono::nanoseconds>(poll, end - start).count());
     }
+    LogIdleCounts(end);
 
     if (!m_idle_stats) {
         return;
