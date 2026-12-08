@@ -3722,6 +3722,33 @@ private:
                m_dropped_in_a_row < MaxDroppedInARow && front.pts + m_frame_interval < *due;
     }
 
+    // Once a second while late frames were dropped, what the decoder did meanwhile: tells a
+    // decoder short of CPU, images given back late and a client taking frames slowly apart.
+    // Silent otherwise (m_mutex held).
+    void LogDrops() {
+        auto& w = m_drop_window;
+        const s64 now = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+        if (w.start_us != 0 && now - w.start_us < 1'000'000) {
+            return;
+        }
+        const u64 dropped = m_frames_dropped - w.dropped_before;
+        if (w.start_us != 0 && dropped != 0) {
+            const auto per = [](s64 us, u64 n) { return n ? us / 1000.0 / n : 0.0; };
+            LOG_INFO(Service,
+                     "{} late frames dropped: in {} ms {} decoded ({:.1f} ms a frame), {} "
+                     "written ({:.1f} ms a frame, {:.1f} ms waiting for images given back), {} "
+                     "dropped, {} taken by the client; it holds {} of {} images; queued {} "
+                     "inputs, {} decoded",
+                     GetServiceName(), (now - w.start_us) / 1000, w.decoded,
+                     per(w.decode_us, w.decoded), w.written, per(w.write_us, w.written),
+                     w.release_wait_us / 1000.0, dropped, w.acquired, ClientHeldImages(),
+                     m_registered.size(), m_inputs.Size(), m_decoded.size());
+        }
+        w = {.start_us = now, .dropped_before = m_frames_dropped};
+    }
+
     // Output images the client has acquired and not given back yet (m_mutex held).
     size_t ClientHeldImages() const {
         const size_t ours = m_free.size() + m_outputs.size();
@@ -3758,6 +3785,7 @@ private:
             if (!m_outputs.empty()) {
                 output = m_outputs.front();
                 m_outputs.pop_front();
+                ++m_drop_window.acquired;
                 m_clock.Acquired(HostTimeUs(), output->pts, PauseEndUs(),
                                  Core::g_nx2_present_count.load(std::memory_order_relaxed));
                 m_acquired_image = output->image;
@@ -3828,11 +3856,22 @@ private:
                     m_release_fences.erase(it);
                 }
                 lk.unlock();
+                const auto wait_start = std::chrono::steady_clock::now();
                 if (fence) {
                     WaitForRelease(*fence);
                 }
+                const auto write_start = std::chrono::steady_clock::now();
                 const auto [width, height] = WriteImage(decoder.get(), image, frame, bytes);
+                const auto write_end = std::chrono::steady_clock::now();
                 lk.lock();
+                ++m_drop_window.written;
+                m_drop_window.release_wait_us +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(write_start - wait_start)
+                        .count();
+                m_drop_window.write_us +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(write_end - write_start)
+                        .count();
+                LogDrops();
                 // Even an image written during a flush counts: the client waits for its value.
                 m_outputs.push_back({image, width, height, frame.pts, frame.end});
                 if (frame.end) {
@@ -3906,6 +3945,9 @@ private:
                                        .count();
             lk.lock();
             m_decoded_frames += pictures.size();
+            m_drop_window.decoded += pictures.size();
+            m_drop_window.decode_us += decode_us;
+            LogDrops();
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service,
                          "nx2:vdec trace decode syncpoint={} codec={} open={} pts={} eos={} "
@@ -4136,6 +4178,17 @@ private:
     u64 m_frame_interval{16667}; ///< us, from consecutive decoded frames
     u64 m_last_decoded_pts{};
     u32 m_dropped_in_a_row{};
+    struct DropWindow {
+        s64 start_us{}; ///< steady clock; 0: not started
+        u64 dropped_before{};
+        u64 decoded{};
+        u64 written{};
+        u64 acquired{};
+        s64 decode_us{};
+        s64 write_us{};
+        s64 release_wait_us{};
+    };
+    DropWindow m_drop_window; ///< LogDrops
     std::optional<std::pair<s64, u64>> m_stream_start; ///< Host time (us) and pts of its first frame
     Nx2VideoInputQueue m_inputs;
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image

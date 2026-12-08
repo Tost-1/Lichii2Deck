@@ -43,6 +43,7 @@
 #include "core/hle/service/nx2_present.h"
 #include "video_core/display_cadence.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/nx2_stutter_trace.h"
 #include "video_core/present_intervals.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
@@ -1048,6 +1049,11 @@ void PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
 
 void PresentDirect(Core::System& system, State& state) {
     const auto entered = std::chrono::steady_clock::now();
+    // EDEN_NX2_STUTTER_TRACE: frames are the game's presents here, not the composites (the
+    // renderer leaves them to this under Direct NVN), so a game-late frame shows its JIT work
+    if (VideoCommon::StutterTrace::Enabled()) {
+        VideoCommon::StutterTrace::OnPresent();
+    }
     // EDEN_NX2_NVN_PACE_TRACE=<n> (live): one line for each of the next n frames composited, from
     // each new value (VideoCore::DisplayCadence::ArmTrace)
     if (const int trace = LiveSwitch("EDEN_NX2_NVN_PACE_TRACE", 0); trace != state.pace_trace) {

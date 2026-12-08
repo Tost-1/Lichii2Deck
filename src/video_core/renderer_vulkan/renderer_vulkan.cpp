@@ -684,7 +684,8 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         return;
     }
 
-    if (VideoCommon::StutterTrace::Enabled()) {
+    // (Under Direct NVN the game's presents are the frames: Core::NvnHook::PresentDirect)
+    if (VideoCommon::StutterTrace::Enabled() && !device.IsNvnDirect()) {
         VideoCommon::StutterTrace::OnPresent();
     }
     RenderScreenshot(framebuffers);
