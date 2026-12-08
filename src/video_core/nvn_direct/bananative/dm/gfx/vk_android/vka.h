@@ -303,6 +303,7 @@ void *vka_mem_mapped(size_t n);   // no placed maps: a mapped allocation as a se
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max);   // the placed segments by address (guest range and device address); the count
 uint64_t vka_mem_place_ticket(void);   // Lichii: the last pool placement queued for the placer thread (vka_worker.c stamps each submission with it)
 void vka_mem_place_upto(uint64_t tk);  // Lichii: the replay thread records a submission stamped tk (vka_mem_chunks waits for the placements up to it)
+uint64_t vka_mem_place_due(void);     // Lichii: the last queued placement this thread's raw global memory table must hold (vka_draw.c gmem_map keeps a table built after it)
 uint64_t vka_mem_placed_bytes(uint64_t *peak);     // bytes of placed Vulkan memory now (and the peak)
 
 // ---------- Textures (vka_tex.c) ----------
