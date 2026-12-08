@@ -557,6 +557,9 @@ struct GPU::Impl {
         pending_composite_fence = RequestSyncOperation(
             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
              composite_fences = std::move(fences), done = std::move(on_composited)] {
+                if (auto* const rasterizer = renderer->ReadRasterizer()) {
+                    rasterizer->OnBackFrameBoundary();
+                }
                 if (num_fences == 0) {
                     CompositeOnOwner(composite_layers, done);
                     return;

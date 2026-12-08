@@ -616,7 +616,7 @@ bool GpuSplit::Drain(DrainSite site) {
                 return true;
             }
             if (!hook_asked) {
-                RequestIdleHook();
+                RequestBackQuiet();
                 hook_asked = true;
             }
             if (spins < 16384) {

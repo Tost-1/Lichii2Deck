@@ -828,6 +828,22 @@ public:
             wake.notify_one();
         }
     }
+    /// Front: ends the back's idle spin so it runs its idle hook and marks back_quiet at once,
+    /// while also signaling GPURender's flush hook when active.
+    void RequestBackQuiet() {
+        if (render_flush_active.load(std::memory_order_acquire)) {
+            render_flush_requested.store(true, std::memory_order_seq_cst);
+            if (render_sleeping.load(std::memory_order_seq_cst)) {
+                render_wake.fetch_add(1, std::memory_order_seq_cst);
+                render_wake.notify_one();
+            }
+        }
+        hook_requested.store(true, std::memory_order_seq_cst);
+        if (back_waiting.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            wake.notify_one();
+        }
+    }
 
     /// Starts the back thread once the split is wanted (EDEN_NX2_SPLIT=1, a Switch 2 title,
     /// Vulkan). Called by the front between commands.
@@ -1109,7 +1125,7 @@ public:
             return;
         }
         Count(g_acquire_stats.settles);
-        RequestIdleHook();
+        RequestBackQuiet();
     }
     /// Logs g_acquire_stats every 10 s (front, while they count).
     void ReportAcquire();

@@ -1124,7 +1124,8 @@ bool DeviceMemoryManager<Traits>::CollectReadableHostSpans(
                     return false;
                 }
             }
-            const size_t skip = (std::min)(Memory::LICHII_PAGESIZE - page_offset, remaining);
+            const size_t skip =
+                (std::min<size_t>)(Memory::LICHII_PAGESIZE - page_offset, remaining);
             page_index += 1;
             page_offset = 0;
             remaining -= skip;

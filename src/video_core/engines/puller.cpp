@@ -200,17 +200,20 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         if (VideoCommon::g_acquire_counting && Nx2MirrorShadow::Get().Diverts(*device)) {
             CountShadowOutlook(acquire, settled, why);
         }
-        if (settled && acquire.Matches(settled->value)) {
-            if (!settled->release) {
-                return AcquireCheck::Met;
+        if (settled) {
+            if (acquire.Matches(settled->value)) {
+                if (!settled->release) {
+                    return AcquireCheck::Met;
+                }
+                release = *settled->release;
+                return AcquireCheck::MetByQueued;
             }
-            release = *settled->release;
-            return AcquireCheck::MetByQueued;
+            // The word is settled (no queued write can change it) and does not match yet: wait
+            // without draining, using the 1 ms safety valve as WaitsToReach does.
+            return AcquireCheck::NotMet;
         }
         VideoCommon::Count(stats.drain_operation);
-        if (!settled) {
-            VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
-        }
+        VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
         return AcquireCheck::Drain;
     }
     auto queued = split.QueuedSemaphoreWriteAt(*device);

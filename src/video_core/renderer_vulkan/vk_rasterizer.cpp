@@ -4143,6 +4143,16 @@ void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
                                              VideoCommon::ObtainBufferOperation::DoNothing));
         }
     });
+    bool any_target = false;
+    for (const auto& [buffer, offset] : targets) {
+        if (buffer != nullptr) {
+            any_target = true;
+            break;
+        }
+    }
+    if (!any_target) {
+        return;
+    }
     u64 total_size = 0;
     for (const PayloadSync& sync : syncs) {
         total_size += sync.size;
@@ -4246,21 +4256,12 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
         const u64 size = wide ? 16 : 4;
         auto& split = GpuSplit::Get();
         VideoCommon::Nx2FastDraw::NoteSync();
-        const bool post_behind = split.Guarding() && split.Posts(GpuSplit::PostedOp::PayloadWrite);
-        const auto where = post_behind ? GpuSplit::PayloadWrite::Posted
-                           : split.Guarding() ? GpuSplit::PayloadWrite::LentBehind
+        const auto where = split.Guarding() ? GpuSplit::PayloadWrite::LentBehind
                            : VideoCore::ReadDownloadsMayCover(*cpu_addr, size)
                                ? GpuSplit::PayloadWrite::LentDownload
                                : GpuSplit::PayloadWrite::OnBack;
         split.NotePayloadOnBack(where);
-        if (where == GpuSplit::PayloadWrite::Posted) {
-            split.MarkGuestWrite();
-            split.PostOp(GpuSplit::PostedOp::PayloadWrite,
-                         [this, gpu_addr, cpu_addr = *cpu_addr, payload, wide, mirrored] {
-                             query_cache.WriteImmediate(gpu_addr, cpu_addr, payload, wide,
-                                                        mirrored);
-                         });
-        } else if (where != GpuSplit::PayloadWrite::OnBack) {
+        if (where != GpuSplit::PayloadWrite::OnBack) {
             split.LendRender(
                 [&] { query_cache.WriteImmediate(gpu_addr, *cpu_addr, payload, wide, mirrored); });
         } else {
@@ -6207,8 +6208,6 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 
 void RasterizerVulkan::TickFrameRender() {
     frame_dump.TickFrame();
-    oot_back_camera_area = 0;
-    oot_back_actor_captured = false;
     ++render_trace_frame;
     render_trace_draws = 0;
     render_trace_clears = 0;
@@ -6277,7 +6276,13 @@ void RasterizerVulkan::TickFrameRender() {
     scheduler.JoinRecorders();
 }
 
+void RasterizerVulkan::OnBackFrameBoundary() {
+    oot_back_camera_area = 0;
+    oot_back_actor_captured = false;
+}
+
 void RasterizerVulkan::TickFrameBackFull() {
+    OnBackFrameBoundary();
     VideoCommon::GpuSplit::CheckParked(VideoCommon::GpuSplit::Unparked::FrameTick);
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
