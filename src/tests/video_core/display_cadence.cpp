@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cmath>
+#include <iterator>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -320,4 +321,99 @@ TEST_CASE("Direct NVN composites held to the grid show every 3 vblanks",
         }
         last = shown;
     }
+}
+
+namespace {
+/// Where present waits ended off the vblank they showed at, in ms: intervals of 3 vblanks at
+/// 90 Hz off by up to 1.6 ms, within 60 Hz's tolerance and a third of them outside 90 Hz's.
+constexpr double Jitter[] = {1.6, 0.0, 0.5, 0.1, 1.6, 0.1, 0.4, 0.2, -0.1, 0.3, 1.0, 0.3};
+
+/// `frames` frames held to the grid: shown every 33.3 ms after `vblank` ms, the time of the last.
+/// Every `late_every`th present wait ends 1.5 vblanks late (intervals of 4.5 and 1.5 vblanks,
+/// which 90 Hz does not fit). `check(i)` after each.
+template <typename Check>
+void HeldToGrid(Estimator& estimator, double& vblank, int frames, int late_every, Check&& check) {
+    for (int i = 0; i < frames; ++i) {
+        vblank += 3 * PeriodMs;
+        double shown = vblank + Jitter[i % std::size(Jitter)];
+        if (late_every > 0 && i % late_every == late_every - 1) {
+            shown += 1.5 * PeriodMs;
+        }
+        (void)estimator.Note(At(shown - 15.0), At(shown), false);
+        check(i);
+    }
+}
+
+/// 30 fps unevenly on `display` from `queued` ms: intervals of 2, 3 and 4 vblanks at 90 Hz.
+void Uneven(Estimator& estimator, Display& display, double& queued, int frames) {
+    const double gaps[] = {33.3, 25.0, 41.0, 33.3, 30.0, 36.0, 24.0, 42.0};
+    for (int i = 0; i < frames; ++i) {
+        queued += gaps[i % 8];
+        (void)estimator.Note(At(queued), At(display.Show(queued)));
+    }
+}
+} // namespace
+
+TEST_CASE("Direct NVN keeps 90 Hz while frames held to the grid show every 3 vblanks",
+          "[video_core][display_cadence]") {
+    // Intervals of 3 vblanks at 90 Hz are 2 at 60 Hz and 4 at 120 Hz: no evidence for either.
+    // With present waits jittered, 60 Hz's wider tolerance fitted more of them and took the
+    // period every 20-60 s.
+    Estimator estimator;
+    estimator.LimitRate(125.0);
+    Display display;
+    double queued = 1000.0;
+    Uneven(estimator, display, queued, 64);
+    REQUIRE(std::abs(estimator.PeriodNs() - 1e9 / 90.0) < 1.0);
+    double vblank = display.last;
+    std::size_t changed = 0;
+    HeldToGrid(estimator, vblank, 3000, 50, [&changed, &estimator](int) {
+        changed += std::abs(estimator.PeriodNs() - 1e9 / 90.0) >= 1.0;
+    });
+    REQUIRE(changed == 0);
+}
+
+TEST_CASE("Direct NVN learns 90 Hz from frames held to the grid every 3 vblanks",
+          "[video_core][display_cadence]") {
+    // No rate known: an interval of 2 vblanks and one of 4, then 3 vblanks for good. The period
+    // first learnt is the frames' 33.3 ms; 90 Hz fits all 60 and 120 Hz fit, and the 2 and 4.
+    Estimator estimator;
+    estimator.LimitRate(125.0);
+    double vblank = 1000.0;
+    for (const int vblanks : {3, 2, 4}) {
+        vblank += vblanks * PeriodMs;
+        (void)estimator.Note(At(vblank - 15.0), At(vblank), false);
+    }
+    std::size_t changed = 0;
+    HeldToGrid(estimator, vblank, 3000, 0, [&changed, &estimator](int i) {
+        if (i >= 64) {
+            changed += std::abs(estimator.PeriodNs() - 1e9 / 90.0) >= 1.0;
+        }
+    });
+    REQUIRE(changed == 0);
+}
+
+TEST_CASE("Direct NVN learns a display that went from 90 to 60 Hz with frames held to the grid",
+          "[video_core][display_cadence]") {
+    Estimator estimator;
+    estimator.LimitRate(125.0);
+    Display display;
+    double queued = 1000.0;
+    Uneven(estimator, display, queued, 64);
+    double vblank = display.last;
+    HeldToGrid(estimator, vblank, 600, 0, [](int) {});
+    REQUIRE(std::abs(estimator.PeriodNs() - 1e9 / 90.0) < 1.0);
+    // At 60 Hz: intervals of 1 and 3 vblanks, which 90 Hz does not fit.
+    display.period = 1000.0 / 60.0;
+    display.last = 0;
+    queued = vblank + 100.0;
+    Uneven(estimator, display, queued, 200);
+    REQUIRE(std::abs(estimator.PeriodNs() - 1e9 / 60.0) < 1.0);
+    // Held to its grid every 2 vblanks: it stays.
+    vblank = display.last;
+    std::size_t changed = 0;
+    HeldToGrid(estimator, vblank, 3000, 0, [&changed, &estimator](int) {
+        changed += std::abs(estimator.PeriodNs() - 1e9 / 60.0) >= 1.0;
+    });
+    REQUIRE(changed == 0);
 }

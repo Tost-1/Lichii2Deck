@@ -254,14 +254,18 @@ private:
         }
     }
 
-    /// How many of the recent intervals are whole multiples of `p`.
-    std::size_t Fits(double p) const {
+    /// How many of the recent intervals are whole multiples of `p` (within `tolerance` ns of one).
+    std::size_t Fits(double p, double tolerance) const {
         std::size_t fits = 0;
         for (std::size_t i = 0; i < recent_n; ++i) {
             const double n = std::round(recent[i] / p);
-            fits += n >= 1 && std::abs(recent[i] - n * p) < FitShare * p;
+            fits += n >= 1 && std::abs(recent[i] - n * p) < tolerance;
         }
         return fits;
+    }
+
+    std::size_t Fits(double p) const {
+        return Fits(p, FitShare * p);
     }
 
     /// A period may replace the one learned: once 16 intervals were seen, only when it fits most of
@@ -278,30 +282,64 @@ private:
         return false;
     }
 
-    /// Every 16 intervals: the common panel rate that fits the most recent intervals (of those
-    /// within a sixteenth of the most, the lowest rate) replaces the period when it fits clearly
-    /// more of them (an eighth). A wrong period no other interval leaves a remainder for, or a
-    /// display that changed its rate, is learnt again this way.
+    /// Every 16 intervals: of the common panel rates that fit most of the recent intervals, the one
+    /// that fits the most replaces the period when it fits clearly more of them (an eighth). A
+    /// wrong period no other interval leaves a remainder for, or a display that changed its rate,
+    /// is learnt again this way. The rates are compared at one tolerance (the shortest period's):
+    /// at its own, 60 Hz took intervals of 33.3 ms jittered by 1.5 ms that 90 Hz did not, and on a
+    /// 90 Hz display with frames held to the grid it replaced 90 Hz every 20-60 s. Of the rates
+    /// within a sixteenth of the most, the highest one that is not a whole multiple of another:
+    /// intervals of 3 vblanks at 90 Hz fit 60 and 120 Hz as well, and only 90 Hz fits the 2 and 4
+    /// vblank ones.
     void Refit() {
+        std::array<bool, CommonRates.size()> fit{};
+        double shortest = period > 0 ? period : MaxPeriod;
+        for (std::size_t i = 0; i < CommonRates.size(); ++i) {
+            const double p = 1e9 / CommonRates[i];
+            if (p >= MinPeriod && p <= MaxPeriod && SeenWhole(p) && Fits(p) * 2 > recent_n) {
+                fit[i] = true;
+                shortest = std::min(shortest, p);
+            }
+        }
+        const double tolerance = FitShare * shortest;
         std::array<std::size_t, CommonRates.size()> fits{};
         std::size_t most = 0;
         for (std::size_t i = 0; i < CommonRates.size(); ++i) {
-            const double p = 1e9 / CommonRates[i];
-            if (p >= MinPeriod && p <= MaxPeriod && SeenWhole(p)) {
-                fits[i] = Fits(p);
+            if (fit[i]) {
+                fits[i] = Fits(1e9 / CommonRates[i], tolerance);
                 most = std::max(most, fits[i]);
             }
         }
-        if (most * 2 <= recent_n) {
+        if (most == 0) {
             return;
         }
-        std::size_t best = 0;
-        while (fits[best] + recent_n / 16 < most) {
-            ++best;
+        const auto near = [&](std::size_t i) { return fit[i] && fits[i] + recent_n / 16 >= most; };
+        std::size_t best = CommonRates.size();
+        for (std::size_t i = CommonRates.size(); i-- > 0 && best == CommonRates.size();) {
+            bool multiple = false;
+            for (std::size_t j = 0; j < i; ++j) {
+                const double m = CommonRates[i] / CommonRates[j];
+                multiple |= near(j) && std::abs(m - std::round(m)) < 0.01;
+            }
+            if (near(i) && !multiple) {
+                best = i;
+            }
         }
         const double p = 1e9 / CommonRates[best];
-        if (period > 0 && (std::abs(p - period) < 1e-3 * p || most < Fits(period) + recent_n / 8)) {
-            return;
+        if (period > 0) {
+            if (std::abs(p - period) < 1e-3 * p) {
+                return;
+            }
+            // A learned period that is no common rate and a whole multiple of p (a cadence of
+            // frames, 33.3 ms at 30 fps) is replaced by p when p fits as many: p fits all it fits.
+            const double m = period / p;
+            const bool common = std::any_of(CommonRates.begin(), CommonRates.end(), [&](double hz) {
+                return std::abs(1e9 / hz - period) < 1e-3 * period;
+            });
+            const bool cadence = !common && m > 1.5 && std::abs(m - std::round(m)) < FitShare;
+            if (fits[best] < Fits(period, tolerance) + (cadence ? 0 : recent_n / 8)) {
+                return;
+            }
         }
         Learn(p);
         candidate_hits = 0;
