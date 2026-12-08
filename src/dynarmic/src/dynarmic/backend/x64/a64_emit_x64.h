@@ -130,6 +130,10 @@ public:
     void EmitExclusiveReadMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
     void EmitExclusiveWriteMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
+    using AtomicFallbackFn = bool (*)(const A64::UserConfig*, u64, u64*, const u32*);
+    void EmitAtomicNotRetired(IR::Inst* inst);
+    void EmitAtomicStubCall(IR::Inst* inst, Xbyak::Reg64 result, AtomicFallbackFn fallback);
+    void EmitAtomicHostCall(A64EmitContext& ctx, IR::Inst* inst, AtomicFallbackFn fallback);
     template<std::size_t bitsize, bool is_add>
     void EmitAtomicRmw(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize>

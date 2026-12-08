@@ -653,10 +653,13 @@ static void A64GetSetElimination(IR::Block& block) {
             break;
         }
         default: {
-            if (ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
+            // An LSE atomic that does not retire leaves the block at its own PC (x64), so every
+            // store before it must reach the JIT state.
+            const bool atomic = IsExclusiveMemoryRead(opcode) && IsExclusiveMemoryWrite(opcode);
+            if (atomic || ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
                 nzcv_valid = false;
             }
-            if (ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
+            if (atomic || ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
                 reg_valid = 0;
                 vec_valid = 0;
                 sp_valid = false;

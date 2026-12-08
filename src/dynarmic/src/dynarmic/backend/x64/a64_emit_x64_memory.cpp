@@ -472,11 +472,18 @@ bool CallMemoryWriteExclusive(const A64::UserConfig& conf, u64 vaddr, mcl::unsig
     }
 }
 
-template<std::size_t bitsize, bool is_add>
-u64 AtomicRmwFallback(const A64::UserConfig* conf, u64 vaddr, u64 operand, const u32* halt_reason) {
+// Returns false when the instruction must not retire: a memory abort is pending after the read,
+// or the exclusive store failed while a halt is pending. As with the exclusive load/store loop
+// this replaces, Run then returns at the instruction with no register changed. Other failed
+// stores retry. On success *value is the old memory value.
+template<std::size_t bitsize, typename NewValue>
+bool AtomicFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u32* halt_reason, NewValue new_value) {
     using T = mcl::unsigned_integer_of_size<bitsize>;
     const bool use_monitor = conf->global_monitor != nullptr &&
                              !conf->HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
+    const auto pending = [halt_reason](u32 mask) {
+        return (std::atomic_ref<const u32>{*halt_reason}.load(std::memory_order_relaxed) & mask) != 0;
+    };
     for (;;) {
         T old_val;
         if (use_monitor) {
@@ -486,8 +493,10 @@ u64 AtomicRmwFallback(const A64::UserConfig* conf, u64 vaddr, u64 operand, const
         } else {
             old_val = static_cast<T>(conf->callbacks->MemoryRead(vaddr, bitsize / CHAR_BIT));
         }
-        const T new_val = is_add ? static_cast<T>(old_val + static_cast<T>(operand))
-                                 : static_cast<T>(operand);
+        if (pending(static_cast<u32>(HaltReason::MemoryAbort))) {
+            return false;
+        }
+        const T new_val = new_value(old_val);
         bool ok;
         if (use_monitor) {
             ok = conf->global_monitor->DoExclusiveOperation<T>(conf->processor_id, vaddr, [&](T expected) -> bool {
@@ -496,44 +505,81 @@ u64 AtomicRmwFallback(const A64::UserConfig* conf, u64 vaddr, u64 operand, const
         } else {
             ok = CallMemoryWriteExclusive<bitsize>(*conf, vaddr, new_val, old_val);
         }
-        if (ok || (halt_reason != nullptr && std::atomic_ref<const u32>{*halt_reason}.load(std::memory_order_relaxed) != 0)) {
-            return static_cast<u64>(old_val);
+        if (ok) {
+            *value = static_cast<u64>(old_val);
+            return true;
+        }
+        if (pending(~u32{0})) {
+            return false;
         }
     }
 }
 
+// value: the operand in, the old memory value out.
+template<std::size_t bitsize, bool is_add>
+bool AtomicRmwFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u32* halt_reason) {
+    using T = mcl::unsigned_integer_of_size<bitsize>;
+    const T operand = static_cast<T>(*value);
+    return AtomicFallback<bitsize>(conf, vaddr, value, halt_reason, [operand](T old_val) -> T {
+        return is_add ? static_cast<T>(old_val + operand) : operand;
+    });
+}
+
+// pair: expected and desired in, the old memory value out in pair[0].
 template<std::size_t bitsize>
-u64 AtomicCasFallback(const A64::UserConfig* conf, u64 vaddr, const u64* pair, const u32* halt_reason) {
+bool AtomicCasFallback(const A64::UserConfig* conf, u64 vaddr, u64* pair, const u32* halt_reason) {
     using T = mcl::unsigned_integer_of_size<bitsize>;
     const T expected = static_cast<T>(pair[0]);
     const T desired = static_cast<T>(pair[1]);
-    const bool use_monitor = conf->global_monitor != nullptr &&
-                             !conf->HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
-    for (;;) {
-        T old_val;
-        if (use_monitor) {
-            old_val = conf->global_monitor->ReadAndMark<T>(conf->processor_id, vaddr, [&]() -> T {
-                return static_cast<T>(conf->callbacks->MemoryRead(vaddr, bitsize / CHAR_BIT));
-            });
-        } else {
-            old_val = static_cast<T>(conf->callbacks->MemoryRead(vaddr, bitsize / CHAR_BIT));
-        }
-        const T new_val = old_val == expected ? desired : old_val;
-        bool ok;
-        if (use_monitor) {
-            ok = conf->global_monitor->DoExclusiveOperation<T>(conf->processor_id, vaddr, [&](T exp) -> bool {
-                return CallMemoryWriteExclusive<bitsize>(*conf, vaddr, new_val, exp);
-            });
-        } else {
-            ok = CallMemoryWriteExclusive<bitsize>(*conf, vaddr, new_val, old_val);
-        }
-        if (ok || (halt_reason != nullptr && std::atomic_ref<const u32>{*halt_reason}.load(std::memory_order_relaxed) != 0)) {
-            return static_cast<u64>(old_val);
-        }
-    }
+    return AtomicFallback<bitsize>(conf, vaddr, pair, halt_reason, [expected, desired](T old_val) -> T {
+        return old_val == expected ? desired : old_val;
+    });
 }
 
 }  // namespace
+
+void A64EmitX64::EmitAtomicNotRetired(IR::Inst* inst) {
+    const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
+    code.mov(rax, current_location.PC());
+    code.mov(qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
+    code.ForceReturnFromRunCode();
+}
+
+// Calls an atomic fallback from a fastmem stub, leaving the old value in result. When the
+// instruction does not retire, the stub leaves the block instead of returning to it.
+void A64EmitX64::EmitAtomicStubCall(IR::Inst* inst, Xbyak::Reg64 result, AtomicFallbackFn fallback) {
+    code.lea(code.ABI_PARAM3, code.ptr[rsp + ABI_SHADOW_SPACE]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
+    code.CallFunction(fallback);
+    Xbyak::Label not_retired;
+    code.test(al, al);
+    code.mov(result, qword[rsp + ABI_SHADOW_SPACE]);
+    code.lea(rsp, ptr[rsp + 16 + ABI_SHADOW_SPACE]);
+    code.jz(not_retired, code.T_NEAR);
+    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+    code.ret();
+    code.L(not_retired);
+    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result.getIdx()));
+    code.add(rsp, 8);
+    EmitAtomicNotRetired(inst);
+}
+
+// Calls an atomic fallback after HostCall with the in/out buffer at [rsp + ABI_SHADOW_SPACE],
+// leaving the old value in rax.
+void A64EmitX64::EmitAtomicHostCall(A64EmitContext& ctx, IR::Inst* inst, AtomicFallbackFn fallback) {
+    EmitUserConfigPointer(code.ABI_PARAM1);
+    code.lea(code.ABI_PARAM3, code.ptr[rsp + ABI_SHADOW_SPACE]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
+    code.CallFunction(fallback);
+    code.movzx(code.ABI_PARAM1.cvt32(), al);
+    code.mov(rax, qword[rsp + ABI_SHADOW_SPACE]);
+    ctx.reg_alloc.ReleaseStackSpace(code, 16 + ABI_SHADOW_SPACE);
+    Xbyak::Label retired;
+    code.test(code.ABI_PARAM1.cvt32(), code.ABI_PARAM1.cvt32());
+    code.jnz(retired);
+    EmitAtomicNotRetired(inst);
+    code.L(retired);
+}
 
 template<std::size_t bitsize, bool is_add>
 void A64EmitX64::EmitAtomicRmw(A64EmitContext& ctx, IR::Inst* inst) {
@@ -545,10 +591,9 @@ void A64EmitX64::EmitAtomicRmw(A64EmitContext& ctx, IR::Inst* inst) {
 
     if (!fastmem_marker) {
         ctx.reg_alloc.HostCall(code, inst, {}, args[1], args[2]);
-        EmitUserConfigPointer(code.ABI_PARAM1);
-        code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
-        code.CallFunction(&AtomicRmwFallback<bitsize, is_add>);
-        EmitCheckMemoryAbort(ctx, inst);
+        ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], code.ABI_PARAM3);
+        EmitAtomicHostCall(ctx, inst, &AtomicRmwFallback<bitsize, is_add>);
         return;
     }
 
@@ -607,18 +652,13 @@ void A64EmitX64::EmitAtomicRmw(A64EmitContext& ctx, IR::Inst* inst) {
     ColdEmits(code, ctx).emplace_back([=, this] {
         const auto stub = code.getCurr<void (*)()>();
         ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(val.getIdx()));
-        code.push(vaddr);
-        code.push(val);
-        code.pop(code.ABI_PARAM3);
-        code.pop(code.ABI_PARAM2);
-        EmitUserConfigPointer(code.ABI_PARAM1);
-        code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
-        code.CallFunction(&AtomicRmwFallback<bitsize, is_add>);
-        if (val.getIdx() != code.ABI_RETURN.getIdx()) {
-            code.mov(val, code.ABI_RETURN);
+        code.sub(rsp, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], val);
+        if (vaddr.getIdx() != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, vaddr);
         }
-        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(val.getIdx()));
-        code.ret();
+        EmitUserConfigPointer(code.ABI_PARAM1);
+        EmitAtomicStubCall(inst, val, &AtomicRmwFallback<bitsize, is_add>);
 
         AddFastmemPatch(location, resume, stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
 
@@ -630,7 +670,6 @@ void A64EmitX64::EmitAtomicRmw(A64EmitContext& ctx, IR::Inst* inst) {
     });
 
     ctx.reg_alloc.DefineValue(code, inst, val);
-    EmitCheckMemoryAbort(ctx, inst);
 }
 
 template<std::size_t bitsize>
@@ -646,12 +685,7 @@ void A64EmitX64::EmitAtomicCas(A64EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
         code.mov(qword[rsp + ABI_SHADOW_SPACE], code.ABI_PARAM3);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], code.ABI_PARAM4);
-        EmitUserConfigPointer(code.ABI_PARAM1);
-        code.lea(code.ABI_PARAM3, code.ptr[rsp + ABI_SHADOW_SPACE]);
-        code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
-        code.CallFunction(&AtomicCasFallback<bitsize>);
-        ctx.reg_alloc.ReleaseStackSpace(code, 16 + ABI_SHADOW_SPACE);
-        EmitCheckMemoryAbort(ctx, inst);
+        EmitAtomicHostCall(ctx, inst, &AtomicCasFallback<bitsize>);
         return;
     }
 
@@ -699,12 +733,7 @@ void A64EmitX64::EmitAtomicCas(A64EmitContext& ctx, IR::Inst* inst) {
             code.mov(code.ABI_PARAM2, vaddr);
         }
         EmitUserConfigPointer(code.ABI_PARAM1);
-        code.lea(code.ABI_PARAM3, code.ptr[rsp + ABI_SHADOW_SPACE]);
-        code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
-        code.CallFunction(&AtomicCasFallback<bitsize>);
-        code.add(rsp, 16 + ABI_SHADOW_SPACE);
-        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
-        code.ret();
+        EmitAtomicStubCall(inst, rax, &AtomicCasFallback<bitsize>);
 
         AddFastmemPatch(location, resume, stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
 
@@ -716,7 +745,6 @@ void A64EmitX64::EmitAtomicCas(A64EmitContext& ctx, IR::Inst* inst) {
     });
 
     ctx.reg_alloc.DefineValue(code, inst, rax);
-    EmitCheckMemoryAbort(ctx, inst);
 }
 
 void A64EmitX64::EmitA64AtomicAdd8(A64EmitContext& ctx, IR::Inst* inst) {
