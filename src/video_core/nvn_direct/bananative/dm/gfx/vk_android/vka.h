@@ -543,6 +543,8 @@ uint32_t vka_rc_prim(uint64_t key);     // a recompiled mesh shader's generic ou
 typedef struct { vka_shader *cs, *vs, *ts; uint32_t block_words, group_vertices, topology, payload_words; } vka_mesh_fb;
 const vka_mesh_fb *vka_rc_mesh_fb(const prog_t *p, unsigned i, uint64_t key, unsigned ti, uint64_t tkey, int gl_depth);
 const vka_mesh_fb *vka_prog_mesh_fb(const prog_t *p);   // vka_shader.c: the emulation of p's mesh stage, NULL when it has none or it was not made
+// Lichii: emulations made from vk_recompiled.bin and translated in this run, the replay thread's ms in each, and those not made
+void vka_rc_mesh_counts(unsigned *kept, double *kept_ms, unsigned *translated, double *translated_ms, unsigned *failed);
 vka_shader *vka_rc_by_key(uint64_t key, int gl_depth, uint32_t gs_in, uint64_t vin_types);
 unsigned vka_rc_stage_keys(int st, uint64_t **out);   // the kept translations' shader keys of NVN stage st (malloc'd)
 void vka_rc_counts(unsigned *made, unsigned *kept);    // shaders made this run, of them kept from earlier runs

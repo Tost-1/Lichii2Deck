@@ -1688,6 +1688,8 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
         VLOG("mesh emulation: %llu draws emulated (%llu with a task program), %llu %s%s; output ring %llu MiB (%s), peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring (%.1f ms)",
              (unsigned long long)g_fb_draws, (unsigned long long)g_fb_tasks, (unsigned long long)g_fb_native, V.mesh ? "native" : "not emulated (skipped)", rs, (unsigned long long)(mesh_fb_cap() >> 20),
              g_mr.buf ? "made" : g_mr.failed ? "could not be made" : "not made yet", g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits, g_mo_wait_ns / 1e6);
+        { unsigned kept, made, failed; double kept_ms, made_ms; vka_rc_mesh_counts(&kept, &kept_ms, &made, &made_ms, &failed);   // (Lichii: on the replay thread, at their first draw)
+          if (kept || made || failed) VLOG("mesh emulation programs: %u made from vk_recompiled.bin (%.1f ms), %u translated (%.1f ms), %u not made", kept, kept_ms, made, made_ms, failed); }
         uint64_t vka_frame(void); static uint64_t f0, gn0, gc0, ge0;
         uint64_t gns = 0, gcn = 0, f = vka_frame(), ge = vka_pre_empty(); vka_pre_gpu(&gns, &gcn);
         const double fr = f > f0 && f0 ? (double)(f - f0) : 0;

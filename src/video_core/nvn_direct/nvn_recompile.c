@@ -478,14 +478,40 @@ static dmsh_vk_bind* rc_binds(const nvn_direct_shader* o, int st, const rc_contr
 // before the game sets it: the prewarm list's pipelines are made at boot from these (vka_rc_by_key).
 // Records: magic, size of the rest, slot, the shader key and the pixel shader's per-primitive inputs it was made for, gl_depth, per-primitive outputs,
 // vertex input types, the nvn_direct_shader fields, c1's size, the rc_control's size, descriptors, SPIR-V, rc_control, c1. Lichii: also "LRCS" records, the header
-// alone (key set, the rest 0): a shader translated speculatively (spec_main) in an earlier run, not done again
-#define RC_FILE_MAGIC 0x3643524cu   // "LRC6"
+// alone (key set, the rest 0): a shader translated speculatively (spec_main) in an earlier run, not done again; and "LRCM" records, a mesh emulation
+// (vka_rc_mesh_fb, rc_mesh_rec)
+#define RC_FILE_MAGIC 0x3743524cu   // "LRC7" (LRC6 had no mesh emulation records)
 #define RC_REC_MAGIC 0x5243524cu    // "LRCR"
 #define RC_SPEC_MAGIC 0x5343524cu   // "LRCS"
+#define RC_MESH_MAGIC 0x4d43524cu   // "LRCM"
 typedef struct { uint32_t magic, size; uint64_t slot, key; uint32_t prim_inputs; int32_t gl_depth; uint32_t prim; uint64_t vin_types; uint32_t local[3], shared, input_mask, output_mask, ssbo_align, uses_render_area, desc_count, spirv_words, c1_len, ctl_len; } rc_rec;
 static size_t rc_rec_rest(const rc_rec* r) { return (size_t)r->desc_count * sizeof(nvn_direct_shader_desc) + (size_t)r->spirv_words * 4 + r->ctl_len + r->c1_len; }
 static const rc_control* rc_rec_control(const rc_rec* r) { return (const rc_control*)((const uint8_t*)r + sizeof *r + (size_t)r->desc_count * sizeof(nvn_direct_shader_desc) + (size_t)r->spirv_words * 4); }
+// Lichii: a mesh emulation as it was first made, by its slot (vka_rc_mesh_fb): this header, the mesh program's compute translation as a record (rc_rec and its
+// rest), its task program's the same way when it has one, each padded to 8 bytes, then the vertex shader's SPIR-V. Before, each run translated the emulation
+// at the program's first draw (Ocarina of Time: ~45 programs, 0.6-0.8 s in the first frame of a load)
+typedef struct { uint32_t magic, size; uint64_t slot, key, tkey; uint32_t block_words, group_vertices, topology, payload_words, vs_words, parts; } rc_mesh_rec;
+_Static_assert(sizeof(rc_mesh_rec) < sizeof(rc_rec), "disk_open reads a record's first sizeof(rc_rec) bytes before its kind");
+static size_t rc_pad8(size_t n) { return (n + 7) & ~(size_t)7; }
 static rc_map g_disk;      // slot -> rc_rec + its descriptors, SPIR-V, control section and c1 (malloc'd, kept)
+static rc_map g_fb_disk;   // Lichii: mesh emulation slot -> rc_mesh_rec and its parts (malloc'd, kept)
+// A record's parts in order (k: 0 the mesh program, 1 its task program), NULL past the last or when they do not fit
+static const rc_rec* rc_mesh_part(const rc_mesh_rec* h, unsigned k) {
+    size_t at = sizeof *h;
+    for (unsigned i = 0; i < h->parts && i <= k; i++) {
+        const rc_rec* r = (const rc_rec*)((const uint8_t*)h + at);
+        if (at + sizeof *r > h->size || r->magic != RC_REC_MAGIC || r->size != sizeof *r + rc_rec_rest(r) || r->size > h->size - at ||
+            r->ctl_len < sizeof(rc_control) || rc_control_bytes(rc_rec_control(r)) != r->ctl_len) return NULL;
+        if (i == k) return r;
+        at += rc_pad8(r->size);
+    }
+    return NULL;
+}
+static int rc_mesh_check(const rc_mesh_rec* h) {
+    if (h->parts < 1 || h->parts > 2 || !h->vs_words) return 0;
+    const rc_rec* last = rc_mesh_part(h, h->parts - 1);
+    return last && (size_t)((const uint8_t*)last - (const uint8_t*)h) + rc_pad8(last->size) + (size_t)h->vs_words * 4 == h->size;
+}
 static rc_map g_spec_done; // key -> 1: translated speculatively in an earlier run or this one
 static FILE* g_disk_f; static int g_disk_state;   // 0 not opened, 1 open, -1 none
 static void disk_open(void) {
@@ -502,9 +528,16 @@ static void disk_open(void) {
     if (f) {
         uint32_t magic = 0; uint64_t had[2] = {0, 0};
         if (fread(&magic, 4, 1, f) == 1 && magic == RC_FILE_MAGIC && fread(had, 8, 2, f) == 2 && had[0] == stamp[0] && had[1] == stamp[1]) {
-            rc_rec r; good = ftello(f); unsigned ns = 0;
-            while (fread(&r, sizeof r, 1, f) == 1 && (r.magic == RC_REC_MAGIC || r.magic == RC_SPEC_MAGIC)) {
+            rc_rec r; good = ftello(f); unsigned ns = 0, nm = 0;
+            while (fread(&r, sizeof r, 1, f) == 1 && (r.magic == RC_REC_MAGIC || r.magic == RC_SPEC_MAGIC || r.magic == RC_MESH_MAGIC)) {
                 if (r.magic == RC_SPEC_MAGIC) { if (r.size != sizeof r) break; rc_put(&g_spec_done, rc_key(r.key), (void*)1); ns++; good = ftello(f); continue; }
+                if (r.magic == RC_MESH_MAGIC) {   // (its header is shorter than an rc_rec, the record longer)
+                    if (r.size <= sizeof r) break;
+                    uint8_t* m = malloc(r.size); if (!m) break;
+                    memcpy(m, &r, sizeof r);
+                    if (fread(m + sizeof r, 1, r.size - sizeof r, f) != r.size - sizeof r || !rc_mesh_check((const rc_mesh_rec*)m)) { free(m); break; }
+                    rc_put(&g_fb_disk, rc_key(((const rc_mesh_rec*)m)->slot), m); nm++; good = ftello(f); continue;
+                }
                 size_t rest = rc_rec_rest(&r);
                 if (r.size != sizeof r + rest) break;
                 uint8_t* m = malloc(sizeof r + rest); if (!m) break;
@@ -516,6 +549,7 @@ static void disk_open(void) {
                 n++; good = ftello(f);
             }
             if (ns) VLOG("recompiler: %u shaders translated speculatively in earlier runs (not done again)", ns);
+            if (nm) VLOG("recompiler: %u mesh emulations kept from earlier runs", nm);
             // A run killed while it appended a record leaves part of one at the end: cut there, or this run's records would follow it and never be read
             fseeko(f, 0, SEEK_END); end = ftello(f);
         } else n = ~0u;
@@ -535,28 +569,55 @@ static void disk_open(void) {
     g_disk_state = 1;
     VLOG("recompiler: %u translations read from %s (stamp %016llx)", n, path, (unsigned long long)stamp[0]);
 }
-// A kept translation as an nvn_direct_shader (its arrays point into the record: not to be freed), with the control section and c1 it was made from
-static int disk_get(uint64_t slot, nvn_direct_shader* o, uint64_t* vin_types, int* gl_depth, uint32_t* prim, const rc_control** control, const uint8_t** c1, uint32_t* c1_len) {
-    pthread_mutex_lock(&g_mu); disk_open(); rc_ent* e = rc_find(&g_disk, slot); uint8_t* m = e ? e->val : NULL; pthread_mutex_unlock(&g_mu);
-    if (!m) return 0;
-    const rc_rec* r = (const rc_rec*)m;
+// A record's translation as an nvn_direct_shader (its arrays point into the record: not to be freed), and the c1 it was made from
+static void rc_rec_shader(const rc_rec* r, nvn_direct_shader* o, const uint8_t** c1, uint32_t* c1_len) {
+    uint8_t* m = (uint8_t*)r;
     memset(o, 0, sizeof *o);
     o->descs = (nvn_direct_shader_desc*)(m + sizeof *r); o->desc_count = r->desc_count;
     o->spirv = (uint32_t*)(m + sizeof *r + (size_t)r->desc_count * sizeof(nvn_direct_shader_desc)); o->spirv_words = r->spirv_words;
     memcpy(o->local, r->local, sizeof o->local); o->shared = r->shared; o->input_mask = r->input_mask; o->output_mask = r->output_mask; o->ssbo_align = r->ssbo_align; o->uses_render_area = r->uses_render_area;
     o->per_primitive_outputs = r->prim;
-    *vin_types = r->vin_types; *gl_depth = r->gl_depth; *prim = r->prim;
-    *control = rc_rec_control(r); *c1 = (const uint8_t*)*control + r->ctl_len; *c1_len = r->c1_len;
+    *c1 = (const uint8_t*)rc_rec_control(r) + r->ctl_len; *c1_len = r->c1_len;
+}
+// A kept translation, with the control section and c1 it was made from
+static int disk_get(uint64_t slot, nvn_direct_shader* o, uint64_t* vin_types, int* gl_depth, uint32_t* prim, const rc_control** control, const uint8_t** c1, uint32_t* c1_len) {
+    pthread_mutex_lock(&g_mu); disk_open(); rc_ent* e = rc_find(&g_disk, slot); uint8_t* m = e ? e->val : NULL; pthread_mutex_unlock(&g_mu);
+    if (!m) return 0;
+    const rc_rec* r = (const rc_rec*)m;
+    rc_rec_shader(r, o, c1, c1_len);
+    *vin_types = r->vin_types; *gl_depth = r->gl_depth; *prim = r->prim; *control = rc_rec_control(r);
     return 1;
 }
-static void disk_put(uint64_t slot, uint64_t key, uint32_t prim_inputs, const nvn_direct_shader* o, uint64_t vin_types, int gl_depth, const rc_control* control, const uint8_t* c1, uint32_t c1_len) {
+static rc_rec rc_rec_of(uint64_t slot, uint64_t key, uint32_t prim_inputs, const nvn_direct_shader* o, uint64_t vin_types, int gl_depth, const rc_control* control, uint32_t c1_len) {
     rc_rec r = {RC_REC_MAGIC, 0, slot, key, prim_inputs, gl_depth, o->per_primitive_outputs, vin_types, {o->local[0], o->local[1], o->local[2]}, o->shared, o->input_mask, o->output_mask, o->ssbo_align,
                 o->uses_render_area, o->desc_count, (uint32_t)o->spirv_words, c1_len, (uint32_t)rc_control_bytes(control)};
     r.size = (uint32_t)(sizeof r + rc_rec_rest(&r));
+    return r;
+}
+static void rc_rec_write(FILE* f, const rc_rec* r, const nvn_direct_shader* o, const rc_control* control, const uint8_t* c1) {
+    fwrite(r, sizeof *r, 1, f); fwrite(o->descs, sizeof *o->descs, o->desc_count, f); fwrite(o->spirv, 4, o->spirv_words, f);
+    fwrite(control, 1, rc_control_bytes(control), f); if (r->c1_len) fwrite(c1, 1, r->c1_len, f);
+}
+static void disk_put(uint64_t slot, uint64_t key, uint32_t prim_inputs, const nvn_direct_shader* o, uint64_t vin_types, int gl_depth, const rc_control* control, const uint8_t* c1, uint32_t c1_len) {
+    const rc_rec r = rc_rec_of(slot, key, prim_inputs, o, vin_types, gl_depth, control, c1_len);
+    pthread_mutex_lock(&g_mu); disk_open();
+    if (g_disk_f) { rc_rec_write(g_disk_f, &r, o, control, c1); fflush(g_disk_f); }
+    pthread_mutex_unlock(&g_mu);
+}
+// Lichii: a mesh emulation made now (vka_rc_mesh_fb): h with its scalars, the mesh program's translation mo and the task program's to (NULL: none)
+static void disk_put_mesh(rc_mesh_rec h, int gl_depth, const nvn_direct_shader* mo, const rc_control* mc, const uint8_t* mc1, uint32_t mc1_len,
+                          const nvn_direct_shader* to, const rc_control* tc, const uint8_t* tc1, uint32_t tc1_len) {
+    static const uint8_t zero[8];
+    const rc_rec mr = rc_rec_of(h.slot, h.key, 0, mo, 0, gl_depth, mc, mc1_len);
+    const rc_rec tr = to ? rc_rec_of(h.slot, h.tkey, 0, to, 0, gl_depth, tc, tc1_len) : (rc_rec){0};
+    h.magic = RC_MESH_MAGIC; h.vs_words = (uint32_t)mo->vs_words; h.parts = to ? 2 : 1;
+    h.size = (uint32_t)(sizeof h + rc_pad8(mr.size) + (to ? rc_pad8(tr.size) : 0) + (size_t)h.vs_words * 4);
     pthread_mutex_lock(&g_mu); disk_open();
     if (g_disk_f) {
-        fwrite(&r, sizeof r, 1, g_disk_f); fwrite(o->descs, sizeof *o->descs, o->desc_count, g_disk_f); fwrite(o->spirv, 4, o->spirv_words, g_disk_f);
-        fwrite(control, 1, rc_control_bytes(control), g_disk_f); if (c1_len) fwrite(c1, 1, c1_len, g_disk_f); fflush(g_disk_f);
+        fwrite(&h, sizeof h, 1, g_disk_f);
+        rc_rec_write(g_disk_f, &mr, mo, mc, mc1); fwrite(zero, 1, rc_pad8(mr.size) - mr.size, g_disk_f);
+        if (to) { rc_rec_write(g_disk_f, &tr, to, tc, tc1); fwrite(zero, 1, rc_pad8(tr.size) - tr.size, g_disk_f); }
+        fwrite(mo->vs_spirv, 4, h.vs_words, g_disk_f); fflush(g_disk_f);
     }
     pthread_mutex_unlock(&g_mu);
 }
@@ -894,7 +955,7 @@ static void rc_map_free(rc_map* m, int values) {
 void vka_rc_destroy(void) {
     for (size_t i = 0; i < g_nlibs; i++) { free((void*)g_libs[i]->base); free(g_libs[i]); }
     free(g_libs);
-    rc_map_free(&g_sh, 1); rc_map_free(&g_ctl, 1); rc_map_free(&g_disk, 1); rc_map_free(&g_spec_done, 0); rc_map_free(&g_fb, 1);
+    rc_map_free(&g_sh, 1); rc_map_free(&g_ctl, 1); rc_map_free(&g_disk, 1); rc_map_free(&g_fb_disk, 1); rc_map_free(&g_spec_done, 0); rc_map_free(&g_fb, 1);
     for (size_t i = 0; i < g_spec_n; i++) free(g_spec[i].code);
     free(g_guards); free(g_spec); free(g_spec_pend);
     if (g_disk_f) fclose(g_disk_f);
@@ -906,7 +967,8 @@ void vka_rc_counts(unsigned* made, unsigned* kept) { *made = g_made; *kept = g_c
 // ---------- Fritchii: the mesh emulation (upstream PR #2369) ----------
 // AMD's RDNA2 GPUs lose the device on native mesh draws (Lichii #1934, #1937), and Lichii turns native mesh shaders off there. A mesh program without a task program
 // is drawn as Lichii's GPU emulation does on those GPUs: the program translated as a compute shader that writes each workgroup's vertices and primitives to a buffer
-// (MeshEmulationBlockWords), and a vertex shader that draws them (EmitMeshEmulationVertex), vka_draw.c mesh_fb_*. Translated in each run (not kept in vk_recompiled.bin)
+// (MeshEmulationBlockWords), and a vertex shader that draws them (EmitMeshEmulationVertex), vka_draw.c mesh_fb_*. Lichii: kept in vk_recompiled.bin (rc_mesh_rec)
+// as the first run made it, as the other translations are
 static vka_shader* fb_shader(uint64_t key, int vks, int st, nvn_direct_shader* o, const rc_control* control, const uint8_t* c1, uint32_t c1_len, char* why, size_t whyn) {
     dmsh_vk_bind* b = rc_binds(o, st, control, why, whyn);
     if (!b || *why) { free(b); return NULL; }
@@ -922,21 +984,52 @@ static vka_shader* fb_shader(uint64_t key, int vks, int st, nvn_direct_shader* o
     if (sh) sh->nvn2_control = nvn2_control(control->bytes) ? control->bytes : NULL;
     return sh;
 }
+// Lichii: a translation the emulation makes now, and the copy of the code area its c1 lies in (given back with fb_tr_free)
+typedef struct { nvn_direct_shader o; uint8_t* code; const uint8_t* c1; uint32_t c1_len; int ok; } fb_tr;
+static void fb_tr_free(fb_tr* t) { if (t->ok) vka_shader_translated_free(&t->o); free(t->code); }
 // Lichii: with a task program (tkey, program stage ti), the task translated as compute too (its workgroups' payloads to a buffer), and the mesh program's workgroups
-// find their task and payload there (vka_draw.c mesh_fb_task). *words: the payload words a task workgroup writes
-static vka_shader* fb_task(const prog_t* p, unsigned ti, uint64_t tkey, const rc_control* tcontrol, int gl_depth, uint32_t* words, char* why, size_t whyn) {
-    nvn_direct_shader o; uint64_t vin = 0; vka_shader* ts = NULL;
+// find their task and payload there (vka_draw.c mesh_fb_task). t->o.mesh_payload_words: the payload words a task workgroup writes
+static vka_shader* fb_task(const prog_t* p, unsigned ti, uint64_t tkey, const rc_control* tcontrol, int gl_depth, fb_tr* t, char* why, size_t whyn) {
+    uint64_t vin = 0; vka_shader* ts = NULL;
     uint32_t ncode = 0, a, c1e; rc_c1_range(tcontrol, &a, &c1e);
     const uint64_t data = p->sd[ti].data;
-    uint8_t* code = rc_copy_code(data, tcontrol, &ncode);
-    const uint8_t* c1 = code && a < c1e && c1e <= ncode ? code + a : NULL; const uint32_t c1_len = c1 ? c1e - a : 0;
-    t_mesh_fb = 1; const int ok = rc_translate(data, code, ncode, tcontrol, t_draw, 0, gl_depth, &o, &vin, why, whyn); t_mesh_fb = 0;
-    if (ok && !o.mesh_payload_words) snprintf(why, whyn, "no payload");
-    if (ok && !*why) { ts = fb_shader(tkey ^ 0x74736d65736866ull, DMSH_VK_STAGE_CS, 6, &o, tcontrol, c1, c1_len, why, whyn); *words = o.mesh_payload_words; }
-    if (ok) vka_shader_translated_free(&o);
-    free(code);
+    t->code = rc_copy_code(data, tcontrol, &ncode);
+    t->c1 = t->code && a < c1e && c1e <= ncode ? t->code + a : NULL; t->c1_len = t->c1 ? c1e - a : 0;
+    t_mesh_fb = 1; t->ok = rc_translate(data, t->code, ncode, tcontrol, t_draw, 0, gl_depth, &t->o, &vin, why, whyn); t_mesh_fb = 0;
+    if (t->ok && !t->o.mesh_payload_words) snprintf(why, whyn, "no payload");
+    if (t->ok && !*why) ts = fb_shader(tkey ^ 0x74736d65736866ull, DMSH_VK_STAGE_CS, 6, &t->o, tcontrol, t->c1, t->c1_len, why, whyn);
     if (!ts && !*why) snprintf(why, whyn, "refused");
     return ts;
+}
+// The emulation's compute and vertex shaders from the mesh program's translation o (new or kept)
+static void fb_make(vka_mesh_fb* f, uint64_t key, uint64_t tkey, nvn_direct_shader* o, const rc_control* control, const uint8_t* c1, uint32_t c1_len, char* why, size_t whyn) {
+    f->cs = fb_shader(key ^ 0x63736d65736866ull ^ tkey, DMSH_VK_STAGE_CS, 7, o, control, c1, c1_len, why, whyn);
+    // (the vertex shader reads the output, and the arguments' first output word)
+    nvn_direct_shader_desc out[2] = {{.kind = NVN_DIRECT_DESC_MESH_OUT, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_OUT_SLOT, .count = 1},
+                                     {.kind = NVN_DIRECT_DESC_MESH_ARGS, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_ARGS_SLOT, .count = 1}};
+    nvn_direct_shader vo; memset(&vo, 0, sizeof vo);
+    vo.spirv = o->vs_spirv; vo.spirv_words = o->vs_words; vo.descs = out; vo.desc_count = 2; vo.ssbo_align = o->ssbo_align;
+    if (f->cs && !*why) f->vs = fb_shader(key ^ 0x76736d65736866ull ^ tkey, DMSH_VK_STAGE_VS, 0, &vo, control, NULL, 0, why, whyn);
+    f->block_words = o->mesh_block_words; f->group_vertices = o->mesh_group_vertices; f->topology = o->mesh_topology;
+}
+// Lichii: an emulation an earlier run kept (h), made from its translations as they are
+static void fb_kept(vka_mesh_fb* f, const rc_mesh_rec* h, uint64_t key, uint64_t tkey, const rc_control* control, const rc_control* tcontrol, char* why, size_t whyn) {
+    nvn_direct_shader o; const uint8_t* c1; uint32_t c1_len;
+    if (tkey) {
+        rc_rec_shader(rc_mesh_part(h, 1), &o, &c1, &c1_len);
+        char twhy[256] = "";
+        if (!(f->ts = fb_shader(tkey ^ 0x74736d65736866ull, DMSH_VK_STAGE_CS, 6, &o, tcontrol, c1, c1_len, twhy, sizeof twhy))) {
+            snprintf(why, whyn, "task program %016llx: %s", (unsigned long long)tkey, *twhy ? twhy : "refused"); return; }
+    }
+    rc_rec_shader(rc_mesh_part(h, 0), &o, &c1, &c1_len);
+    o.vs_spirv = (uint32_t*)((uint8_t*)h + h->size) - h->vs_words; o.vs_words = h->vs_words;
+    o.mesh_block_words = h->block_words; o.mesh_group_vertices = h->group_vertices; o.mesh_topology = h->topology;
+    fb_make(f, key, tkey, &o, control, c1, c1_len, why, whyn);
+}
+// Lichii: emulations made from vk_recompiled.bin and translated now (the replay thread's time in each), and those not made
+static _Atomic unsigned g_fb_kept, g_fb_made, g_fb_failed; static _Atomic uint64_t g_fb_kept_ns, g_fb_made_ns;
+void vka_rc_mesh_counts(unsigned* kept, double* kept_ms, unsigned* translated, double* translated_ms, unsigned* failed) {
+    *kept = g_fb_kept; *kept_ms = g_fb_kept_ns / 1e6; *translated = g_fb_made; *translated_ms = g_fb_made_ns / 1e6; *failed = g_fb_failed;
 }
 const vka_mesh_fb* vka_rc_mesh_fb(const prog_t* p, unsigned i, uint64_t key, unsigned ti, uint64_t tkey, int gl_depth) {
     const rc_control* control = rc_control_of(key);
@@ -949,31 +1042,37 @@ const vka_mesh_fb* vka_rc_mesh_fb(const prog_t* p, unsigned i, uint64_t key, uns
     pthread_mutex_lock(&g_make_mu);
     pthread_mutex_lock(&g_mu); e = rc_find(&g_fb, slot); f = e ? e->val : NULL; pthread_mutex_unlock(&g_mu);
     if (!f && (f = calloc(1, sizeof *f))) {
-        nvn_direct_shader o; uint64_t vin = 0; char why[300] = "", twhy[256] = ""; uint32_t words = 0;
-        if (tkey && !(f->ts = fb_task(p, ti, tkey, tcontrol, gl_depth, &words, twhy, sizeof twhy))) snprintf(why, sizeof why, "task program %016llx: %s", (unsigned long long)tkey, twhy);
-        uint32_t ncode = 0, a, c1e; rc_c1_range(control, &a, &c1e);
-        const uint64_t data = p->sd[i].data;
-        uint8_t* code = *why ? NULL : rc_copy_code(data, control, &ncode);
-        const uint8_t* c1 = code && a < c1e && c1e <= ncode ? code + a : NULL; const uint32_t c1_len = c1 ? c1e - a : 0;
-        int ok = 0;
-        if (!*why) { t_mesh_fb = 1; t_mesh_task_words = words; ok = rc_translate(data, code, ncode, control, t_draw, 0, gl_depth, &o, &vin, why, sizeof why); t_mesh_fb = 0; t_mesh_task_words = 0; }
-        if (ok && (!o.vs_spirv || !o.mesh_block_words || !o.mesh_group_vertices)) snprintf(why, sizeof why, "no emulation output");
-        if (ok && !*why) {
-            f->cs = fb_shader(key ^ 0x63736d65736866ull ^ tkey, DMSH_VK_STAGE_CS, 7, &o, control, c1, c1_len, why, sizeof why);
-            // (the vertex shader reads the output, and the arguments' first output word)
-            nvn_direct_shader_desc out[2] = {{.kind = NVN_DIRECT_DESC_MESH_OUT, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_OUT_SLOT, .count = 1},
-                                             {.kind = NVN_DIRECT_DESC_MESH_ARGS, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .binding = NVN_DIRECT_MESH_ARGS_SLOT, .count = 1}};
-            nvn_direct_shader vo; memset(&vo, 0, sizeof vo);
-            vo.spirv = o.vs_spirv; vo.spirv_words = o.vs_words; vo.descs = out; vo.desc_count = 2; vo.ssbo_align = o.ssbo_align;
-            if (f->cs && !*why) f->vs = fb_shader(key ^ 0x76736d65736866ull ^ tkey, DMSH_VK_STAGE_VS, 0, &vo, control, NULL, 0, why, sizeof why);
-            f->block_words = o.mesh_block_words; f->group_vertices = o.mesh_group_vertices; f->topology = o.mesh_topology; f->payload_words = words;
+        const uint64_t t0 = now_ns();
+        char why[300] = ""; uint32_t words = 0;
+        pthread_mutex_lock(&g_mu); disk_open(); e = rc_find(&g_fb_disk, slot); const rc_mesh_rec* h = e ? e->val : NULL; pthread_mutex_unlock(&g_mu);
+        const int kept = h && h->key == key && h->tkey == tkey && h->parts == (tkey ? 2u : 1u);
+        if (kept) { words = h->payload_words; fb_kept(f, h, key, tkey, control, tcontrol, why, sizeof why); }
+        else {
+            fb_tr t = {0}, m = {0}; uint64_t vin = 0; char twhy[256] = "";
+            if (tkey && !(f->ts = fb_task(p, ti, tkey, tcontrol, gl_depth, &t, twhy, sizeof twhy))) snprintf(why, sizeof why, "task program %016llx: %s", (unsigned long long)tkey, twhy);
+            if (f->ts) words = t.o.mesh_payload_words;
+            uint32_t ncode = 0, a, c1e; rc_c1_range(control, &a, &c1e);
+            const uint64_t data = p->sd[i].data;
+            m.code = *why ? NULL : rc_copy_code(data, control, &ncode);
+            m.c1 = m.code && a < c1e && c1e <= ncode ? m.code + a : NULL; m.c1_len = m.c1 ? c1e - a : 0;
+            if (!*why) { t_mesh_fb = 1; t_mesh_task_words = words; m.ok = rc_translate(data, m.code, ncode, control, t_draw, 0, gl_depth, &m.o, &vin, why, sizeof why); t_mesh_fb = 0; t_mesh_task_words = 0; }
+            if (m.ok && (!m.o.vs_spirv || !m.o.mesh_block_words || !m.o.mesh_group_vertices)) snprintf(why, sizeof why, "no emulation output");
+            if (m.ok && !*why) fb_make(f, key, tkey, &m.o, control, m.c1, m.c1_len, why, sizeof why);
+            if (f->cs && f->vs)
+                disk_put_mesh((rc_mesh_rec){.slot = slot, .key = key, .tkey = tkey, .block_words = f->block_words, .group_vertices = f->group_vertices, .topology = f->topology, .payload_words = words},
+                              gl_depth, &m.o, control, m.c1, m.c1_len, f->ts ? &t.o : NULL, tcontrol, t.c1, t.c1_len);
+            fb_tr_free(&m); fb_tr_free(&t);
         }
-        if (ok) vka_shader_translated_free(&o);
-        free(code);
-        if (!f->cs || !f->vs) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32) VRED("mesh emulation of %016llx (task %016llx) not made: %s; its draws are %s", (unsigned long long)key, (unsigned long long)tkey,
-                                                                                         *why ? why : "refused", V.mesh ? "native" : "skipped"); }
-        else { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32) VLOG("mesh emulation of %016llx: %u words a workgroup, %u vertices a workgroup (topology %u); task %016llx, %u payload words a task workgroup",
-                                                                          (unsigned long long)key, f->block_words, f->group_vertices, f->topology, (unsigned long long)tkey, words); }
+        f->payload_words = words;
+        const uint64_t ns = now_ns() - t0;
+        if (!f->cs || !f->vs) { g_fb_failed++; static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32) VRED("mesh emulation of %016llx (task %016llx) not made: %s; its draws are %s", (unsigned long long)key, (unsigned long long)tkey,
+                                                                                                          *why ? why : "refused", V.mesh ? "native" : "skipped"); }
+        else {
+            if (kept) { g_fb_kept++; g_fb_kept_ns += ns; } else { g_fb_made++; g_fb_made_ns += ns; }
+            static _Atomic int n; if (atomic_fetch_add(&n, 1) < 128) VLOG("mesh emulation of %016llx: %u words a workgroup, %u vertices a workgroup (topology %u); task %016llx, %u payload words a task workgroup; %s in %.1f ms",
+                                                                           (unsigned long long)key, f->block_words, f->group_vertices, f->topology, (unsigned long long)tkey, words,
+                                                                           kept ? "made from vk_recompiled.bin" : "translated", ns / 1e6);
+        }
         pthread_mutex_lock(&g_mu); rc_put(&g_fb, slot, f); pthread_mutex_unlock(&g_mu);
     }
     pthread_mutex_unlock(&g_make_mu);
