@@ -280,6 +280,7 @@ Frame* PresentManager::GetRenderFrame() {
     frame->present_done.Reset();
     frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     frame->replay_image = false;
+    frame->replay_id = 0;
     frame->present_spacing = {};
     frame->game_frame_presents = 1;
 #ifdef EGLANTINE_STREAMLINE
@@ -295,9 +296,15 @@ void PresentManager::Present(Frame* frame) {
         // were presented here, so none are in flight.
         StartPresentThread();
     }
+    if (!use_present_thread && frame->replay_image && VideoCore::DisplayCadence::Grid() > 0) {
+        // Lichii: Direct NVN's composites held to the display's grid wait on the present thread,
+        // so neither this thread nor the game's next present (GPU::WaitForComposite) waits.
+        StartPresentThread();
+    }
     if (use_present_thread) {
         scheduler.Record([this, frame](vk::CommandBuffer) {
             std::unique_lock lock{queue_mutex};
+            frame->arrived = std::chrono::steady_clock::now();
             present_queue.push_back(frame);
             frame_cv.notify_one();
         });
@@ -479,9 +486,11 @@ void PresentManager::PresentThread(std::stop_token token) {
             // again cost each generated frame an extra refresh, which lengthened the measured
             // frame interval and with it the spacing, until the game ran at a fraction of its
             // speed (#1772).
+            frame_on_grid = frame->replay_image && HoldForGrid(frame);
             const auto start = (std::max)(next_present, ready);
             SleepUntil(start);
             CopyToSwapchain(frame);
+            frame_on_grid = false;
             next_present = start + frame->present_spacing;
             if (Common::DkbFrameTrace::Enabled()) {
                 const auto presented = std::chrono::steady_clock::now();
@@ -905,8 +914,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
         .generation = swapchain.Generation(),
         .id = (host_vsync || cadence) && swapchain.WaitsForDisplay() ? ++last_present_id : 0,
         .cadence = cadence,
+        .grid = frame_on_grid,
+        .replay_id = frame->replay_id,
         .queued = std::chrono::steady_clock::now(),
     };
+    if (frame->replay_image) {
+        VideoCore::DisplayCadence::TraceQueued(frame->replay_id, record.queued);
+    }
     record.accepted = swapchain.Present(render_semaphore, record.id);
     if (record.accepted && frame->replay_image && !accepted_replay_image) {
         accepted_replay_image = true;
@@ -918,6 +932,9 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     }
 #endif
     if (record.id == 0) {
+        if (frame->replay_image) {
+            VideoCore::DisplayCadence::TraceShown(frame->replay_id, std::nullopt);
+        }
         return;
     }
     {
@@ -978,6 +995,35 @@ void PresentManager::LogDisplayCadence(const std::optional<VideoCore::DisplayCad
              w->refused, w->latch_ms, w->error_ms, w->correction_ms);
 }
 
+// Lichii: the composite of a frame used to reach the swapchain when the game's next present came
+// and its GPU work was done, so when it reached the display followed the game, the replay and the
+// GPU, not the pacer's deadlines: at 30 fps on 90 Hz, 2 and 4 vblank intervals around 60 times
+// each in 10 s while the pacer held every present on time. Held here (only this thread waits)
+// into its slot's window on the display's grid, a cadence after the one before.
+bool PresentManager::HoldForGrid(const Frame* frame) {
+    using namespace VideoCore::DisplayCadence;
+    const int periods = Grid();
+    const auto period = Period();
+    const auto edge = WindowEdge();
+    if (periods <= 0 || period.count() <= 0 || !edge || !present_wait ||
+        Settings::values.frame_gen.GetValue()) {
+        grid_slots.Reset();
+        TracePresenter(frame->replay_id, frame->arrived, std::nullopt);
+        return false;
+    }
+    const auto step = grid_slots.Place(frame->arrived, *edge, static_cast<double>(period.count()),
+                                       periods);
+    AddCorrection(std::chrono::nanoseconds{std::llround(step.correction)});
+    const auto now = std::chrono::steady_clock::now();
+    const auto held = step.hold > now ? std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            step.hold - now)
+                                      : std::chrono::nanoseconds{};
+    CountGrid(step, held);
+    TracePresenter(frame->replay_id, frame->arrived, step);
+    SleepUntil(step.hold);
+    return true;
+}
+
 void PresentManager::PresentWaitThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresentWait");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
@@ -1014,8 +1060,11 @@ void PresentManager::PresentWaitThread(std::stop_token token) {
         const bool shown = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
         const bool gone = result == VK_ERROR_OUT_OF_DATE_KHR;
         if (shown && record.cadence) {
-            LogDisplayCadence(VideoCore::DisplayCadence::Note(record.queued,
-                                                              std::chrono::steady_clock::now()));
+            const auto at = std::chrono::steady_clock::now();
+            LogDisplayCadence(VideoCore::DisplayCadence::Note(record.queued, at, !record.grid));
+            VideoCore::DisplayCadence::TraceShown(record.replay_id, at);
+        } else if (record.cadence) {
+            VideoCore::DisplayCadence::TraceShown(record.replay_id, std::nullopt);
         }
         {
             std::scoped_lock lock{shown_mutex};

@@ -143,3 +143,116 @@ TEST_CASE("Direct NVN keeps the display's period when present waits end half a v
     REQUIRE(std::abs(learn(0.0) - PeriodMs / 2) < 0.05);
     REQUIRE(std::abs(learn(125.0) - PeriodMs) < 0.05);
 }
+
+namespace {
+double Ms(Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
+}
+} // namespace
+
+TEST_CASE("Direct NVN learns where the display's vblank windows close",
+          "[video_core][display_cadence]") {
+    Estimator estimator;
+    estimator.ForceRate(90.0);
+    Display display;
+    REQUIRE_FALSE(estimator.WindowEdge());
+    double queued = 1000.0;
+    for (int i = 0; i < 200; ++i) {
+        queued += 3 * PeriodMs + 0.37;
+        (void)estimator.Note(At(queued), At(display.Show(queued)));
+    }
+    // A frame queued less than the latch before a vblank misses it: the windows close there.
+    const auto edge = estimator.WindowEdge();
+    REQUIRE(edge);
+    REQUIRE(std::abs(std::fmod(Ms(*edge), PeriodMs) - (PeriodMs - LatchMs)) < 0.5);
+}
+
+TEST_CASE("Direct NVN composites held to the grid keep their slots", "[video_core][display_cadence]") {
+    using VideoCore::DisplayCadence::GridSlots;
+    GridSlots grid;
+    const double period = PeriodMs * 1e6;
+    const auto edge = At(1000.0 - LatchMs);
+    // The first starts the slots at the window it came in.
+    auto step = grid.Place(At(1001.0), edge, period, 3);
+    REQUIRE(step.restarted);
+    REQUIRE(Ms(step.open) <= 1001.0);
+    REQUIRE(1001.0 - Ms(step.open) < PeriodMs);
+    double open = Ms(step.open);
+    // Early by up to a frame, or late by up to a period: its slot, a cadence after the one before,
+    // held a quarter period into its window.
+    for (const double offset : {-8.0, -2.0, 0.5, 6.0, 10.5, -20.0}) {
+        open += 3 * PeriodMs;
+        step = grid.Place(At(open + offset), edge, period, 3);
+        REQUIRE_FALSE(step.restarted);
+        REQUIRE(step.moved == 0);
+        REQUIRE(std::abs(Ms(step.open) - open) < 0.001);
+        REQUIRE(std::abs(Ms(step.hold) - (open + PeriodMs / 4)) < 0.001);
+    }
+    // After its window closed: the window it came in, and the slots after it a vblank later
+    // (intervals of 4 then 3, not 4 then 2).
+    open += 3 * PeriodMs;
+    step = grid.Place(At(open + 13.0), edge, period, 3);
+    REQUIRE(step.moved == 1);
+    REQUIRE(std::abs(Ms(step.open) - (open + PeriodMs)) < 0.001);
+    open += PeriodMs + 3 * PeriodMs;
+    step = grid.Place(At(open - PeriodMs - 1.0), edge, period, 3);
+    REQUIRE_FALSE(step.restarted);
+    REQUIRE(step.moved == 0);
+    REQUIRE(std::abs(Ms(step.open) - open) < 0.001);
+    REQUIRE(step.correction > 0); // (early: the frame starts move later)
+    // A frame or more late: the slots start again.
+    open += 3 * PeriodMs;
+    step = grid.Place(At(open + 3 * PeriodMs + 1.0), edge, period, 3);
+    REQUIRE(step.restarted);
+}
+
+TEST_CASE("Direct NVN grid corrections bring composites to their window's opening",
+          "[video_core][display_cadence]") {
+    using VideoCore::DisplayCadence::GridSlots;
+    GridSlots grid;
+    const double period = PeriodMs * 1e6;
+    const auto edge = At(500.0);
+    double phase = 7.0; // ms after the cadence's start the composites reach the presenter
+    double arrival = 0.0;
+    GridSlots::Step step{};
+    for (int i = 0; i < 60; ++i) {
+        arrival = 1000.0 + 3 * PeriodMs * i + phase;
+        step = grid.Place(At(arrival), edge, period, 3);
+        REQUIRE(step.moved == 0);
+        phase += step.correction / 1e6;
+    }
+    REQUIRE(std::abs(arrival - Ms(step.open)) < 0.2);
+}
+
+TEST_CASE("Direct NVN composites held to the grid show every 3 vblanks",
+          "[video_core][display_cadence]") {
+    using VideoCore::DisplayCadence::GridSlots;
+    Estimator estimator;
+    estimator.ForceRate(90.0);
+    Display display;
+    double queued = 1000.0;
+    for (int i = 0; i < 200; ++i) {
+        queued += 3 * PeriodMs + 0.37;
+        (void)estimator.Note(At(queued), At(display.Show(queued)));
+    }
+    const auto edge = estimator.WindowEdge();
+    REQUIRE(edge);
+    // Composites up to 5 ms early and 8 ms late around their window's opening: without the
+    // grid the early ones would show a vblank early.
+    GridSlots grid;
+    const double jitter[] = {1.0, -5.0, 3.0, 8.0, -2.0, 6.0, -4.0, 0.5};
+    // (a window's opening, well after the frames above)
+    const double base =
+        std::ceil(Ms(*edge) / PeriodMs + 100) * PeriodMs + std::fmod(Ms(*edge), PeriodMs);
+    double last = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        const double arrival = base + 3 * PeriodMs * i + jitter[i % 8];
+        const auto step = grid.Place(At(arrival), *edge, PeriodMs * 1e6, 3);
+        REQUIRE(step.moved == 0);
+        const double shown = display.Show(std::max(arrival, Ms(step.hold)));
+        if (i > 0) {
+            REQUIRE(std::abs(shown - last - 3 * PeriodMs) < 0.01);
+        }
+        last = shown;
+    }
+}

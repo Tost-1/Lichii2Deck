@@ -112,6 +112,11 @@ struct State {
     u64 start_shown{}; ///< frames taken and shown at a hold's end (nvn_direct_present_take_ready)
     std::chrono::nanoseconds start_held{};
     std::chrono::nanoseconds start_corrected{}; ///< the display's phase corrections, in all
+    /// EDEN_NX2_NVN_PACE_TRACE: its value last read, when the last two presents returned (the
+    /// game's frames started) and when the last one came
+    int pace_trace{};
+    std::array<std::chrono::steady_clock::time_point, 2> frame_starts{};
+    std::chrono::steady_clock::time_point last_present{};
 
     Kernel::KProcess* process{};
     /// Lichii's guest memory (its memfd and backing views, for the replay's pool imports)
@@ -979,7 +984,27 @@ bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
     const bool aligned = align && periods >= 1 &&
                          std::llabs(interval.count() - periods * period.count()) * 100 <=
                              interval.count() * 3;
+    // The presenter holds each composite into its slot on the display's grid while the cadence is
+    // whole vblanks (PresentManager::HoldForGrid) and steers these deadlines by its corrections
+    // instead of the queue phase's. EDEN_NX2_NVN_PACE_GRID=0 (live): not held, as before.
+    const bool grid_asked = LiveSwitch("EDEN_NX2_NVN_PACE_GRID", 1) != 0;
+    const bool grid = on && aligned && !paced && grid_asked;
+    VideoCore::DisplayCadence::SetGrid(grid ? static_cast<int>(periods) : 0);
     if (auto line = state.present_intervals.Note(now, interval)) {
+        const auto counts = VideoCore::DisplayCadence::TakeGridCounts();
+        const std::string grid_line =
+            grid ? fmt::format("; composites on the display's grid: {} slots met, {} after their "
+                               "slot moved the slots on {} vblanks, {} restarts, held {} times "
+                               "{:.1f} ms on average",
+                               counts.met, counts.moved, counts.vblanks, counts.restarts,
+                               counts.held,
+                               counts.held ? std::chrono::duration<double, std::milli>(
+                                                 counts.held_time)
+                                                     .count() /
+                                                 static_cast<double>(counts.held)
+                                           : 0.0)
+            : on && aligned && !paced ? std::string{"; EDEN_NX2_NVN_PACE_GRID=0"}
+                                      : std::string{};
         const std::string cadence =
             !on || paced ? std::string{}
             : aligned    ? fmt::format(", every {} vblanks of the display's {:.2f} Hz", periods,
@@ -993,7 +1018,7 @@ bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
                  "NVN direct: game presents (10 s): {}; held for the {} Hz frame rate limit {} "
                  "times, {:.1f} ms on average, {} restarts and {} moves by whole vblanks of the "
                  "cadence, {:+.1f} ms of phase corrections, {} frames shown at the hold's end "
-                 "({}{}{})",
+                 "({}{}{}){}",
                  *line, hz, state.start_holds,
                  state.start_holds
                      ? std::chrono::duration<double, std::milli>(state.start_held).count() /
@@ -1006,7 +1031,7 @@ bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
                  : movie      ? "not held: the title movie (EDEN_NX2_NVN_PACE_MOVIE)"
                  : full_speed ? "EDEN_NX2_NVN_PACE=0"
                               : "not held: the speed limit is off or not 100 %",
-                 paced ? ", paced by the speed or FPS limit" : "", cadence);
+                 paced ? ", paced by the speed or FPS limit" : "", cadence, grid_line);
         state.start_holds = state.start_resets = state.start_slips = state.start_shown = 0;
         state.start_held = state.start_corrected = {};
     }
@@ -1035,6 +1060,13 @@ bool PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
 }
 
 void PresentDirect(Core::System& system, State& state) {
+    const auto entered = std::chrono::steady_clock::now();
+    // EDEN_NX2_NVN_PACE_TRACE=<n> (live): one line for each of the next n frames composited, from
+    // each new value (VideoCore::DisplayCadence::ArmTrace)
+    if (const int trace = LiveSwitch("EDEN_NX2_NVN_PACE_TRACE", 0); trace != state.pace_trace) {
+        state.pace_trace = trace;
+        VideoCore::DisplayCadence::ArmTrace(trace);
+    }
     Service::Nx2NotifyHdrChange(system.Kernel());
     if (!state.present) {
         state.present.emplace(system);
@@ -1050,6 +1082,7 @@ void PresentDirect(Core::System& system, State& state) {
     }
     nvn_direct_frame frame{};
     const bool acquired = nvn_direct_present_take(&frame) != 0;
+    const auto taken = std::chrono::steady_clock::now();
     if (own <= 4 || own % 600 == 0) {
         LOG_INFO(Core, "NVN direct: present #{} ({}x{} VkFormat {}, {})", own, frame.width,
                  frame.height, static_cast<int>(frame.format),
@@ -1104,6 +1137,8 @@ void PresentDirect(Core::System& system, State& state) {
     };
     if (acquired) {
         composite(frame);
+        VideoCore::DisplayCadence::TraceGame(frame.id, state.frame_starts[1], state.last_present,
+                                             entered, taken, std::chrono::steady_clock::now());
     }
     present.Finish(own);
     const auto pacing =
@@ -1128,6 +1163,8 @@ void PresentDirect(Core::System& system, State& state) {
         std::scoped_lock lock{state.frames_mutex};
         state.frames[own % FrameHistorySize].shown_tick = system.CoreTiming().GetClockTicks();
     }
+    state.frame_starts = {std::chrono::steady_clock::now(), state.frame_starts[0]};
+    state.last_present = entered;
     LogStubCensus(state, number);
 }
 } // namespace

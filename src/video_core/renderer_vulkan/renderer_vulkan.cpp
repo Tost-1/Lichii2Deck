@@ -65,6 +65,7 @@
 #include <jni.h>
 #endif
 #ifdef LICHII_NVN_DIRECT
+#include "video_core/display_cadence.h"
 #include "video_core/nvn_direct/nvn_direct.h"
 #include <chrono>
 #include <mutex>
@@ -642,6 +643,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
             !nvn_direct_present_frame(address & ~NVN_DIRECT_FRAME_TAG, &replay_frame)) {
             return;
         }
+        VideoCore::DisplayCadence::TraceGpuDone(replay_frame.id, std::chrono::steady_clock::now());
         // Drawn on a replay queue: the first submission that samples it waits for that queue's
         // timeline (the CPU wait in nvn_direct_present_frame orders the work, not its writes).
         if (replay_frame.semaphore != VK_NULL_HANDLE) {
@@ -693,6 +695,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         return present_manager.GetRenderFrame();
     }();
     frame->replay_image = device.IsNvnDirect();
+#ifdef LICHII_NVN_DIRECT
+    frame->replay_id = replay_frame.id;
+#endif
     const auto acquired = trace ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
 

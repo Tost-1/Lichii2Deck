@@ -48,6 +48,10 @@ struct Frame {
     vk::Fence present_done;
     bool storage_capable{};
     bool replay_image{};
+    /// Direct NVN: the replay's frame id (nvn_direct_frame::id) and when the composite reached the
+    /// present thread (VideoCore::DisplayCadence::GridSlots)
+    u64 replay_id{};
+    std::chrono::steady_clock::time_point arrived{};
     /// Time the present thread leaves before presenting the next frame. Frame generation sets it
     /// on generated frames, so they share the screen time evenly with the real ones.
     std::chrono::nanoseconds present_spacing{};
@@ -138,6 +142,10 @@ private:
     /// Direct NVN: logs a full 10 s window of how its frames reached the display.
     void LogDisplayCadence(const std::optional<VideoCore::DisplayCadence::Window>& window);
 
+    /// Direct NVN, on the present thread: holds a composite into its slot on the display's grid
+    /// while the frame pacer asks for it (EDEN_NX2_NVN_PACE_GRID). True when it is on the grid.
+    bool HoldForGrid(const Frame* frame);
+
     /// While the host display starts the game's frames (VideoCore::HostVsync): holds at most one
     /// present between the GPU and the display. Before acquiring an image, waits until the
     /// present before the last one is shown (bounded, and not at all while the display shows
@@ -195,6 +203,8 @@ private:
         /// A Direct NVN frame whose time on the display the frame pacer follows
         /// (VideoCore::DisplayCadence), queued then
         bool cadence{};
+        bool grid{}; ///< held to the grid: no phase correction from it
+        u64 replay_id{};
         std::chrono::steady_clock::time_point queued{};
     };
     const bool present_wait;
@@ -204,6 +214,10 @@ private:
     bool accepted_replay_image{};
     /// Direct NVN: the intervals between the replay's frames presented to the swapchain (10 s line)
     VideoCore::PresentIntervals replay_present_intervals;
+    /// Direct NVN: the composites' slots on the display's grid (the present thread)
+    VideoCore::DisplayCadence::GridSlots grid_slots;
+    bool frame_on_grid{}; ///< the frame being presented was held to the grid
+
     std::atomic<u64> completed_present_id{}; ///< Newest present waited for, shown or not
     /// Newest present that reached the display, or whose swapchain is gone
     std::atomic<u64> shown_present_id{};

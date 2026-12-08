@@ -63,8 +63,9 @@ public:
     }
 
     /// A present queued at `queued` whose wait ended at `shown`. Returns the phase correction for
-    /// the frame starts in ns (positive: later), 0 when there is none.
-    double Note(Clock::time_point queued, Clock::time_point shown) {
+    /// the frame starts in ns (positive: later), 0 when there is none. `correct` false: none
+    /// (frames held to the display's grid, GridSlots, which hands out its own).
+    double Note(Clock::time_point queued, Clock::time_point shown, bool correct = true) {
         ++window.shown;
         if (last_shown) {
             const double d = Ns(shown - *last_shown);
@@ -78,6 +79,7 @@ public:
         if (period <= 0 || w < 0) {
             return 0.0;
         }
+        TrackGrid(shown);
         const double k = std::floor(w / period);
         const double x = w - k * period;
         if (!base || std::abs(period - base_period) > 0.05 * period) {
@@ -118,6 +120,9 @@ public:
         }
         error_sum += std::abs(e);
         ++error_n;
+        if (!correct) {
+            return 0.0;
+        }
         const double correction = e * Gain;
         window.correction_ms += correction / 1e6;
         return correction;
@@ -125,6 +130,16 @@ public:
 
     double PeriodNs() const {
         return period;
+    }
+
+    /// A time where one vblank's window closes and the next one's opens (the windows lie a period
+    /// apart from it): a frame queued in a window shows at that window's vblank. None while the
+    /// period or the latch is not known.
+    std::optional<Clock::time_point> WindowEdge() const {
+        if (period <= 0 || !base || !grid_ref) {
+            return std::nullopt;
+        }
+        return *grid_ref - Dur(latch);
     }
 
     /// The window so far, then a new one.
@@ -142,11 +157,36 @@ public:
 private:
     static constexpr double Gain = 0.25;
     static constexpr double LatchStep = 0.25;
+    static constexpr double GridStep = 0.25;
     static constexpr double MinPeriod = 4e6;  // 250 Hz
     static constexpr double MaxPeriod = 50e6; // 20 Hz
 
     static double Ns(Clock::duration d) {
         return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+    }
+
+    static Clock::duration Dur(double ns) {
+        return std::chrono::duration_cast<Clock::duration>(
+            std::chrono::nanoseconds{std::llround(ns)});
+    }
+
+    /// The vblank grid of the present waits' ends: each one on it moves it a quarter of the way to
+    /// itself; one off it by more than an eighth of a period (gamescope's half-vblank waits) does
+    /// not, unless eight in a row are.
+    void TrackGrid(Clock::time_point shown) {
+        if (!grid_ref) {
+            grid_ref = shown;
+            return;
+        }
+        const double d = Ns(shown - *grid_ref);
+        const double r = d - std::round(d / period) * period;
+        if (std::abs(r) < period / 8) {
+            grid_ref = shown - Dur(r * (1.0 - GridStep));
+            grid_off = 0;
+        } else if (++grid_off >= 8) {
+            grid_ref = shown;
+            grid_off = 0;
+        }
     }
 
     /// The period: the shortest interval the others are whole multiples of. A shorter interval
@@ -226,9 +266,93 @@ private:
     double latch{};
     int queued_run{};
     std::optional<Clock::time_point> last_shown;
+    std::optional<Clock::time_point> grid_ref;
+    int grid_off{};
     double error_sum{};
     std::uint64_t error_n{};
     Window window;
+};
+
+/// Direct NVN's composites held to the display's grid (EDEN_NX2_NVN_PACE_GRID), on the
+/// presenter's thread: each frame has a slot, the window of one vblank, a cadence after the one
+/// before. A composite that reaches the presenter before its slot's window opens is held into it,
+/// so it never shows a vblank early; one that comes after the window closed takes the window it
+/// came in and the slots after it move on by as many vblanks (4 then 3, never 4 then 2). The
+/// frame starts are steered (correction) so composites reach the presenter as the window opens:
+/// up to a period late still makes it. Pure, so it can be tested with made-up times.
+class GridSlots {
+public:
+    /// How far into its window, in periods, a composite is held to: the window's edge is learnt
+    /// (Estimator::WindowEdge), so not right at it.
+    static constexpr double HoldInto = 0.25;
+    static constexpr double Gain = 0.25;
+
+    struct Step {
+        Clock::time_point open; ///< its slot's window opens
+        Clock::time_point hold; ///< presented no earlier than this
+        std::int64_t moved{};   ///< vblanks the slots moved on (it came after its window closed)
+        bool restarted{};       ///< the first, or a frame or more early or late: slots from it
+        double correction{};    ///< for the frame starts, in ns (positive: later)
+    };
+
+    /// A composite that reached the presenter at `arrival`, with `edge` a window edge on the
+    /// display's grid (Estimator::WindowEdge), `period` its period in ns and `periods` the frames'
+    /// cadence in periods.
+    Step Place(Clock::time_point arrival, Clock::time_point edge, double period, int periods) {
+        const double cadence = period * periods;
+        Step step{};
+        bool restart = !next;
+        if (next) {
+            // (the slot on the grid as it is now: its phase follows the display's)
+            const auto slot = edge + Dur(std::round(Ns(*next - edge) / period) * period);
+            const double late = Ns(arrival - slot);
+            if (late < -cadence || late >= cadence) {
+                restart = true;
+            } else if (late >= period) {
+                step.moved = static_cast<std::int64_t>(std::floor(late / period));
+                step.open = slot + Dur(static_cast<double>(step.moved) * period);
+            } else {
+                step.open = slot;
+            }
+        }
+        if (restart) {
+            step.open = edge + Dur(std::floor(Ns(arrival - edge) / period) * period);
+            step.restarted = true;
+        }
+        step.hold = step.open + Dur(period * HoldInto);
+        next = step.open + Dur(cadence);
+        if (!step.restarted) {
+            step.correction =
+                std::clamp(-Ns(arrival - step.open) * Gain, -period / 2, period / 2);
+        }
+        return step;
+    }
+
+    void Reset() {
+        next.reset();
+    }
+
+private:
+    static double Ns(Clock::duration d) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+    }
+
+    static Clock::duration Dur(double ns) {
+        return std::chrono::duration_cast<Clock::duration>(
+            std::chrono::nanoseconds{std::llround(ns)});
+    }
+
+    std::optional<Clock::time_point> next; ///< the next slot's window opening
+};
+
+/// The grid's counts for the game presents' 10 s line (core/nvn_hook.cpp PaceDirectStart).
+struct GridCounts {
+    std::uint64_t met{};      ///< composites shown in their slot's window
+    std::uint64_t moved{};    ///< composites after their slot's window: the slots moved on
+    std::uint64_t vblanks{};  ///< by this many vblanks in all
+    std::uint64_t restarts{}; ///< slots started again (a frame or more early or late)
+    std::uint64_t held{};     ///< composites held into their window
+    std::chrono::nanoseconds held_time{};
 };
 
 /// Direct NVN's frame pacer aligns to the display: the presenter gives the replay's frames present
@@ -237,13 +361,50 @@ void SetWanted(bool wanted);
 [[nodiscard]] bool Wanted();
 
 /// The presenter's present wait thread: a replay frame queued at `queued` was shown at `shown`.
-/// Returns the 10 s window once it is full.
-std::optional<Window> Note(Clock::time_point queued, Clock::time_point shown);
+/// `correct` false: no phase correction from it (it was held to the grid). Returns the 10 s
+/// window once it is full.
+std::optional<Window> Note(Clock::time_point queued, Clock::time_point shown, bool correct = true);
 
 /// The display's refresh period, zero while not known.
 [[nodiscard]] std::chrono::nanoseconds Period();
 
+/// Estimator::WindowEdge as last learnt.
+[[nodiscard]] std::optional<Clock::time_point> WindowEdge();
+
 /// The phase corrections since the last call (positive: start later), at most a period either way.
 [[nodiscard]] std::chrono::nanoseconds TakeCorrection();
+
+/// A phase correction for the frame starts from elsewhere than Note (GridSlots).
+void AddCorrection(std::chrono::nanoseconds correction);
+
+/// The frames' cadence in periods of the display while the presenter holds the composites to the
+/// grid (EDEN_NX2_NVN_PACE_GRID), else 0. Set at each game present.
+void SetGrid(int periods);
+[[nodiscard]] int Grid();
+
+/// The presenter: a composite placed on the grid, held for `held`.
+void CountGrid(const GridSlots::Step& step, std::chrono::nanoseconds held);
+/// The counts since the last call.
+[[nodiscard]] GridCounts TakeGridCounts();
+
+/// EDEN_NX2_NVN_PACE_TRACE: one log line for each of the next `frames` frames composited (at
+/// most 3600), with when each step of its way to the display happened. Frames by the replay's
+/// frame id (nvn_direct_frame::id).
+void ArmTrace(int frames);
+[[nodiscard]] bool Tracing();
+/// The game's present that took the frame: when the game frame that drew it started and presented
+/// (the present before, with the default present lag of 1), when this present came, took the
+/// frame (it waits for the replay to fill it) and requested its composite.
+void TraceGame(std::uint64_t id, Clock::time_point started, Clock::time_point presented,
+               Clock::time_point present, Clock::time_point taken, Clock::time_point requested);
+/// The GPU thread's composite found the frame's GPU work done.
+void TraceGpuDone(std::uint64_t id, Clock::time_point done);
+/// The presenter got the composite at `arrived`; on the grid when `step` is given.
+void TracePresenter(std::uint64_t id, Clock::time_point arrived,
+                    const std::optional<GridSlots::Step>& step);
+/// The presenter queued it to the swapchain.
+void TraceQueued(std::uint64_t id, Clock::time_point queued);
+/// Its present wait ended at `shown` (none: not waited for): logs its line.
+void TraceShown(std::uint64_t id, std::optional<Clock::time_point> shown);
 
 } // namespace VideoCore::DisplayCadence
