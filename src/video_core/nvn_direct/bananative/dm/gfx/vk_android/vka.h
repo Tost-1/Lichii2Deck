@@ -227,9 +227,8 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        VS_SYS_NS, VS_ICR_NS, VS_IMB_NS, VS_SPM_N, VS_SPM_NS,
        // Lichii: of the storage checks, the write protection (nvn_dirty_protect) and the ASTC opacity scan; the submissions that ran beside an image memory allocation
        VS_PROT_NS, VS_OPQ_NS, VS_SUBA_N, VS_SUBA_NS,
-       // Lichii: the replay thread's minor faults and kernel time (ns) in the storage checks, the uploads and the images made (vka_flt_*), and the bytes of guest storage
-       // the checks, copies and uploads found to be holes of the guest memory file and did not read (vka_tex.c hole_run)
-       VS_CHK_MINF, VS_CHK_SYS, VS_UPL_MINF, VS_UPL_SYS, VS_IMC_MINF, VS_IMC_SYS, VS_HOLE_B,
+       // Lichii: the replay thread's minor faults and kernel time (ns) in the storage checks, the uploads and the images made (vka_flt_*)
+       VS_CHK_MINF, VS_CHK_SYS, VS_UPL_MINF, VS_UPL_SYS, VS_IMC_MINF, VS_IMC_SYS,
        // Lichii: programs whose stages the replay thread resolved (vka_shader.c vka_prog_shaders: translations kept from earlier runs looked up, the others translated
        // on the frame path, and their shaders made), and the time
        VS_PROG_N, VS_PROG_NS,
@@ -404,9 +403,8 @@ typedef struct vka_img {
     uint32_t remade_after, remade_idle;   // Fritchii: with remade, the ticks since it was let go of and how long it had been idle then
     uint8_t remade;          // Fritchii: made again after superseded_targets let its serial go (FRITCHII_RT_REMADE_LOG)
     uint8_t evmark;          // Lichii: the budget's pass over registered texture IDs (vka_tex.c named_mark), 0 outside it
-    uint8_t rt_kept, rt_park; // Lichii: a superseded target kept because a texture ID names it (counted once), and one let go of past EDEN_NX2_NVN_RT_KEEP_MB (vka_tex.c superseded_targets)
-    uint8_t rt_cover;         // Lichii: the share of its storage (%) newer targets drawn after its last use cover, at the last superseded check
-    uint8_t made_as;          // Lichii: made without its finest level (1: a BC texture, 2: ASTC) or BC1 by the exact alpha test (4): let go of when that switch goes off live (vka_tex.c remake_on_switch)
+    uint8_t rt_kept;          // Lichii: a superseded target kept because a texture ID names it (counted once; vka_tex.c superseded_targets)
+    uint8_t made_as;          // Lichii: made without its finest level (2: ASTC) or BC1 by the exact alpha test (4): let go of when that switch goes off live (vka_tex.c remake_on_switch)
     uint64_t drawn[2];       // Lichii: the last two frames (presents filled, plus 1) a pass drew into it, the newest first (vka_draw.c drawn_again)
 } vka_img;
 // Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it

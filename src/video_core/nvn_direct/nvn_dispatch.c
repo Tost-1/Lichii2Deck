@@ -11,10 +11,6 @@
 // ways unchanged.
 
 #include <sys/mman.h>   // (Windows: bananative/shim/win32)
-#if defined(__linux__)
-#include <errno.h>
-#include <unistd.h>   // (Lichii: lseek for nvn_direct_hole_run)
-#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,43 +57,6 @@ int nvn_direct_backing_file(uint64_t address, uint64_t* offset) {
     if (!backing) return -1;
     *offset = (uint64_t)(backing - g_memory.backing_base);
     return g_memory.backing_fd;
-}
-// (Lichii: SEEK_DATA on the memfd, whose file position nothing else uses: only the call's result is read. Not SEEK_HOLE: from a page
-// of data shmem walks every page to the end of the data run, gigabytes of guest memory, under the file's lock: in Ocarina of Time
-// that was 16 s of the replay thread's kernel time in its storage checks within 80 s of play. A run of data is the pages that
-// follow in the file, up to n, holes after its first page included)
-uint64_t nvn_direct_hole_run(uint64_t host, uint64_t n, int* hole) {
-    *hole = 0;
-    const uint64_t first = 0x1000 - (host & 0xFFF), len0 = first < n ? first : n;
-#if defined(__linux__)
-    if (host < g_arena || host - g_arena >= g_guest_size) return len0;
-    const uint64_t g0 = (host & ~(uint64_t)0xFFF) - g_arena;
-    uint64_t off;
-    const int fd = nvn_direct_backing_file(g0, &off);
-    if (fd < 0) return len0;
-    off &= ~(uint64_t)0xFFF;
-    const off_t d = lseek(fd, (off_t)off, SEEK_DATA);
-    uint64_t end;   // the file's run [off, end) of this kind
-    if (d < 0) {
-        if (errno != ENXIO) return len0;
-        *hole = 1; end = UINT64_MAX;   // (no data from off on)
-    } else if ((uint64_t)d > off) {
-        *hole = 1; end = (uint64_t)d;
-    } else {
-        end = UINT64_MAX;
-    }
-    uint64_t len = len0;
-    while (len < n) {   // the next pages while they follow in the file inside the run: page k at len = first + (k - 1) * 4 KiB
-        const uint64_t k = 0x1000 + (len - first);
-        uint64_t o;
-        if (g0 + k >= g_guest_size || nvn_direct_backing_file(g0 + k, &o) != fd || (o & ~(uint64_t)0xFFF) != off + k || off + k >= end) break;
-        len += n - len < 0x1000 ? n - len : 0x1000;
-    }
-    return len;
-#else
-    (void)host;
-    return len0;
-#endif
 }
 #if defined(_WIN32)
 // Windows: the range is one of HostMemory's alias regions, and each run of pages that follow each

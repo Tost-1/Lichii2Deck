@@ -7,7 +7,6 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
-#include <string>
 #include <thread>
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -241,9 +240,7 @@ namespace {
 // The guest cores' idle polls, counted by each core in its own line and logged every 10 s.
 struct alignas(64) IdleCount {
     std::atomic<u64> idles{};
-    std::atomic<u64> hw{};      ///< woken in the hardware wait
-    std::atomic<u64> yielded{}; ///< woken while yielding
-    std::atomic<u64> yields{};
+    std::atomic<u64> hw{}; ///< woken in the hardware wait
     std::atomic<u64> blocked{};
     std::atomic<u64> poll_ns{};
 };
@@ -253,17 +250,6 @@ void Bump(std::atomic<u64>& counter, u64 by = 1) {
     counter.store(counter.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
 }
 
-// EDEN_NX2_WAIT_SPIN_US: how much of an idle poll waits in hardware (Common::WaitForFlag), the
-// rest yielding. Unset: -1, the whole poll in hardware (on the Deck, 20 us gave 18 % of frames
-// over 36.7 ms against 4 % with the whole poll in hardware, walking in comparable places).
-// Read again every 10 s (live).
-long long WaitSpinNs() {
-    const char* text = std::getenv("EDEN_NX2_WAIT_SPIN_US");
-    const long long us = text != nullptr && *text != '\0' ? std::strtoll(text, nullptr, 10) : -1;
-    return us < 0 ? -1 : us * 1000;
-}
-constexpr long long Unread = -2;
-std::atomic<long long> g_wait_spin_ns{Unread}; ///< (read at the first idle: nx2_switches.txt is set by then)
 std::atomic<std::chrono::steady_clock::rep> g_idle_log_at{};
 
 void LogIdleCounts(std::chrono::steady_clock::time_point now) {
@@ -275,29 +261,23 @@ void LogIdleCounts(std::chrono::steady_clock::time_point now) {
     if (!g_idle_log_at.compare_exchange_strong(at, next, std::memory_order_relaxed) || at == 0) {
         return; // (another core logs; the first call only starts the window)
     }
-    static std::array<u64, 6> last{};
-    std::array<u64, 6> sum{};
+    static std::array<u64, 4> last{};
+    std::array<u64, 4> sum{};
     for (const IdleCount& c : g_idle_count) {
         sum[0] += c.idles.load(std::memory_order_relaxed);
         sum[1] += c.hw.load(std::memory_order_relaxed);
-        sum[2] += c.yielded.load(std::memory_order_relaxed);
-        sum[3] += c.yields.load(std::memory_order_relaxed);
-        sum[4] += c.blocked.load(std::memory_order_relaxed);
-        sum[5] += c.poll_ns.load(std::memory_order_relaxed);
+        sum[2] += c.blocked.load(std::memory_order_relaxed);
+        sum[3] += c.poll_ns.load(std::memory_order_relaxed);
     }
-    std::array<u64, 6> d{};
+    std::array<u64, 4> d{};
     for (std::size_t i = 0; i < d.size(); ++i) {
         d[i] = sum[i] - last[i];
     }
     last = sum;
-    const long long spin_ns = g_wait_spin_ns.load(std::memory_order_relaxed);
     LOG_INFO(Core_ARM,
-             "Guest cores idle (10 s): {} periods; woken in the hardware wait {}, while yielding {} "
-             "({} yields), blocked {}; {:.1f} ms polled in all; hardware wait {} "
-             "(EDEN_NX2_WAIT_SPIN_US)",
-             d[0], d[1], d[2], d[3], d[4], static_cast<double>(d[5]) / 1e6,
-             spin_ns < 0 ? std::string{"the whole poll"} : fmt::format("{} us", spin_ns / 1000));
-    g_wait_spin_ns.store(WaitSpinNs(), std::memory_order_relaxed);
+             "Guest cores idle (10 s): {} periods; woken in the hardware wait {}, blocked {}; "
+             "{:.1f} ms polled in all",
+             d[0], d[1], d[2], static_cast<double>(d[3]) / 1e6);
 }
 
 } // Anonymous namespace
@@ -333,28 +313,11 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         if (m_idle_poll.count() <= 0 || m_idle_poll > limit) {
             m_idle_poll = limit;
         }
-        // Only the first EDEN_NX2_WAIT_SPIN_US of the poll waits in hardware; the rest yields the
-        // host CPU between checks, so a thread waiting for it (the replay, its encoder) runs there.
-        const auto poll_end = start + m_idle_poll;
-        long long hw_ns = g_wait_spin_ns.load(std::memory_order_relaxed);
-        if (hw_ns == Unread) {
-            hw_ns = WaitSpinNs();
-            g_wait_spin_ns.store(hw_ns, std::memory_order_relaxed);
-        }
-        const auto hw_end = hw_ns < 0 ? poll_end
-                                      : std::min(poll_end, start + std::chrono::nanoseconds{hw_ns});
-        polled = Common::WaitForFlag(m_is_interrupted, hw_end);
+        // (Yielding the host CPU for the rest of the poll after a short hardware wait was worse on
+        // the Steam Deck: 18 % of frames over 36.7 ms against 4 % with the whole poll in hardware.)
+        polled = Common::WaitForFlag(m_is_interrupted, start + m_idle_poll);
         if (polled) {
             Bump(count.hw);
-        } else if (hw_end < poll_end) {
-            do {
-                std::this_thread::yield();
-                Bump(count.yields);
-                polled = m_is_interrupted.load(std::memory_order_acquire);
-            } while (!polled && std::chrono::steady_clock::now() < poll_end);
-            if (polled) {
-                Bump(count.yielded);
-            }
         }
     }
     if (!polled) {
