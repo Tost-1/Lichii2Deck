@@ -101,6 +101,11 @@ public:
     /// Release all pending fences.
     virtual void ReleaseFences(bool force = true) = 0;
 
+    /// Submits any uncommitted fence work and wakes the fencing thread without blocking on the GPU.
+    virtual void KickPendingFences() {
+        ReleaseFences(false);
+    }
+
     /// Writes the region's query reports to guest memory, waiting for pending host results.
     virtual void FlushQueryResults(DAddr addr, u64 size) {
         FlushRegion(addr, size, VideoCommon::CacheType::QueryCache);

@@ -2863,7 +2863,7 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
         }
     });
     semaphore_at(word + 0x10, 14, WideRelease);
-    const auto mirrored = split.QueuedSemaphoreWriteAt(first_device + 0x10);
+    const auto mirrored = split.QueuedMirrorSemaphoreWriteAt(first_device + 0x10);
     REQUIRE(mirrored.has_value());
     CHECK(mirrored->known);
     CHECK(mirrored->payload == 14);
@@ -2872,6 +2872,27 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     shadow.Clear();
     Tegra::Nx2RemoveSemaphoreRegion(first_page);
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
+
+    // SettledWordAt reports Shim on the syncpoint shim while an increment is in flight.
+    f.memory.SetNativeSyncpointShim(word);
+    release = false;
+    split.Defer(
+        [&release] {
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        0, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteSyncpointIncrement(0, VideoCommon::GpuSplit::Landing::AtRun);
+    split.Publish();
+    {
+        AcquireUnsettled why{};
+        CHECK_FALSE(split.SettledWordAt(f.memory, word, word_device, why));
+        CHECK(why == AcquireUnsettled::Shim);
+    }
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    f.memory.SetNativeSyncpointShim(0);
 
     // A list word the back owes reads as its placeholder until it lands (Nx2NoteOwedListWord),
     // bit 31 set: what memory holds there decides nothing.

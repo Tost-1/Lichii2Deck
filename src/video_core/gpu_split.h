@@ -264,6 +264,10 @@ public:
     [[nodiscard]] static bool OnBackThread() {
         return on_back_thread || render_lent;
     }
+    /// Whether the calling thread is GPURender (outside or inside a lent call).
+    [[nodiscard]] static bool OnRenderThread() {
+        return on_render_thread;
+    }
     /// Marks the calling thread as the GPU thread (the front, or the only one without the split).
     static void MarkGpuThread() {
         on_gpu_thread = true;
@@ -359,6 +363,8 @@ public:
         WaitForIdle,    ///< EDEN_NX2_RENDER_POST_WFI: a wait for idle with no query sync owed
         FenceReport,    ///< EDEN_NX2_RENDER_POST_FENCE_REPORT: a fence-flagged payload report
         ListWords,      ///< EDEN_NX2_RENDER_LIST_WORDS_E: a list word snapshot or owed word copy
+        PayloadWrite,   ///< Immediate payload release posted to GPURender when behind
+        BindChannel,    ///< Render-side channel switch posted to GPURender
         Count,
     };
     /// Why a fence the back could post was lent (EDEN_NX2_RENDER_POST_FENCE).
@@ -404,6 +410,9 @@ public:
     [[nodiscard]] static bool SoftReleasesOnBack() {
         return on_back_thread && instance.soft_release_e;
     }
+    [[nodiscard]] bool SoftReleasesEnabled() const noexcept {
+        return soft_release_e;
+    }
     void NoteSoftRelease() {
         ++soft_releases;
     }
@@ -413,11 +422,13 @@ public:
     [[nodiscard]] static bool PayloadsOnBack() {
         return on_back_thread && instance.payload_e;
     }
-    enum class PayloadWrite : u8 { OnBack, LentBehind, LentDownload };
+    enum class PayloadWrite : u8 { OnBack, Posted, LentBehind, LentDownload };
     void NotePayloadOnBack(PayloadWrite where) {
         switch (where) {
         case PayloadWrite::OnBack:
             ++payloads.written;
+            break;
+        case PayloadWrite::Posted:
             break;
         case PayloadWrite::LentBehind:
             ++payloads.behind;
@@ -661,24 +672,71 @@ public:
             CheckRenderLocks();
         }
     }
+    /// The back: constructs an unlent draw, clear or dispatch in-place in GPURender's ring.
+    template <typename Packet, typename Init>
+    void EmplaceUnlent(Init&& init, UnlentKind kind = UnlentKind::Draw) {
+        ++(kind == UnlentKind::Draw    ? unlend.unlent
+           : kind == UnlentKind::Clear ? clears.unlent
+                                       : dispatches.unlent);
+        const u64 pos = back_entry_start;
+        if (render_follower->Emplace<Packet>(pos, [&](Packet& packet) {
+                packet.position = pos;
+                init(packet);
+            })) {
+            CheckRenderLocks();
+        }
+    }
     /// The back, at each unlent draw: GPURender reads the TIC and TSC pools in these ranges.
     void NotePools(GPUVAddr tic, u64 tic_size, GPUVAddr tsc, u64 tsc_size);
     /// The back, before it writes guest memory without the caches: waits for GPURender while a
     /// draw it has not played reads a pool there (Fritchii's GuardStreamWrite, e18356afa), and
     /// stamps the pages for CheckRenderRead.
     [[nodiscard]] bool Guarding() const {
-        return on_back_thread && render_unlend && render_follower->Pending();
+        if (!on_back_thread || !render_unlend) {
+            return false;
+        }
+        const u64 seq = render_follower->Pushed();
+        if (seq == last_quiet_seq) {
+            return false;
+        }
+        if (!render_follower->Pending()) {
+            last_quiet_seq = seq;
+            return false;
+        }
+        return true;
     }
     void GuardStreamWrite(GPUVAddr gpu_addr, u64 size) {
-        if (Guarding()) [[unlikely]] {
+        if (Guarding()) [[likely]] {
             GuardPools(gpu_addr, size);
         }
     }
     /// The back's direct guest writes, by path, as CheckRenderRead names them.
     enum class Writer : u8 { Word, Block, ConstantData, Payload, Gather, Count };
     void StampWrite(DAddr device_addr, u64 size, Writer writer) {
-        if (Guarding()) [[unlikely]] {
-            Stamp(device_addr, size, writer);
+        if (!on_back_thread || !render_unlend) [[unlikely]] {
+            return;
+        }
+        const u64 seq = render_follower->Pushed();
+        if (seq == last_quiet_seq) {
+            return;
+        }
+        const u64 first_page = device_addr >> 12;
+        const u64 last_page = (device_addr + (std::max)(size, u64{1}) - 1) >> 12;
+        if (first_page == last_page && first_page == last_stamp_page &&
+            seq == last_stamp_seq && writer == last_stamp_writer) [[likely]] {
+            return;
+        }
+        if (!render_follower->Pending()) {
+            last_quiet_seq = seq;
+            return;
+        }
+        Stamp(device_addr, size, writer);
+        if (first_page == last_page) {
+            last_stamp_page = first_page;
+            last_stamp_seq = seq;
+            last_stamp_writer = writer;
+        } else {
+            last_stamp_page = ~u64{0};
         }
     }
     /// GPURender reading guest memory for an unlent draw (image uploads): bytes the back wrote
@@ -741,15 +799,34 @@ public:
         idle_hook = hook;
         idle_argument = argument;
     }
+    /// Called on GPURender when woken by RequestIdleHook() or before parking with deferred work.
+    void SetRenderFlushHook(void (*hook)(void*), void* argument) {
+        render_flush_hook = hook;
+        render_flush_argument = argument;
+    }
     /// Any thread: whether the back thread runs (false before it starts and once it stopped).
     [[nodiscard]] bool BackRunning() const {
         return back_running.load(std::memory_order_acquire);
     }
-    /// Any thread: has the back call the idle hook soon, between entries or at once if it sleeps.
+    /// Any thread: whether GPURender is running and handles RequestIdleHook() directly.
+    [[nodiscard]] bool RenderFlushActive() const {
+        return render_flush_active.load(std::memory_order_acquire);
+    }
+    /// Any thread: has the scheduler owner call its flush hook soon, or at once if it sleeps.
     void RequestIdleHook() {
+        if (render_flush_active.load(std::memory_order_acquire)) {
+            render_flush_requested.store(true, std::memory_order_seq_cst);
+            if (render_sleeping.load(std::memory_order_seq_cst)) {
+                render_wake.fetch_add(1, std::memory_order_seq_cst);
+                render_wake.notify_one();
+            }
+            return;
+        }
         hook_requested.store(true, std::memory_order_seq_cst);
-        wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        if (back_waiting.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            wake.notify_one();
+        }
     }
 
     /// Starts the back thread once the split is wanted (EDEN_NX2_SPLIT=1, a Switch 2 title,
@@ -874,6 +951,15 @@ public:
         NoteWrites(writes, 0);
     }
 
+    /// Coalesced subsequent draw.begin increments for an active Maxwell3D instance loop.
+    void AddInstances(Tegra::Engines::EngineInterface* engine, u32 count) {
+        SelectEngine(engine);
+        u64* const entry = Reserve(1);
+        entry[0] = static_cast<u64>(Kind::AddInstances) | (u64{count} << 32);
+        Commit(1);
+        NoteWrites(Writes::Noted, 0);
+    }
+
     /// A Maxwell3D state register write (not in execution_mask) from the front, shadow RAM
     /// applied (not in replay) and changing the front's copy of the register. Writes in a row go
     /// to the back as one entry once another entry follows or the front publishes or waits; the
@@ -883,6 +969,9 @@ public:
     /// anywhere. Port of Damfortx's state blocks (76548f0bf1), after #717's StateDelta.
     void StateWrite(Tegra::Engines::EngineInterface* engine, u32 method, u32 value,
                     std::array<u8, 2> flags, bool breaks, bool anywhere) {
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbDataSlow();
+        }
         if (engine != state_engine || state_count == MaxStateWrites) {
             FlushState();
             state_engine = engine;
@@ -896,6 +985,33 @@ public:
             state_breaks = true;
         }
         state_anywhere = state_anywhere || anywhere;
+    }
+
+    /// Consecutive Maxwell3D const_buffer.buffer[0..15] writes from the front (not in replay),
+    /// coalesced into one CbData entry (WriteConstBufferBlock) and one NoteWrite on flush.
+    void CbDataWrite(Tegra::Engines::EngineInterface* engine, Tegra::MemoryManager& memory,
+                     u32 slot, GPUVAddr gpu_addr, u32 value, bool anywhere) {
+        if (state_count != 0) [[unlikely]] {
+            FlushStateSlow();
+        }
+        if (cb_count != 0 &&
+            (engine != cb_engine || cb_count == MaxCbWords ||
+             gpu_addr != cb_start_addr + u64{cb_count} * sizeof(u32))) {
+            FlushCbDataSlow();
+        }
+        if (cb_count == 0) {
+            cb_engine = engine;
+            cb_memory = &memory;
+            cb_start_addr = gpu_addr;
+            cb_slot_mask = 0;
+            cb_anywhere = anywhere;
+        } else {
+            cb_anywhere = cb_anywhere || anywhere;
+        }
+        const u32 idx = cb_count++;
+        cb_words[idx] = value;
+        cb_slot_mask |= static_cast<u16>(1u << slot);
+        cb_slot_last[slot] = static_cast<u8>(idx);
     }
 
     /// Defer flag: the call doesn't end fast draw reuse (nx2_fast_draw.h).
@@ -917,12 +1033,12 @@ public:
     /// Defer, calling `func` with a copy of `words` (a std::span<const u32>).
     template <typename Func>
     void DeferWords(const Func& func, std::span<const u32> words,
-                    Writes writes = Writes::Anywhere) {
+                    Writes writes = Writes::Anywhere, u64 flags = 0) {
         static_assert(std::is_trivially_copyable_v<Func> && alignof(Func) <= alignof(u64));
         constexpr size_t function_words = (sizeof(Func) + sizeof(u64) - 1) / sizeof(u64);
         const size_t payload = function_words + 1 + (words.size() + 1) / 2;
         u64* const entry = Reserve(2 + payload);
-        entry[0] = static_cast<u64>(Kind::Call) | (u64{payload} << 8);
+        entry[0] = static_cast<u64>(Kind::Call) | flags | (u64{payload} << 8);
         entry[1] = reinterpret_cast<u64>(&CallWordsThunk<Func>);
         std::memcpy(entry + 2, &func, sizeof(Func));
         entry[2 + function_words] = words.size();
@@ -984,7 +1100,7 @@ public:
     /// runs its idle hook (the deferred submit) and sleeps now instead of spinning for more, as it
     /// did when every poll drained (Drain asks for the hook), but without the wait.
     void SettleIdleBack() {
-        if (state_count != 0) {
+        if (state_count != 0 || cb_count != 0) {
             Publish();
             return;
         }
@@ -1026,9 +1142,16 @@ public:
     void NoteWriter() {
         last_writer_position = write_position;
     }
+    /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
+    void NotePlacedWriter(DAddr device_begin, u64 size);
+    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// Waits until the back executed the compute and copy work sent so far (not what came after).
     /// Returns whether any of it was still queued.
     bool WaitForWriters();
+    /// Waits for unplaced writers plus any placed writer overlapping [address, address + size).
+    bool WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    /// Waits for synced unplaced writers plus any synced placed writer overlapping [address, address + size).
+    bool WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// A host-level wait was just sent (a syncpoint acquire, a host WFI, a GP entry with its sync
     /// bit; semaphore acquires drain, or note it when a release still queued meets them): the
     /// guest's GPU work before it is complete before the commands after it are fetched.
@@ -1073,6 +1196,15 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
+    /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
+    /// without draining when Nx2MirrorShadow holds mirrored values).
+    void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
+    [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedMirrorSemaphoreWriteAt(
+        u64 device_address) const;
+    /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
+    /// while no increment for that id is in flight).
+    void NoteSyncpointIncrement(u32 id, Landing landing);
+    [[nodiscard]] bool SyncpointIncrementLanded(u32 id) const;
     struct SettledWord {
         u32 value;
         std::optional<u64> release; ///< The position the back runs the noted release by
@@ -1150,13 +1282,19 @@ public:
     /// the writers a command list fetched now is ordered after. Returns whether any of it was
     /// still queued.
     bool WaitForSyncedWriters();
+    /// Whether WaitForSyncedWriters may need to synchronize with the back thread.
+    [[nodiscard]] bool SyncedWritersPending() const noexcept {
+        return waits_e || consumed_cache < (std::min)(synced_writer_position, write_position);
+    }
 
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
-    /// The same for a one-word release to `address` noted with NoteSemaphoreWrite. Placed apart
-    /// from the other writes: the noted releases are known word by word, so one to the next word
-    /// leaves what a note tells of this one (OtherWritesTarget). Readers wait for both.
-    void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address);
+    /// The same for a release to [address, address + size) whose words are each noted with
+    /// NoteSemaphoreWrite / NoteMirrorSemaphoreWrite. Placed apart from other writes so one
+    /// release leaves neighboring words in the same granule clear (OtherWritesTarget). Readers
+    /// wait for both.
+    void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
+                              u64 size = sizeof(u32));
     /// The same for the entry that ends at `position`, sent earlier (the releases of a QMD signal
     /// the front valued late).
     void NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size, u64 position);
@@ -1177,6 +1315,11 @@ public:
         if (g_acquire_counting) {
             last_site_write[static_cast<size_t>(site)] = write_position;
         }
+    }
+    /// The entry just sent updates a syncpoint shim (reads through macro DMA wait for it;
+    /// non-shim guest semaphore memory does not change).
+    void NoteShimWrite() {
+        last_shim_write = write_position;
     }
     /// `by`: 0 for an entry of engine methods, 1 for a deferred call (the counters of the acquires).
     void NoteWrites(Writes writes, size_t by) {
@@ -1227,8 +1370,11 @@ private:
         Method, ///< Bits 8-23 method, 32-63 argument; flags IsLast, HasSegment (word 1)
         Multi,  ///< Bits 8-23 method, 32-63 amount; word 1 methods pending, [segment], words
         Call,   ///< Bits 8-31 payload size in words; word 1 thunk, then the payload
-        State,  ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
-                ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        State,        ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
+                      ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        CbData,       ///< Bits 16-31 slot mask, 32-63 word count; words 1-2 last word idx per slot;
+                      ///< then count u32 constant buffer words (CbDataWrite)
+        AddInstances, ///< Bits 32-63 count: coalesced draw.begin(Subsequent) increments
     };
     static constexpr u64 IsLast = 1 << 4;
     static constexpr u64 HasSegment = 1 << 5;
@@ -1240,7 +1386,7 @@ private:
     static constexpr size_t RingWords = size_t{1} << 20; // 8 MiB
     static constexpr size_t RingMask = RingWords - 1;
     static constexpr u32 MaxMultiWords = 8192;
-    static constexpr size_t PublishEvery = 256;
+    static constexpr size_t PublishEvery = 64;
     /// Words a back waiting for work gets without a publish_every (Commit).
     static constexpr size_t PublishAfterWait = 8;
 
@@ -1306,13 +1452,17 @@ private:
                                  static_cast<size_t>(payload[function_words])});
     }
 
-    /// Sends the state writes gathered so far (before any other entry, publish or wait).
+    /// Sends the state or constant-buffer writes gathered so far (before any other entry, publish or wait).
     void FlushState() {
-        if (state_count != 0) {
+        if (state_count != 0) [[unlikely]] {
             FlushStateSlow();
+        }
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbDataSlow();
         }
     }
     void FlushStateSlow();
+    void FlushCbDataSlow();
 
     /// Room for an entry of `words` at the write position (never across the ring's end).
     u64* Reserve(size_t words) {
@@ -1429,10 +1579,15 @@ private:
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 1024; ///< Forget what the back ran past this many
+    Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
+    size_t mirror_semaphore_writes_limit = 1024;
+    static constexpr size_t NumTrackedSyncpoints = 192;
+    std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included
     /// (NoteCacheWrite) or not (NoteUnplacedWrite), the last one that may change the mappings
     /// (NoteAnyWrite), the last one NoteWrite placed, and the placed writes by granule.
     u64 last_any_write{};
+    u64 last_shim_write{};
     u64 last_unplaced_write{};
     u64 last_mapping_change{};
     u64 last_noted_write{};
@@ -1458,6 +1613,29 @@ private:
     bool state_anywhere{};
     std::array<u64, StateFlagWords> state_flags{};
     std::array<u64, MaxStateWrites> state_writes{};
+    /// Placed compute/copy destination ranges (NotePlacedWriter) in flight on the back.
+    static constexpr size_t MaxPlacedWriters = 2048;
+    static constexpr size_t PlacedWritersMask = MaxPlacedWriters - 1;
+    struct PlacedWriter {
+        DAddr begin{};
+        DAddr end{};
+        u64 position{};
+    };
+    u64 PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                            u64 max_position);
+    u64 placed_head{};
+    u64 placed_tail{};
+    std::array<PlacedWriter, MaxPlacedWriters> placed_writers{};
+    /// Consecutive const_buffer.buffer[0..15] writes being gathered (CbDataWrite).
+    static constexpr u32 MaxCbWords = 64;
+    Tegra::Engines::EngineInterface* cb_engine{};
+    Tegra::MemoryManager* cb_memory{};
+    GPUVAddr cb_start_addr{};
+    u32 cb_count{};
+    u16 cb_slot_mask{};
+    bool cb_anywhere{};
+    std::array<u8, 16> cb_slot_last{};
+    std::array<u32, MaxCbWords> cb_words{};
 
     // Back side, in its own block.
     alignas(128) Tegra::Engines::EngineInterface* back_engine{};
@@ -1624,6 +1802,10 @@ private:
     u64 idle_post_count{};
     /// Device page and the back's packet count when it wrote there (CheckRenderRead), hashed.
     std::unique_ptr<std::atomic<u64>[]> stamps;
+    u64 last_stamp_page{~u64{0}};
+    u64 last_stamp_seq{~u64{0}};
+    mutable u64 last_quiet_seq{~u64{0}};
+    Writer last_stamp_writer{Writer::Count};
     void LogUnlend() const;
     /// Must be 0: uses of GPURender's objects on the back, and of the back's on GPURender
     /// outside a lent call.
@@ -1670,12 +1852,18 @@ private:
     SiteCounts lend_sites;
     void (*idle_hook)(void*){};
     void* idle_argument{};
+    void (*render_flush_hook)(void*){};
+    void* render_flush_argument{};
     void* (*lend_enter)(void*){};
     void (*lend_leave)(void*, void*){};
     void* lend_argument{};
     alignas(64) std::atomic<bool> hook_requested{};
     std::atomic<bool> back_running{};
-    std::atomic<bool> back_quiet{true};
+    alignas(64) std::atomic<bool> back_quiet{true};
+    alignas(64) std::atomic<bool> render_flush_active{};
+    std::atomic<bool> render_flush_requested{};
+    alignas(64) std::atomic<u32> render_wake{};
+    std::atomic<bool> render_sleeping{};
 
     // 128 bytes: x86 spatial prefetchers pull 64-byte lines in pairs. back_waiting and wake are
     // always touched together by both threads, so they share a block.
