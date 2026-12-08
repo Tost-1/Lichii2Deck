@@ -1765,12 +1765,12 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     // Lichii: the rest of the replay thread's time in its submissions: CPU against wall (blocked = in the kernel: faults, locks, waits), and what it waited for
     const uint64_t ph = d[VS_MAJF_TEX] + d[VS_MAJF_PSO] + d[VS_MAJF_SUB] + d[VS_MAJF_PLACE];
     snprintf(o + k, n - (size_t)k, "%sreplay thread: CPU %.1f of %.1f ms (kernel %.1f ms; blocked %.1f ms; %llu voluntary, %llu involuntary switches); pipelines made %.1f ms, waited for %.1f ms; encoder waits %.1f ms; "
-                                   "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms; texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
+                                   "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms (the mesh ring %llu in %.1f ms); texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
                                    "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor (storage checks %llu, uploads %llu, "
                                    "images made %llu; kernel time in them %.1f, %.1f, %.1f ms); storage holes not read %.1f MiB; programs' shaders resolved %llu in %.1f ms",
              k ? "; " : "", d[VS_CPU_NS] / 1e6, d[VS_WALL_NS] / 1e6, d[VS_SYS_NS] / 1e6, d[VS_WALL_NS] > d[VS_CPU_NS] ? (d[VS_WALL_NS] - d[VS_CPU_NS]) / 1e6 : 0.0, (unsigned long long)d[VS_VCSW],
              (unsigned long long)d[VS_IVCSW], d[VS_PSO_NS] / 1e6, d[VS_PSOW_NS] / 1e6, d[VS_ENC_NS] / 1e6, d[VS_QLOCK_NS] / 1e6, (unsigned long long)d[VS_SUB_N], d[VS_SUB_NS] / 1e6,
-             (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
+             (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, (unsigned long long)d[VS_MRW_N], d[VS_MRW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
              d[VS_PLACE_NS] / 1e6, (unsigned long long)d[VS_MAJF], (unsigned long long)d[VS_MAJF_TEX], (unsigned long long)d[VS_MAJF_PSO], (unsigned long long)d[VS_MAJF_SUB],
              (unsigned long long)d[VS_MAJF_PLACE], (unsigned long long)(d[VS_MAJF] > ph ? d[VS_MAJF] - ph : 0), (unsigned long long)d[VS_MINF], (unsigned long long)d[VS_CHK_MINF],
              (unsigned long long)d[VS_UPL_MINF], (unsigned long long)d[VS_IMC_MINF], d[VS_CHK_SYS] / 1e6, d[VS_UPL_SYS] / 1e6, d[VS_IMC_SYS] / 1e6, d[VS_HOLE_B] / 1048576.0,

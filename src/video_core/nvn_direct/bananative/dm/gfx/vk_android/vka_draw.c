@@ -1626,7 +1626,7 @@ static uint64_t g_fb_draws, g_fb_native, g_fb_tasks;   // (g_fb_tasks: of the dr
 uint64_t vka_mesh_ring_bytes(void) { return g_mr.buf ? mesh_fb_cap() : 0; }
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; int failed; } g_margs;
 static struct { const vka_mesh_fb *fb; uint32_t groups; VkBuffer ab; VkDeviceSize args; int ind; } g_fbd;   // the draw in progress (vka_draw); ind: drawn from the arguments at ab, args
-static VkDeviceSize g_mo_peak, g_mo_req_max, g_mo_full, g_mo_sub, g_mo_waits; static unsigned g_mo_subs;
+static VkDeviceSize g_mo_peak, g_mo_req_max, g_mo_full, g_mo_sub, g_mo_waits, g_mo_wait_ns; static unsigned g_mo_subs;
 uint64_t vka_slot_fence(unsigned slot);   // vka_exec.c: the fence of the slot's last submission (0: the one being recorded)
 enum { MESH_FB_NR = 12 };
 static const char *g_fb_rs[MESH_FB_NR]; static uint64_t g_fb_rn[MESH_FB_NR];   // Lichii: the mesh draws the emulation did not take, by why (static strings)
@@ -1638,8 +1638,20 @@ static void fb_not(const char *why) {
 // handed out on the GPU by the counter words of the slot's, in host memory: 0 the words handed out, 1 the workgroups that did not fit (not drawn), 2 the words asked for.
 // They are read when the slot's fence is done: arenas grow to what a submission asked for and a quarter, at most half the ring. 64 MiB at first: Lichii's own never grew
 // past that in Ocarina of Time on the Steam Deck
+// Lichii, EDEN_NX2_NVN_MESH_ARENA (default 1, live): arenas are sized from the most any of the last 64 to 128 arenas asked for, and a half, in 16 MiB steps, at least
+// 32 MiB and at most a quarter of the ring, so a frame's arena and its other ranges fit beside the previous frame's: a 128 MiB arena in the 256 MiB ring wrapped onto
+// the previous frame's every frame and waited for its fence (7 ms a frame in Ocarina of Time's grass). Past a quarter only when a submission asked for more than that,
+// then up to half the ring (the ring waits come back until the need falls). 0: grow only, as before
 static struct { VkDeviceSize off, size; int on; } g_ar;   // this submission's
 static VkDeviceSize g_ar_size, g_ar_slot[NSLOT];   // the next arena's size; the one each slot's submission took (0: none)
+static VkDeviceSize g_ar_hw[2]; static unsigned g_ar_hwn; static uint64_t g_ar_resized;   // the most asked in this and the last window of 64 arenas; sizes changed since the last line
+static VkDeviceSize ar_fit(VkDeviceSize hw) {
+    const VkDeviceSize ring = mesh_fb_cap(), step = (VkDeviceSize)16 << 20;
+    VkDeviceSize t = (hw + hw / 2 + step - 1) / step * step;
+    if (t < 2 * step) t = 2 * step;
+    if (t > ring / 4) t = hw > ring / 4 ? (t < ring / 2 ? t : ring / 2) : ring / 4;
+    return t;
+}
 static vka_span g_arc; static VkDeviceSize g_arc_stride;   // the counters, a block a slot
 static VkDeviceSize g_ar_peak; static uint64_t g_ar_drop, g_ar_taken;   // since the last 600-submission line: the most a submission asked for, workgroups not drawn, arenas taken
 static vka_span g_zargs;   // the arguments of a draw the CPU sizes: its output from word 0 of its range
@@ -1657,7 +1669,16 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
         const VkDeviceSize asked = (VkDeviceSize)c[2] * 4, most = mesh_fb_cap() / 2;
         if (asked > g_ar_peak) g_ar_peak = asked;
         g_ar_drop += c[1];
-        if (asked > g_ar_slot[slot % NSLOT] && g_ar_size < most) {
+        if (asked > g_ar_hw[0]) g_ar_hw[0] = asked;
+        if (++g_ar_hwn == 64) { g_ar_hw[1] = g_ar_hw[0]; g_ar_hw[0] = 0; g_ar_hwn = 0; }
+        if (VKA_ENV("EDEN_NX2_NVN_MESH_ARENA", 1)) {
+            const VkDeviceSize t = ar_fit(g_ar_hw[0] > g_ar_hw[1] ? g_ar_hw[0] : g_ar_hw[1]);
+            if (t != g_ar_size) {
+                if (asked > g_ar_slot[slot % NSLOT] || t > mesh_fb_cap() / 4 || g_ar_size > mesh_fb_cap() / 4)
+                    VLOG("mesh emulation: a submission asked for %.1f MiB of output, arenas %s to %llu MiB", asked / 1048576.0, t > g_ar_size ? "grow" : "shrink", (unsigned long long)(t >> 20));
+                g_ar_size = t; g_ar_resized++;
+            }
+        } else if (asked > g_ar_slot[slot % NSLOT] && g_ar_size < most) {
             VkDeviceSize b = 1; while (b < asked + asked / 4) b <<= 1;
             g_ar_size = b < most ? b : most;
             VLOG("mesh emulation: a submission asked for %.1f MiB of output, arenas grow to %llu MiB", asked / 1048576.0, (unsigned long long)(g_ar_size >> 20));
@@ -1668,9 +1689,9 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
         char rs[384]; size_t o = 0; rs[0] = 0;
         for (int i = 0; i < MESH_FB_NR && g_fb_rs[i] && o < sizeof rs - 48; i++) o += (size_t)snprintf(rs + o, sizeof rs - o, "%s%s %llu", i ? ", " : " (", g_fb_rs[i], (unsigned long long)g_fb_rn[i]);
         if (o && o < sizeof rs - 1) { rs[o++] = ')'; rs[o] = 0; }
-        VLOG("mesh emulation: %llu draws emulated (%llu with a task program), %llu %s%s; output ring %llu MiB (%s), peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring",
+        VLOG("mesh emulation: %llu draws emulated (%llu with a task program), %llu %s%s; output ring %llu MiB (%s), peak %.1f MiB a submission, largest request %.1f MiB, %llu requests that did not fit, %llu waits for the ring (%.1f ms)",
              (unsigned long long)g_fb_draws, (unsigned long long)g_fb_tasks, (unsigned long long)g_fb_native, V.mesh ? "native" : "not emulated (skipped)", rs, (unsigned long long)(mesh_fb_cap() >> 20),
-             g_mr.buf ? "made" : g_mr.failed ? "could not be made" : "not made yet", g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits);
+             g_mr.buf ? "made" : g_mr.failed ? "could not be made" : "not made yet", g_mo_peak / 1048576.0, g_mo_req_max / 1048576.0, (unsigned long long)g_mo_full, (unsigned long long)g_mo_waits, g_mo_wait_ns / 1e6);
         uint64_t vka_frame(void); static uint64_t f0, gn0, gc0, ge0;
         uint64_t gns = 0, gcn = 0, f = vka_frame(), ge = vka_pre_empty(); vka_pre_gpu(&gns, &gcn);
         const double fr = f > f0 && f0 ? (double)(f - f0) : 0;
@@ -1678,10 +1699,10 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
         if (fr > 0 && (g_fb_pre || g_fb_inl))
             VLOG("mesh emulation cost per frame: GPU %.2f ms in %.1f pre-passes (%.1f draws there; made %.1f where foreseen, %.1f at a draw not foreseen, %.1f of those ending its pass, %.1f left empty), "
                  "%.1f draws in line (%.1f passes ended for them, %.1f barriers between their steps), CPU %.2f ms recording; "
-                 "arena %llu MiB (%.1f taken a frame), a submission asked for up to %.1f MiB, %llu workgroups not drawn",
+                 "arena %llu MiB (%.1f taken a frame, sized %llu times), a submission asked for up to %.1f MiB, %llu workgroups not drawn",
                  (gns - gn0) / 1e6 / fr, (gcn - gc0) / fr, g_fb_pre / fr, g_pk_made / fr, g_pk_miss / fr, g_pk_miss_end / fr, (ge - ge0) / fr, g_fb_inl / fr, g_fb_splits / fr, g_fb_bars / fr, g_fb_ns / 1e6 / fr,
-                 (unsigned long long)(g_ar_size >> 20), g_ar_taken / fr, g_ar_peak / 1048576.0, (unsigned long long)g_ar_drop);
-        f0 = f; gn0 = gns; gc0 = gcn; ge0 = ge; g_fb_pre = g_fb_inl = g_fb_splits = g_fb_bars = g_fb_ns = 0; g_pk_made = g_pk_miss = g_pk_miss_end = 0; g_ar_peak = 0; g_ar_drop = g_ar_taken = 0;
+                 (unsigned long long)(g_ar_size >> 20), g_ar_taken / fr, (unsigned long long)g_ar_resized, g_ar_peak / 1048576.0, (unsigned long long)g_ar_drop);
+        f0 = f; gn0 = gns; gc0 = gcn; ge0 = ge; g_fb_pre = g_fb_inl = g_fb_splits = g_fb_bars = g_fb_ns = 0; g_pk_made = g_pk_miss = g_pk_miss_end = 0; g_ar_peak = 0; g_ar_drop = g_ar_taken = g_ar_resized = 0;
         g_mo_peak = 0;
     }
 }
@@ -1714,7 +1735,11 @@ static int mesh_fb_room(VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off, i
         int hit = 0; for (int k = 0; k < g_mseg[s].n; k++) hit |= at < g_mseg[s].hi[k] && g_mseg[s].lo[k] < at + n;
         if (!hit) continue;
         const uint64_t f = vka_slot_fence(s);
-        if (f && vka_done() < f) { g_mo_waits++; if (!vka_wait_done(f, 2000000000ull)) { g_mo_full++; return 0; } }
+        if (f && vka_done() < f) {
+            const uint64_t t0 = now_ns(); const int ok = vka_wait_done(f, 2000000000ull);
+            const uint64_t w = now_ns() - t0; g_mo_waits++; g_mo_wait_ns += w; VKA_SC_RADD(VS_MRW_N, 1); VKA_SC_RADD(VS_MRW_NS, w);   // (Lichii: the slow-frame line)
+            if (!ok) { g_mo_full++; return 0; }
+        }
         g_mseg[s].n = 0;
     }
     if (me->n && me->hi[me->n - 1] == at) me->hi[me->n - 1] = at + n;
@@ -1730,7 +1755,7 @@ static int mesh_arena(VkDescriptorBufferInfo *out, VkDescriptorBufferInfo *cnt) 
         memset(g_arc.ptr, 0, (size_t)(NSLOT * g_arc_stride));
     }
     if (!g_ar.on) {
-        if (!g_ar_size) g_ar_size = (VkDeviceSize)64 << 20 < mesh_fb_cap() / 2 ? (VkDeviceSize)64 << 20 : mesh_fb_cap() / 2;
+        if (!g_ar_size) { const VkDeviceSize m = mesh_fb_cap() / (VKA_ENV("EDEN_NX2_NVN_MESH_ARENA", 1) ? 4 : 2); g_ar_size = (VkDeviceSize)64 << 20 < m ? (VkDeviceSize)64 << 20 : m; }
         if (!mesh_fb_room(g_ar_size, V.sb_align ? V.sb_align : 16, &g_ar.off, 1)) return 0;
         g_ar.size = g_ar_size; g_ar.on = 1; g_ar_slot[g_slot] = g_ar_size; g_ar_taken++;
     }
