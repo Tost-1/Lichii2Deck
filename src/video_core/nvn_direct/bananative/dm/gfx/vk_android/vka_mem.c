@@ -1069,9 +1069,13 @@ static void alias_drop_buf(VkBuffer buf, VkDeviceSize lo, VkDeviceSize hi) {   /
     pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
 }
 static void pool_need(const void *addr, uint64_t len, const char *why, int may_queue);   // (Pools below)
+static pthread_mutex_t g_vrs = PTHREAD_MUTEX_INITIALIZER; static __thread int t_vrs;   // Lichii: (Virtual pools placed by what the GPU is given, below) t_vrs: this thread holds g_vrs
+static int va_map(uintptr_t lo, uintptr_t hi, const void *phys);
 void mtl_pool_alias(const void *va, uint64_t n, const void *phys) {
     uintptr_t lo = key((uintptr_t)va), hi = lo + n, pk = key((uintptr_t)phys);
     if (!vka_ok() || !n) return;
+    const int vr = va_map(lo, hi, phys);   // Lichii: 1 = left to the GPU's asks (EDEN_NX2_NVN_PIN_LAZY); 0 = a virtual pool's range placed now, as below, under g_vrs
+    if (vr > 0) return;
     if (phys) pool_need(phys, n, "a virtual pool's mapping", 0);   // (the physical pool placed first, here and now: the alias names its segment)
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
     alias_cut(lo, hi);
@@ -1085,6 +1089,7 @@ void mtl_pool_alias(const void *va, uint64_t n, const void *phys) {
         sg_insert(&a); v += q - p; p = q;
     }
     pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
+    if (!vr) { t_vrs = 0; pthread_mutex_unlock(&g_vrs); }
     static _Atomic uint64_t na, nf;
     if (phys && ok && atomic_fetch_add(&na, 1) == 0) VLOG("virtual pool pages %#lx+%#llx alias physical pool memory at %p for the GPU (later mappings not logged)", (unsigned long)lo, (unsigned long long)n, phys);
     if (!ok && atomic_fetch_add(&nf, 1) < 8) VRED("virtual pool pages %#lx+%#llx: the physical pool memory at %p is not all placed: the GPU does not see (all of) them", (unsigned long)lo, (unsigned long long)n, phys);
@@ -1251,7 +1256,9 @@ static __thread negent t_neg[NNEG];
 static int aq_push(uintptr_t a, uintptr_t e, uintptr_t wlo, uintptr_t whi, const char *why);   // (Placing off the game's threads, below)
 static _Atomic uint64_t g_gpl_n, g_gpl_ns;   // Lichii: asks on the game's threads that placed or waited for a placement, and their time (the 10 s line)
 static int need_sync(uintptr_t a, uintptr_t e, const char *why, negent *ng, uint64_t gen);
+static void va_need(uintptr_t addr, uint64_t len, const char *why, int may_queue);   // (Virtual pools placed by what the GPU is given, below)
 static void pool_need(const void *addr, uint64_t len, const char *why, int may_queue) {
+    va_need((uintptr_t)addr, len, why, may_queue);   // Lichii: an ask in a virtual pool places its pages pending there
     if (!atomic_load_explicit(&g_nlazy, memory_order_relaxed)) return;
     uintptr_t a = (uintptr_t)addr, e = a + (len ? len : 1);
     if (e < a) e = UINTPTR_MAX;
@@ -1346,7 +1353,8 @@ static int need_sync(uintptr_t a, uintptr_t e, const char *why, negent *ng, uint
 //   it handed over the command that uses it, so the ask is in the queue by then
 // - vka_mem_chunks waits for every ask queued before the submission being recorded (its ticket: vka_mem_place_ticket at the push, vka_mem_place_upto at the replay).
 //   gmem_map builds its kept table again when the ask now due (vka_mem_place_due) is newer than the last one the table holds
-// Kept on the calling thread: the replay thread's own asks, a virtual pool's mapping (mtl_pool_alias reads the segments at once), the placer's and the ahead thread's, and
+// Kept on the calling thread: the replay thread's own asks, a virtual pool's mapping placed whole (mtl_pool_alias reads the segments at once; its pages left pending by
+// EDEN_NX2_NVN_PIN_LAZY are queued as asks are, see below), the placer's and the ahead thread's, and
 // every ask with placed maps (the Android swap). A pool finalized while queued is not in the table when the placer gets to it; one being placed holds mtl_pool_del until
 // it is (as for any placement on another thread). Waits are counted (the slow-frame line's `pool placement`, the 10 s line). The teardown stops the placer and joins it
 // (aq_stop: the placement it is in ends, the asks left are dropped) before the table goes
@@ -1438,6 +1446,183 @@ static void aq_stop(void) {   // (the teardown: the placer ends the placement it
     pthread_cond_broadcast(&g_aq_done);
     pthread_mutex_unlock(&g_amu);
 }
+// ---------- Virtual pools placed by what the GPU is given (Lichii) ----------
+// A virtual pool's mapping placed the physical memory it names at once, whole (mtl_pool_alias): Ocarina of Time maps a 610 MiB physical pool into a virtual pool at its
+// start, and on the Steam Deck the udmabufs pinned all of it, most of it pages the guest never touched (the pin allocates them, and pinned pages cannot be swapped). The GPU
+// reaches a virtual pool only by an address the game was given in it (a buffer, its address, a texture's address, the pool's address: mtl_pool_need), as any pool.
+// EDEN_NX2_NVN_PIN_LAZY=1 (default, live: mappings made from then on): a mapping aliases the physical memory placed already and leaves the rest pending. An ask in a
+// virtual pool marks the granules it touches (part_gran, from the pool's start) asked, and pending pages in asked granules are placed and aliased: after the ask (on the
+// game's threads queued for the placer, as pools are, so lookups and the raw global memory table wait for it), or at a later mapping into an asked granule (the pool's
+// address asks the whole pool: its mappings are placed as before). The virtual pools' ranges come from hle_nvn.c (mtl_pool_vrange); a mapping outside them is placed
+// at once. Lock order: g_vrs (one mapping or pending placement at a time), then g_pmu, g_pl, g_rw; g_vmu (the lists) is taken last
+typedef struct { uintptr_t lo, hi; uint64_t *asked; } vres;   // a virtual pool's own range (keyed); asked: one bit a granule the GPU was given an address in
+typedef struct { uintptr_t lo, hi; const uint8_t *ph; } vpend;   // [lo, hi) of a virtual pool is the memory at ph (as the front end passes it), not aliased yet
+static vres *g_vr; static int g_nvr, g_vrcap; static vpend *g_vp; static int g_nvp, g_vpcap;   // (under g_vmu)
+static _Atomic uintptr_t g_vr_lo = UINTPTR_MAX, g_vr_hi;   // the ranges' bounds: asks elsewhere skip the lists
+static _Atomic uint64_t g_vp_put, g_vp_placed;   // bytes left pending at mappings, and placed since (the 10 s line)
+static pthread_mutex_t g_vmu = PTHREAD_MUTEX_INITIALIZER;
+static int pin_lazy(void) {
+    if (!V.host_import || !lazy_on() || !VKA_ENV("EDEN_NX2_NVN_PIN_LAZY", 1)) return 0;
+    static _Atomic int once; if (!atomic_exchange(&once, 1)) VLOG("virtual pool mappings: the physical memory they name is placed when the GPU is first given an address in it (EDEN_NX2_NVN_PIN_LAZY=0: at the mapping)");
+    return 1;
+}
+static int vr_of(uintptr_t a) { for (int i = 0; i < g_nvr; i++) if (a >= g_vr[i].lo && a < g_vr[i].hi) return i; return -1; }   // caller holds g_vmu
+static int vr_asked(const vres *v, uintptr_t a) { const uint64_t k = (a - v->lo) / part_gran(); return v->asked[k >> 6] >> (k & 63) & 1; }
+static uintptr_t vr_next(const vres *v, uintptr_t a) { const uint64_t g = part_gran(); return v->lo + ((a - v->lo) / g + 1) * g; }   // the next granule's start
+static void vp_add(uintptr_t lo, uintptr_t hi, const uint8_t *ph) {   // caller holds g_vmu
+    if (g_nvp == g_vpcap) {
+        const int nc = g_vpcap ? 2 * g_vpcap : 16; vpend *n = realloc(g_vp, (size_t)nc * sizeof *n);
+        if (!n) { VRED_ONCE("virtual pool pages %#lx+%#lx: no memory to keep them pending: the GPU does not see them", (unsigned long)lo, (unsigned long)(hi - lo)); return; }
+        g_vp = n; g_vpcap = nc;
+    }
+    g_vp[g_nvp++] = (vpend){lo, hi, ph};
+}
+static void vp_cut(uintptr_t lo, uintptr_t hi) {   // pending pages over [lo, hi) dropped (caller holds g_vmu)
+    for (int i = 0; i < g_nvp; i++) {
+        const vpend p = g_vp[i];
+        if (p.hi <= lo || p.lo >= hi) continue;
+        g_vp[i--] = g_vp[--g_nvp];
+        if (p.lo < lo) vp_add(p.lo, lo, p.ph);
+        if (p.hi > hi) vp_add(hi, p.hi, p.ph + (hi - p.lo));
+    }
+}
+// The first pending piece in [a, e) that lies in asked granules, into [*lo, *hi) and *ph; 0 = none (caller holds g_vmu)
+static int vp_next(uintptr_t a, uintptr_t e, uintptr_t *lo, uintptr_t *hi, const uint8_t **ph) {
+    for (int i = 0; i < g_nvp; i++) {
+        const vpend *p = &g_vp[i]; const int r = vr_of(p->lo);
+        uintptr_t s = p->lo > a ? p->lo : a; const uintptr_t t = p->hi < e ? p->hi : e;
+        if (r < 0 || s >= t) continue;
+        const vres *v = &g_vr[r];
+        while (s < t && !vr_asked(v, s)) s = vr_next(v, s);
+        if (s >= t) continue;
+        uintptr_t u = s; while (u < t && vr_asked(v, u)) u = vr_next(v, u);
+        *lo = s; *hi = u < t ? u : t; *ph = p->ph + (s - p->lo);
+        return 1;
+    }
+    return 0;
+}
+// Aliases over [lo, hi) of the physical segments from pk (keyed) on, one a segment as mtl_pool_alias makes them; one that continues an alias before or after it within the
+// same segment is merged with it (lookups across granules placed at different times answer in one piece). 0 = a part is not placed (no alias from there). Caller holds
+// g_pl and g_rw for writing, and no alias lies over [lo, hi)
+static int alias_same(const seg_t *a, const seg_t *b, const seg_t *s) {   // b continues a, both within the physical segment s
+    return !a->mem && !b->mem && a->hi == b->lo && a->buf == s->buf && b->buf == s->buf && a->boff + (a->hi - a->lo) == b->boff && a->boff >= s->boff && b->boff + (b->hi - b->lo) <= s->boff + (s->hi - s->lo);
+}
+static int alias_put(uintptr_t lo, uintptr_t hi, uintptr_t pk) {
+    for (uintptr_t p = pk, e = pk + (hi - lo), v = lo; p < e;) {
+        const int k = sg_find(p);
+        if (k < 0 || !g_sg[k].mem || p >= g_sg[k].hi) return 0;
+        const seg_t s = g_sg[k]; const uintptr_t q = s.hi < e ? s.hi : e; const VkDeviceSize o = p - s.lo;
+        const seg_t a = {v, v + (q - p), VK_NULL_HANDLE, s.buf, s.bda ? s.bda + o : 0, 0, s.boff + o, NULL};
+        int i = sg_find(v);
+        if (i >= 0 && alias_same(&g_sg[i], &a, &s)) { g_sg[i].hi = a.hi; atomic_fetch_add(&g_sg_gen, 1); }
+        else { sg_insert(&a); i = sg_find(v); }
+        if (i + 1 < g_nsg && alias_same(&g_sg[i], &g_sg[i + 1], &s)) {
+            g_sg[i].hi = g_sg[i + 1].hi; memmove(&g_sg[i + 1], &g_sg[i + 2], (size_t)(g_nsg - i - 2) * sizeof *g_sg); g_nsg--; atomic_fetch_add(&g_sg_gen, 1);
+        }
+        v += q - p; p = q;
+    }
+    return 1;
+}
+// Pending pages in asked granules of [a, e): their physical memory placed, then aliased (caller holds g_vrs)
+static void va_resolve(uintptr_t a, uintptr_t e, const char *why) {
+    for (;;) {
+        uintptr_t lo, hi; const uint8_t *ph;
+        pthread_mutex_lock(&g_vmu); const int f = vp_next(a, e, &lo, &hi, &ph); pthread_mutex_unlock(&g_vmu);
+        if (!f) return;
+        const uint64_t t0 = mono_ns();
+        pool_need(ph, hi - lo, k_why[7], 0);
+        pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
+        const int ok = alias_put(lo, hi, key((uintptr_t)ph));
+        pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
+        pthread_mutex_lock(&g_vmu); vp_cut(lo, hi); pthread_mutex_unlock(&g_vmu);
+        atomic_fetch_add(&g_vp_placed, hi - lo);
+        static _Atomic int nl, nf;
+        if (!ok && atomic_fetch_add(&nf, 1) < 8) VRED("virtual pool pages %#lx+%#lx: the physical pool memory at %p is not all placed (or its pool went): the GPU does not see (all of) them", (unsigned long)lo, (unsigned long)(hi - lo), (const void *)ph);
+        else if (ok && atomic_fetch_add(&nl, 1) < 8) VLOG("virtual pool pages %#lx+%#lx placed when the GPU was given an address in their granules (%s; %.1f ms)", (unsigned long)lo, (unsigned long)(hi - lo), why, (mono_ns() - t0) / 1e6);
+    }
+}
+// pool_need's first step: an ask in a virtual pool's range marks its granules asked (not on the placer: it runs asks marked already, and mappings' placements), and
+// places the pending pages there (queued on the game's threads, as pool_need does)
+static void va_need(uintptr_t addr, uint64_t len, const char *why, int may_queue) {
+    const uintptr_t k = key(addr), ke = k + (len ? len : 1);
+    if (k >= atomic_load_explicit(&g_vr_hi, memory_order_relaxed) || ke <= atomic_load_explicit(&g_vr_lo, memory_order_relaxed) || ke < k || t_vrs) return;
+    uintptr_t ga = 0, ge = 0, lo, hi; const uint8_t *ph; int any = 0;
+    pthread_mutex_lock(&g_vmu);
+    for (int i = 0; i < g_nvr; i++) {
+        const vres *v = &g_vr[i];
+        if (ke <= v->lo || k >= v->hi) continue;
+        const uintptr_t s = k > v->lo ? k : v->lo, t = ke < v->hi ? ke : v->hi; const uint64_t g = part_gran(), k0 = (s - v->lo) / g, k1 = (t - 1 - v->lo) / g;
+        if (!t_bg) for (uint64_t j = k0; j <= k1; j++) v->asked[j >> 6] |= 1ull << (j & 63);
+        ga = v->lo + k0 * g; ge = v->lo + (k1 + 1) * g; if (ge > v->hi) ge = v->hi;
+        any = vp_next(ga, ge, &lo, &hi, &ph);
+        break;   // (the ranges are disjoint)
+    }
+    pthread_mutex_unlock(&g_vmu);
+    if (!any) return;
+    if (may_queue && !vka_on_replay && !t_bg && VKA_ENV("EDEN_NX2_NVN_PLACE_ASYNC", 1) && aq_push(ga, ge, ga, ge, why)) return;
+    pthread_mutex_lock(&g_vrs); t_vrs = 1; va_resolve(ga, ge, why); t_vrs = 0; pthread_mutex_unlock(&g_vrs);
+}
+// mtl_pool_alias's first step: -1 = not in a virtual pool's range (as before); 0 = in one, its pending pages over [lo, hi) dropped and g_vrs held (the caller aliases
+// now, as before, and lets go of it); 1 = done: the physical memory placed already aliased, the rest pending, and placed now where the granules were asked
+static int va_map(uintptr_t lo, uintptr_t hi, const void *phys) {
+    if (lo >= atomic_load_explicit(&g_vr_hi, memory_order_relaxed) || hi <= atomic_load_explicit(&g_vr_lo, memory_order_relaxed)) return -1;
+    pthread_mutex_lock(&g_vrs); t_vrs = 1;
+    pthread_mutex_lock(&g_vmu); const int r = vr_of(lo), in = r >= 0 && hi <= g_vr[r].hi; if (in) vp_cut(lo, hi); pthread_mutex_unlock(&g_vmu);
+    if (!in) { t_vrs = 0; pthread_mutex_unlock(&g_vrs); return -1; }
+    if (!phys || !pin_lazy()) return 0;
+    const uintptr_t pk = key((uintptr_t)phys); uint64_t now = 0, left = 0;
+    pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
+    alias_cut(lo, hi);
+    for (uintptr_t v = lo; v < hi;) {
+        const uintptr_t p = pk + (v - lo); const int k = sg_find(p);
+        if (k >= 0 && g_sg[k].mem && p < g_sg[k].hi) {   // placed already: aliased now
+            uintptr_t q = lo + (g_sg[k].hi - pk); if (q > hi) q = hi;
+            alias_put(v, q, p);   // (the segment holds all of it)
+            now += q - v; v = q; continue;
+        }
+        uintptr_t q = hi; if (k + 1 < g_nsg && g_sg[k + 1].lo - pk < hi - lo) q = lo + (g_sg[k + 1].lo - pk);   // up to the next segment
+        pthread_mutex_lock(&g_vmu); vp_add(v, q, (const uint8_t *)phys + (v - lo)); pthread_mutex_unlock(&g_vmu);
+        left += q - v; v = q;
+    }
+    pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
+    atomic_fetch_add(&g_vp_put, left);
+    static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 4) VLOG("virtual pool pages %#lx+%#lx mapped to physical pool memory at %p: %.0f MiB of it placed already and aliased, %.0f MiB left until the GPU is given an address in them",
+                                                               (unsigned long)lo, (unsigned long)(hi - lo), phys, now / 1048576.0, left / 1048576.0);
+    pthread_mutex_lock(&g_vmu); uintptr_t a, b; const uint8_t *ph; const int ask = left && vp_next(lo, hi, &a, &b, &ph); pthread_mutex_unlock(&g_vmu);
+    if (ask && !(!vka_on_replay && !t_bg && VKA_ENV("EDEN_NX2_NVN_PLACE_ASYNC", 1) && aq_push(lo, hi, lo, hi, k_why[7]))) va_resolve(lo, hi, k_why[7]);
+    t_vrs = 0; pthread_mutex_unlock(&g_vrs);
+    return 1;
+}
+// hle_nvn.c: a virtual pool's own range is reserved (on) or goes (off, after its mappings were taken down)
+void mtl_pool_vrange(const void *base, uint64_t len, int on) {
+    if (!len || (on && !vka_init())) return;
+    const uintptr_t lo = key((uintptr_t)base), hi = lo + len;
+    pthread_mutex_lock(&g_vrs);   // (no placement of its pending pages runs while it goes)
+    pthread_mutex_lock(&g_vmu);
+    if (on) {
+        uint64_t *m = calloc((size_t)(len / part_gran() / 64 + 1), 8);
+        if (m && g_nvr == g_vrcap) { const int nc = g_vrcap ? 2 * g_vrcap : 16; vres *n = realloc(g_vr, (size_t)nc * sizeof *n); if (n) { g_vr = n; g_vrcap = nc; } }
+        if (m && g_nvr < g_vrcap) g_vr[g_nvr++] = (vres){lo, hi, m};
+        else free(m);   // (not tracked: its mappings are placed at once)
+    } else {
+        vp_cut(lo, hi);
+        for (int i = 0; i < g_nvr; i++) if (g_vr[i].lo == lo) { free(g_vr[i].asked); g_vr[i--] = g_vr[--g_nvr]; }
+    }
+    uintptr_t a = UINTPTR_MAX, b = 0; for (int i = 0; i < g_nvr; i++) { if (g_vr[i].lo < a) a = g_vr[i].lo; if (g_vr[i].hi > b) b = g_vr[i].hi; }
+    atomic_store(&g_vr_lo, a); atomic_store(&g_vr_hi, b);
+    pthread_mutex_unlock(&g_vmu);
+    pthread_mutex_unlock(&g_vrs);
+}
+// A physical pool goes: its pages pending in virtual pools with it (as the aliases of its segments go with them)
+static void va_drop_phys(uintptr_t mem, uint64_t size) {
+    pthread_mutex_lock(&g_vmu);
+    for (int i = 0; i < g_nvp; i++) {
+        const vpend p = g_vp[i]; const uintptr_t s = (uintptr_t)p.ph, t = s + (p.hi - p.lo);
+        if (t <= mem || s >= mem + size) continue;
+        vp_cut(p.lo + (s < mem ? mem - s : 0), p.hi - (t > mem + size ? t - (mem + size) : 0)); i = -1;
+    }
+    pthread_mutex_unlock(&g_vmu);
+}
 static void lazy_release_note(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_lock(&g_pmu);   // pools not placed yet (DM_VK_PLACE_LAZY) over the range: their storage leaves the guest too
     for (int i = 0; i < g_npool; i++) if (g_pool[i].lazy && g_pool[i].mem < hi && lo < g_pool[i].mem + g_pool[i].size) {
@@ -1455,6 +1640,7 @@ void mtl_pool_del(const void *mem) {
         break;
     }
     pthread_mutex_unlock(&g_pmu);
+    if (e.size) va_drop_phys(e.mem, e.size);   // Lichii
     free(e.gmap);
     if (!e.segs.n) { free(e.segs.lo); return; }
     segvec v = {0}; uint64_t t0 = mono_ns();
@@ -1476,6 +1662,11 @@ void vka_mem_place_stats(char *o, size_t n) {
     if (k < n && atomic_load(&g_ub_bytes)) k += (size_t)snprintf(o + k, n - k, " pinned by udmabufs %.0f MiB, of it never touched by the guest before %.0f MiB (the pin allocated it);",
                                                                   atomic_load(&g_ub_bytes) / 1048576.0, atomic_load(&g_ub_new) / 1048576.0);
 #endif
+    if (k < n && atomic_load(&g_vp_put)) {   // Lichii: virtual pool pages left until the GPU is given an address in them (EDEN_NX2_NVN_PIN_LAZY)
+        uint64_t now = 0; pthread_mutex_lock(&g_vmu); for (int i = 0; i < g_nvp; i++) now += g_vp[i].hi - g_vp[i].lo; pthread_mutex_unlock(&g_vmu);
+        k += (size_t)snprintf(o + k, n - k, " virtual pool pages not placed at their mapping %.0f MiB, of them placed since %.0f MiB, not placed now %.0f MiB;",
+                              atomic_load(&g_vp_put) / 1048576.0, atomic_load(&g_vp_placed) / 1048576.0, now / 1048576.0);
+    }
     if (k < n) k += (size_t)snprintf(o + k, n - k, " held back from placing ahead %llu (%.0f MiB), of them placed later %llu (%.0f MiB); by parts (from %llu MiB, %llu MiB granules) %d pools, %.0f of %.0f MiB placed; %d whole pools not placed (%.0f MiB)",
                         (unsigned long long)atomic_load(&g_held_n), atomic_load(&g_held_b) / 1048576.0, (unsigned long long)atomic_load(&g_held_later_n), atomic_load(&g_held_later_b) / 1048576.0,
                         (unsigned long long)(part_min() >> 20), (unsigned long long)(part_gran() >> 20), np, pb / 1048576.0, ps / 1048576.0, nl, lb / 1048576.0);
@@ -1525,6 +1716,11 @@ void vka_mem_destroy(void) {
     free(g_pool); g_pool = NULL; g_npool = 0;
     pthread_mutex_unlock(&g_pmu);
     free(g_pend);
+    pthread_mutex_lock(&g_vmu);
+    for (int i = 0; i < g_nvr; i++) free(g_vr[i].asked);
+    free(g_vr); g_vr = NULL; g_nvr = g_vrcap = 0; free(g_vp); g_vp = NULL; g_nvp = g_vpcap = 0;
+    atomic_store(&g_vr_lo, UINTPTR_MAX); atomic_store(&g_vr_hi, 0);
+    pthread_mutex_unlock(&g_vmu);
 #if !defined(_WIN32)
     free(g_ul);
     if (V.udmabuf) close(V.udmabuf_fd);
