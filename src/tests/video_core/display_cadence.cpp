@@ -24,13 +24,14 @@ Clock::time_point At(double ms) {
 /// `queued` ms reaches, after the one before it.
 struct Display {
     double last{};
+    double period = PeriodMs;
     double Show(double queued) {
-        double vblank = std::ceil((queued + LatchMs) / PeriodMs) * PeriodMs;
+        double vblank = std::ceil((queued + LatchMs) / period) * period;
         if (vblank <= last + 1e-6) {
-            vblank = last + PeriodMs;
+            vblank = last + period;
         }
         last = vblank;
-        return vblank + PeriodMs;
+        return vblank + period;
     }
 };
 } // namespace
@@ -142,6 +143,70 @@ TEST_CASE("Direct NVN keeps the display's period when present waits end half a v
     };
     REQUIRE(std::abs(learn(0.0) - PeriodMs / 2) < 0.05);
     REQUIRE(std::abs(learn(125.0) - PeriodMs) < 0.05);
+}
+
+namespace {
+/// 30 fps unevenly on a display of `hz` (with `before_hz` first, when given), with the default
+/// rate limit: the period learned, in ns.
+double LearnOn(double hz, double before_hz = 0.0) {
+    Estimator estimator;
+    estimator.LimitRate(125.0);
+    Display display;
+    const double gaps[] = {33.3, 25.0, 41.0, 33.3, 30.0, 36.0, 24.0, 42.0};
+    double queued = 1000.0;
+    for (const double rate : {before_hz, hz}) {
+        if (rate <= 0) {
+            continue;
+        }
+        display.period = 1000.0 / rate;
+        for (int i = 0; i < 500; ++i) {
+            queued += gaps[i % 8];
+            (void)estimator.Note(At(queued), At(display.Show(queued)));
+        }
+    }
+    return estimator.PeriodNs();
+}
+} // namespace
+
+TEST_CASE("Direct NVN takes a learned rate near a common panel rate as that rate",
+          "[video_core][display_cadence]") {
+    REQUIRE(std::abs(LearnOn(90.6) - 1e9 / 90.0) < 1.0);
+    REQUIRE(std::abs(LearnOn(59.5) - 1e9 / 60.0) < 1.0);
+    // (no common rate: as learned)
+    REQUIRE(std::abs(LearnOn(85.0) - 1e9 / 85.0) < 0.05e6);
+}
+
+TEST_CASE("Direct NVN learns the display's period again when its rate changes",
+          "[video_core][display_cadence]") {
+    // At 60 Hz, 90 Hz intervals of 2 and 4 vblanks leave 180 Hz past whole periods, over the limit:
+    // only a common rate that fits them replaces the period.
+    REQUIRE(std::abs(LearnOn(60.0) - 1e9 / 60.0) < 1.0);
+    REQUIRE(std::abs(LearnOn(90.0, 60.0) - 1e9 / 90.0) < 1.0);
+    REQUIRE(std::abs(LearnOn(60.0, 90.0) - 1e9 / 60.0) < 1.0);
+}
+
+TEST_CASE("Direct NVN does not take a rate that fits few of the intervals",
+          "[video_core][display_cadence]") {
+    // On a 90 Hz display, every 13th frame a present wait ends 0.75 vblank after the frame before
+    // (8.3 ms, 120 Hz) and the next frame is back on the grid. 120 Hz fits only the intervals of 3
+    // vblanks and leaves nothing over the 2 and 4 vblank ones: once taken it stayed.
+    Estimator estimator;
+    estimator.LimitRate(125.0);
+    Display display;
+    const double gaps[] = {33.3, 25.0, 41.0, 33.3, 30.0, 36.0, 24.0, 42.0};
+    double queued = 1000.0;
+    for (int i = 0; i < 2000; ++i) {
+        queued += gaps[i % 8];
+        const double shown = display.Show(queued);
+        (void)estimator.Note(At(queued), At(shown));
+        if (i % 13 == 12) {
+            (void)estimator.Note(At(queued), At(shown + 0.75 * PeriodMs));
+        }
+        if (i >= 100) {
+            REQUIRE(std::abs(estimator.PeriodNs() - 1e9 / 90.0) < 1.0);
+        }
+    }
+    REQUIRE(estimator.Take().refused > 0);
 }
 
 namespace {

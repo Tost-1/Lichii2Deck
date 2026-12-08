@@ -32,7 +32,7 @@ struct Window {
     double latch_ms{};        ///< a frame queued less than this before a vblank (modulo the period) misses it
     double error_ms{};        ///< mean distance of the frames from the middle of their window
     double correction_ms{};   ///< the phase corrections handed out, in all
-    std::uint64_t refused{};  ///< shorter periods not taken (over the rate limit, never seen whole)
+    std::uint64_t refused{};  ///< periods not taken (over the rate limit and never seen whole, or not fitting the intervals)
 };
 
 /// The estimator behind Note: pure, so it can be tested with made-up times.
@@ -43,6 +43,12 @@ struct Window {
 /// first vblank it could make lies in one window of a period: a frame queued later than the latch
 /// (x below the latch phase) shows a period later (k one higher). The frames' (x, k) pairs give
 /// the latch phase; the middle of the window is half a period from it.
+///
+/// A learned rate within 1.5 % of a common panel rate is taken as that rate. A learned period
+/// must fit (be a whole divisor of) most of the recent intervals and at least as many as the
+/// period it replaces, and a common rate that fits clearly more of them than the period replaces
+/// it: on a 90 Hz display, intervals of 0.75 vblank where present waits ended off the grid made
+/// the estimator learn 120 Hz, which fits only the 3-vblank intervals, and keep it.
 class Estimator {
 public:
     /// The display's refresh rate set by hand (EDEN_NX2_NVN_DISPLAY_HZ), or 0 to learn it.
@@ -50,6 +56,7 @@ public:
         forced = hz > 0 ? 1e9 / hz : 0.0;
         if (forced > 0) {
             period = forced;
+            learned = forced;
         }
     }
 
@@ -160,6 +167,8 @@ private:
     static constexpr double GridStep = 0.25;
     static constexpr double MinPeriod = 4e6;  // 250 Hz
     static constexpr double MaxPeriod = 50e6; // 20 Hz
+    static constexpr double FitShare = 0.12;  // an interval within this share of a period of a multiple fits it
+    static constexpr std::array<double, 10> CommonRates{40, 45, 48, 50, 60, 72, 75, 90, 120, 144};
 
     static double Ns(Clock::duration d) {
         return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
@@ -194,18 +203,24 @@ private:
     void LearnPeriod(double d) {
         recent[recent_pos++ % recent.size()] = d;
         recent_n = std::min(recent_n + 1, recent.size());
-        if (forced > 0 || d < MinPeriod * 0.8) {
+        if (forced > 0) {
+            return;
+        }
+        if (recent_n >= 32 && recent_pos % 16 == 0) {
+            Refit();
+        }
+        if (d < MinPeriod * 0.8) {
             return;
         }
         if (period <= 0) {
             if (d <= MaxPeriod && Plausible(d)) {
-                period = d;
+                Learn(d);
             }
             return;
         }
         const double n = std::round(d / period);
-        if (n >= 1 && std::abs(d - n * period) < 0.12 * period) {
-            period += (d / n - period) / 32;
+        if (n >= 1 && std::abs(d - n * period) < FitShare * period) {
+            Learn(learned + (d / n - learned) / 32);
             return;
         }
         // Not a multiple: the interval itself if shorter, else what it leaves past whole periods
@@ -216,8 +231,8 @@ private:
         if (std::abs(r - candidate) < 0.1 * r) {
             candidate += (r - candidate) / 4;
             if (++candidate_hits >= 4) {
-                if (Plausible(candidate)) {
-                    period = candidate;
+                if (FitsMost(candidate) && Plausible(candidate)) {
+                    Learn(candidate);
                 }
                 candidate_hits = 0;
             }
@@ -227,9 +242,74 @@ private:
         }
     }
 
+    /// The learned period, and the one used: a common panel rate when within 1.5 % of one.
+    void Learn(double p) {
+        learned = p;
+        period = p;
+        for (const double hz : CommonRates) {
+            if (std::abs(1e9 / p - hz) <= 0.015 * hz) {
+                period = 1e9 / hz;
+                break;
+            }
+        }
+    }
+
+    /// How many of the recent intervals are whole multiples of `p`.
+    std::size_t Fits(double p) const {
+        std::size_t fits = 0;
+        for (std::size_t i = 0; i < recent_n; ++i) {
+            const double n = std::round(recent[i] / p);
+            fits += n >= 1 && std::abs(recent[i] - n * p) < FitShare * p;
+        }
+        return fits;
+    }
+
+    /// A period may replace the one learned: once 16 intervals were seen, only when it fits most of
+    /// them and more than the period (by a sixteenth of them).
+    bool FitsMost(double p) {
+        if (recent_n < 16) {
+            return true;
+        }
+        const std::size_t fits = Fits(p);
+        if (fits * 2 > recent_n && (period <= 0 || fits >= Fits(period) + recent_n / 16)) {
+            return true;
+        }
+        ++window.refused;
+        return false;
+    }
+
+    /// Every 16 intervals: the common panel rate that fits the most recent intervals (of those
+    /// within a sixteenth of the most, the lowest rate) replaces the period when it fits clearly
+    /// more of them (an eighth). A wrong period no other interval leaves a remainder for, or a
+    /// display that changed its rate, is learnt again this way.
+    void Refit() {
+        std::array<std::size_t, CommonRates.size()> fits{};
+        std::size_t most = 0;
+        for (std::size_t i = 0; i < CommonRates.size(); ++i) {
+            const double p = 1e9 / CommonRates[i];
+            if (p >= MinPeriod && p <= MaxPeriod && SeenWhole(p)) {
+                fits[i] = Fits(p);
+                most = std::max(most, fits[i]);
+            }
+        }
+        if (most * 2 <= recent_n) {
+            return;
+        }
+        std::size_t best = 0;
+        while (fits[best] + recent_n / 16 < most) {
+            ++best;
+        }
+        const double p = 1e9 / CommonRates[best];
+        if (period > 0 && (std::abs(p - period) < 1e-3 * p || most < Fits(period) + recent_n / 8)) {
+            return;
+        }
+        Learn(p);
+        candidate_hits = 0;
+    }
+
     /// A period shorter than the limit's: only when at least an eighth of the recent intervals
     /// were about one such period long.
-    bool Plausible(double p) {
+    bool SeenWhole(double p) const {
         if (min_learned <= 0 || p >= min_learned) {
             return true;
         }
@@ -237,7 +317,11 @@ private:
         for (std::size_t i = 0; i < recent_n; ++i) {
             whole += recent[i] < 1.5 * p;
         }
-        if (recent_n >= 16 && whole * 8 >= recent_n) {
+        return recent_n >= 16 && whole * 8 >= recent_n;
+    }
+
+    bool Plausible(double p) {
+        if (SeenWhole(p)) {
             return true;
         }
         ++window.refused;
@@ -259,6 +343,7 @@ private:
     std::size_t recent_n{};
     std::size_t recent_pos{};
     double period{};
+    double learned{}; ///< the period as learned, before it is taken as a common rate
     double candidate{};
     int candidate_hits{};
     std::optional<double> base;
