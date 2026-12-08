@@ -1750,12 +1750,14 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     if (!n) return 0;
     o[0] = 0; if (!any) return 0;
     int k = 0;
-    if (d[VS_IMG_N] || d[VS_MEM_N] || d[VS_DED_N] || d[VS_SPW_N] || d[VS_MEMW_N] || d[VS_SPM_N] || d[VS_SCR_N] || d[VS_UP_N] || d[VS_READ_NS] || d[VS_SCAN_NS] || d[VS_DEFER_N] || d[VS_WAIT_N])
+    if (d[VS_IMG_N] || d[VS_MEM_N] || d[VS_DED_N] || d[VS_SPW_N] || d[VS_MEMW_N] || d[VS_SPM_N] || d[VS_SCR_N] || d[VS_UP_N] || d[VS_READ_NS] || d[VS_SCAN_NS] || d[VS_DEFER_N] || d[VS_WAIT_N]
+        || d[VS_SPH_N] || d[VS_KEEP_N] || d[VS_BFREE_N] || d[VS_PLM_N])
         k = snprintf(o, n, "textures: %llu images made in %.1f ms (vkCreateImage %.1f ms, memory %.1f ms; image blocks allocated in line %llu times in %.1f ms, dedicated %llu in %.1f ms, waited for a spare block %llu times in %.1f ms, "
-                           "%llu textures held back for one; spare blocks made meanwhile %llu in %.1f ms; staging %llu times in %.1f ms), %llu uploads in %.1f ms (%.1f MiB; reading / converting "
+                           "%llu textures held back for one; spare blocks made meanwhile %llu in %.1f ms; blocks from spares %llu, emptied blocks kept %llu, freed %llu, pool refills meanwhile %llu in %.1f ms; staging %llu times in %.1f ms), %llu uploads in %.1f ms (%.1f MiB; reading / converting "
                            "storage %.1f ms), storage checks %.1f ms (write protection %.1f ms, ASTC opacity %.1f ms), %llu waiting for the budget (%d pool IDs held now); upload waits %llu in %.1f ms",
                      (unsigned long long)d[VS_IMG_N], d[VS_IMG_NS] / 1e6, d[VS_ICR_NS] / 1e6, d[VS_IMB_NS] / 1e6, (unsigned long long)d[VS_MEM_N], d[VS_MEM_NS] / 1e6, (unsigned long long)d[VS_DED_N], d[VS_DED_NS] / 1e6,
-                     (unsigned long long)d[VS_SPW_N], d[VS_SPW_NS] / 1e6, (unsigned long long)d[VS_MEMW_N], (unsigned long long)d[VS_SPM_N], d[VS_SPM_NS] / 1e6, (unsigned long long)d[VS_SCR_N], d[VS_SCR_NS] / 1e6,
+                     (unsigned long long)d[VS_SPW_N], d[VS_SPW_NS] / 1e6, (unsigned long long)d[VS_MEMW_N], (unsigned long long)d[VS_SPM_N], d[VS_SPM_NS] / 1e6, (unsigned long long)d[VS_SPH_N], (unsigned long long)d[VS_KEEP_N], (unsigned long long)d[VS_BFREE_N], (unsigned long long)d[VS_PLM_N], d[VS_PLM_NS] / 1e6,
+                     (unsigned long long)d[VS_SCR_N], d[VS_SCR_NS] / 1e6,
                      (unsigned long long)d[VS_UP_N], d[VS_UP_NS] / 1e6, d[VS_UP_BYTES] / 1048576.0, d[VS_READ_NS] / 1e6, d[VS_SCAN_NS] / 1e6, d[VS_PROT_NS] / 1e6, d[VS_OPQ_NS] / 1e6, (unsigned long long)d[VS_DEFER_N], g_tl_held,
                      (unsigned long long)d[VS_WAIT_N], d[VS_WAIT_NS] / 1e6);
     if (k < 0) k = 0;
@@ -2340,7 +2342,7 @@ void vka_tex_budget(void) {
     if (g_tick % 16 == 8) superseded_targets(tight);
     static uint64_t vram_at; uint64_t vnow = now_ns();
     if (vnow - vram_at >= 10000000000ull) { vram_at = vnow;   // (Lichii: every 10 s, what the budget sees against the replay's own memory)
-        char h[256], im[1024]; void vka_heap_line(char *, size_t); vka_heap_line(h, sizeof h); vka_imem_stats(im, sizeof im);
+        char h[256], im[1600]; void vka_heap_line(char *, size_t); vka_heap_line(h, sizeof h); vka_imem_stats(im, sizeof im);
         char cl[2048], sp[256];
         int ni; uint32_t ns; vka_mutex_lock(&g_tmu); uint64_t img = vka_tex_mem_nolock(&ni); img_classes(cl, sizeof cl); pthread_mutex_unlock(&g_tmu); uint64_t scr = vka_scratch_bytes(&ns);
         vks_stats(sp, sizeof sp);

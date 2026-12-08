@@ -23,7 +23,7 @@
 #define VKA_IMEM_MAX (4ull << 20)            // images from 4 MiB take the large blocks (Fritchii)
 #define BIG_BLOCK ((uint64_t)VKA_ENV("FRITCHII_IMEM_BIG_MB", 256) << 20)   // (Fritchii: the large blocks' size, a test switch)
 #define VKA_IMEM_BIG (64ull << 20)           // Fritchii: images of at least 64 MiB keep their own allocation (a dedicated vkAllocateMemory per image blocked the replay thread ~12% of a camera turn in OoT)
-typedef struct iblock { struct iblock *next; VkDeviceMemory dm; uint32_t type, list; uint64_t size; vke_list free; } iblock;
+typedef struct iblock { struct iblock *next; VkDeviceMemory dm; uint32_t type, list, src; uint64_t size; vke_list free; } iblock;   // (src, in the pool: 0 made ahead, 1 kept, 2 refilled)
 // Lichii: images with attachment use (render targets, and the few uncompressed textures that may be drawn into) take blocks of their own (vka_imem_rt). Ocarina of
 // Time makes hundreds of targets at an area change and lets them go together, while its textures live on: in shared blocks the targets' room stayed allocated around
 // the textures left in each block (225-940 MiB free in blocks on the Steam Deck, blocks under half used holding idle targets beside live textures). Apart, the targets'
@@ -117,6 +117,44 @@ static uint64_t ahead_target(void) {
     const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_MB", def); return mb > 0 ? (uint64_t)mb << 20 : 0;
 }
 static int ahead_want(void) { return g_ahead_type != UINT32_MAX && !AH.stop && AH.bytes + BLOCK <= ahead_target(); }   // (caller holds g_smu)
+// Lichii: the blocks made ahead are the pool of spare blocks of their memory type (g_ahead) while EDEN_NX2_NVN_IMEM_AHEAD_MB is set. Once all made ahead were taken (about 87 s
+// into Ocarina of Time on the Steam Deck), emptied blocks were freed and new ones made while the system swapped, up to 406 ms each, and the submissions beside one waited as
+// long (on the spare thread or in line alike: amdgpu makes a block under a lock its command submission takes). Now an emptied block of that memory type goes back to the pool
+// while the blocks and the pool together stay within EDEN_NX2_NVN_IMEM_KEEP_MB (live; default -1: the ahead budget; 0: freed as before), and beyond it while the pool holds
+// fewer than twice EDEN_NX2_NVN_IMEM_LOW_WATER blocks (live, default 2, at most 16; 0: none, and no refill): a block is made again only when the images need more than the
+// pool and the lists hold. Under the mark the spare thread makes the pool's next 64 MiB block (refilled), and an image that finds the pool empty waits for that block
+// instead of allocating in line. Neither at EDEN_NX2_NVN_SPARE_DROP_PCT pressure, where vka_imem_spares_drop gives the pool back
+static struct { uint64_t kept, kept_bytes, made, ns, max, failed, taken[3]; int stop; } PL;   // (under g_smu) stop: a refill failed (tried again after the next block taken from the pool; the lists' own spares meanwhile)
+static uint8_t g_pool_busy;   // the spare thread makes a block for the pool now (under g_smu)
+static int pool_low_water(void) { int n = VKA_ENV("EDEN_NX2_NVN_IMEM_LOW_WATER", 2); return n < 0 ? 0 : n > 16 ? 16 : n; }
+static uint64_t pool_keep_bytes(void) { const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_KEEP_MB", -1); return mb < 0 ? ahead_target() : (uint64_t)mb << 20; }
+static int pool_room(void) { return vka_mem_pressure() < VKA_ENV("EDEN_NX2_NVN_SPARE_DROP_PCT", 95); }
+static int pool_under(int blocks) { return vka_imem_ahead_bytes() < (uint64_t)blocks * BLOCK; }
+static int refill_want(void) { return g_ahead_type != UINT32_MAX && ahead_target() && !PL.stop && !ahead_want() && pool_low_water() && pool_under(pool_low_water()) && pool_room(); }   // (caller holds g_smu)
+// A block into the pool (caller holds g_smu): 1, or 0 when the caller frees it. blocks: the bytes of the blocks in the lists without b. how: 1 emptied (counted), 0 a block
+// made and not needed (both within the budget), 2 a block taken from the pool and not needed (back as it was)
+static int pool_put(iblock *b, uint64_t blocks, int how) {
+    if (!ahead_target() || b->type != g_ahead_type || !b->dm || !pool_room()) return 0;
+    const uint64_t keep = pool_keep_bytes();
+    if (how != 2 && (!keep || (blocks + vka_imem_ahead_bytes() + b->size > keep && !pool_under(2 * pool_low_water())))) return 0;
+    if (how != 2) b->src = 1;
+    if (how == 1) { PL.kept++; PL.kept_bytes += b->size; b->free.f[0] = (vke_ext){0, b->free.units}; b->free.nf = 1; }   // (whole again: units a lost free left out)
+    b->next = g_ahead; g_ahead = b; atomic_fetch_add(&g_ahead_held, b->size);
+    return 1;
+}
+static iblock *pool_pop(uint32_t type, uint64_t need) {   // a pool block of the memory type with room for need bytes (caller holds g_smu; NULL: none)
+    if (type != g_ahead_type) return NULL;
+    for (iblock **p = &g_ahead; *p; p = &(*p)->next) if ((*p)->size >= need) {
+        iblock *b = *p; *p = b->next; b->next = NULL; atomic_fetch_sub(&g_ahead_held, b->size); AH.taken++; PL.taken[b->src < 3 ? b->src : 0]++; PL.stop = 0;
+        if (refill_want()) pthread_cond_signal(&g_scv);
+        return b;
+    }
+    return NULL;
+}
+static void pool_landed(uint32_t type) {   // a block for the pool made or not (caller holds g_smu): textures held back for a spare of the type try again, waiters look
+    for (int l = 0; l < NLIST; l++) if ((uint32_t)l / 2 == type) mw_clear(l);
+    pthread_cond_broadcast(&g_sdone);
+}
 // Lichii: before a dedicated allocation of a block's size or more while the system's available memory is low, untaken blocks made ahead of as many bytes are given back first
 // (EDEN_NX2_NVN_IMEM_AHEAD_TRADE, live, default 0; 1: on), so the kernel finds the new allocation's pages free instead of reclaiming for them on the replay thread: in Ocarina of
 // Time's first turn one 297 MiB image took 1.8 s there while the system swapped, with blocks made ahead still untaken. Given back, they are not made again. Off by
@@ -162,15 +200,30 @@ static void *spare_main(void *arg) {
     for (;;) {
         int l = 0; for (; l < NLIST && !(g_spare_want[l] && g_nspare[l] < spares_want()); l++) {}
         if (l == NLIST && ahead_want()) {   // (Lichii: no spare asked for: the next block ahead)
-            const uint32_t type = g_ahead_type;
+            const uint32_t type = g_ahead_type; g_pool_busy = 1;
             pthread_mutex_unlock(&g_smu);
             const uint64_t av = vka_mem_sys_avail(), fl = (uint64_t)VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB", 2048) << 20;
             const int stop = av && av < fl + BLOCK ? 1 : vka_mem_tight() ? 2 : 0;
             uint64_t dt = 0, rm = 0; iblock *nb = stop ? NULL : block_new(type, BLOCK, &dt, &rm);
             pthread_mutex_lock(&g_smu);
+            g_pool_busy = 0;
             if (rm) { RM.n++; RM.ns += rm; }
-            if (nb) { nb->type = type; nb->next = g_ahead; g_ahead = nb; AH.made++; AH.bytes += BLOCK; AH.ns += dt; if (dt > AH.max) AH.max = dt; atomic_fetch_add(&g_ahead_held, BLOCK); }
+            if (nb) { nb->type = type; nb->src = 0; nb->next = g_ahead; g_ahead = nb; AH.made++; AH.bytes += BLOCK; AH.ns += dt; if (dt > AH.max) AH.max = dt; atomic_fetch_add(&g_ahead_held, BLOCK); }
             else { AH.stop = stop ? stop : 3; AH.stop_avail = av; }
+            pool_landed(type);
+            continue;
+        }
+        if (l == NLIST && refill_want()) {   // (Lichii: the pool under its low-water mark: its next block, off the replay thread)
+            const uint32_t type = g_ahead_type; g_pool_busy = 1;
+            pthread_mutex_unlock(&g_smu);
+            uint64_t dt = 0, rm = 0; iblock *nb = block_new(type, BLOCK, &dt, &rm);
+            pthread_mutex_lock(&g_smu);
+            g_pool_busy = 0;
+            if (rm) { RM.n++; RM.ns += rm; }
+            if (nb) { nb->type = type; nb->src = 2; nb->next = g_ahead; g_ahead = nb; atomic_fetch_add(&g_ahead_held, nb->size); PL.made++; PL.ns += dt; if (dt > PL.max) PL.max = dt;
+                      VKA_SC_ADD(VS_PLM_N, 1); VKA_SC_ADD(VS_PLM_NS, dt); }
+            else { PL.failed++; PL.stop = 1; }
+            pool_landed(type);
             continue;
         }
         if (l == NLIST) { pthread_cond_wait(&g_scv, &g_smu); continue; }
@@ -189,36 +242,41 @@ static void *spare_main(void *arg) {
 }
 // The list's spare (NULL: none ready), and a request for the next. *wait: 1 = none ready and the caller may wait for it (vka_imem_may_wait)
 static void spare_thread(void) { if (!g_spare_thr) { pthread_t t; g_spare_thr = pthread_create(&t, NULL, spare_main, NULL) ? -1 : 1; if (g_spare_thr > 0) pthread_detach(t); } }   // (caller holds g_smu)
-static iblock *ahead_take(uint32_t type) {   // Lichii: a block made ahead of the memory type (NULL: none); the first call starts making them
+static iblock *ahead_take(uint32_t type, uint64_t need) {   // Lichii: a pool block of the memory type with room for need bytes (NULL: none); the first call starts making them
     if (!atomic_load_explicit(&g_ahead_held, memory_order_relaxed) && (g_ahead_type != UINT32_MAX || !ahead_target())) return NULL;   // (a racy look: a block made meanwhile waits for the next call)
     pthread_mutex_lock(&g_smu);
     if (g_ahead_type == UINT32_MAX && ahead_target()) { g_ahead_type = type; spare_thread(); pthread_cond_signal(&g_scv); }
-    iblock *b = NULL;
-    if (g_ahead && type == g_ahead_type) { b = g_ahead; g_ahead = b->next; b->next = NULL; AH.taken++; atomic_fetch_sub(&g_ahead_held, b->size); }
+    iblock *b = pool_pop(type, need);
     pthread_mutex_unlock(&g_smu);
     return b;
 }
-static iblock *spare_take(uint32_t list, uint64_t bsize, int *wait) {
+static iblock *spare_take(uint32_t list, uint64_t bsize, uint64_t need, int *wait, int *pooled) {   // (Lichii: pooled: the block came from the pool)
     static int on = -1; if (on < 0) on = (int)VKA_ENV("FRITCHII_IMEM_SPARE", 1);
-    *wait = 0;
-    { iblock *a = ahead_take(list / 2); if (a) return a; }
+    *wait = 0; *pooled = 0;
+    { iblock *a = ahead_take(list / 2, need); if (a) { *pooled = 1; return a; } }
     if (!on || !spares_want() || (vka_mem_tight() && !VKA_ENV("EDEN_NX2_NVN_SPARES_TIGHT", 1))) return NULL;
     const int wait_on = VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1) != 0;
     pthread_mutex_lock(&g_smu);
     spare_thread();
-    g_spare_size[list] = bsize; g_spare_want[list] = 1; pthread_cond_signal(&g_scv);
+    // (Lichii: the spare thread makes or is about to make the pool's next block, which serves this list: no spare of the list's own beside it)
+    const uint32_t type = list / 2; const int pool_on = type == g_ahead_type && need <= BLOCK && (g_pool_busy || refill_want());
+    if (!pool_on) { g_spare_size[list] = bsize; g_spare_want[list] = 1; }
+    pthread_cond_signal(&g_scv);
     iblock *b = NULL;
     if (!g_nspare[list] && g_spare_thr > 0 && vka_imem_may_wait && !SP.failed) {   // (after a failed spare, in line as before)
         if (!g_spare_mw[list]) { g_spare_mw[list] = 1; atomic_fetch_add(&g_mwait, 1); }
         SP.held++; pthread_mutex_unlock(&g_smu); *wait = 1; return NULL;
     }
-    if (!g_nspare[list] && g_spare_busy[list] && wait_on) {   // one is being made: waited for (no second allocation beside it)
+    if (!g_nspare[list] && (g_spare_busy[list] || pool_on) && wait_on) {   // one is being made: waited for (no second allocation beside it)
         const uint64_t t0 = now_ns();
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 5;
-        while (!g_nspare[list] && g_spare_busy[list]) if (pthread_cond_timedwait(&g_sdone, &g_smu, &dl)) break;
+        while (!g_nspare[list] && !(b = pool_pop(type, need)) && (g_spare_busy[list] || g_pool_busy || (pool_on && refill_want())))
+            if (pthread_cond_timedwait(&g_sdone, &g_smu, &dl)) break;
         SP.waits++; SP.wait_ns += now_ns() - t0; VKA_SC_ADD(VS_SPW_N, 1); VKA_SC_ADD(VS_SPW_NS, now_ns() - t0);
     }
-    if (g_nspare[list]) { b = g_spare[list][--g_nspare[list]]; SP.taken++; pthread_cond_signal(&g_scv); }
+    if (b) *pooled = 1;
+    else if (g_nspare[list]) { b = g_spare[list][--g_nspare[list]]; SP.taken++; pthread_cond_signal(&g_scv); }
+    else if (pool_on) { g_spare_size[list] = bsize; g_spare_want[list] = 1; }   // (Lichii: none came: the list's own spare from now on)
     pthread_mutex_unlock(&g_smu);
     return b;
 }
@@ -263,8 +321,9 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
     got = take_best(list, n, al, mr, m);
     pthread_mutex_unlock(&g_imu);
     if (!got) {   // a new block, allocated without the lock; another thread may have added one meanwhile, which is tried first
-        int wait; iblock *nb = spare_take(sl, bsize, &wait); int ok = nb != NULL;   // (Lichii: the spares are by memory type and size class, either kind takes them)
+        int wait, pooled; iblock *nb = spare_take(sl, bsize, (uint64_t)n * UNIT, &wait, &pooled); int ok = nb != NULL;   // (Lichii: the spares are by memory type and size class, either kind takes them)
         if (wait) { vka_imem_refused = 1; return VK_NOT_READY; }   // (nothing allocated: the texture waits for the spare)
+        if (nb) VKA_SC_ADD(VS_SPH_N, 1);
         if (!nb) {
             nb = calloc(1, sizeof *nb);
             VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bsize, .memoryTypeIndex = type};
@@ -280,7 +339,9 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
         got = take_best(list, n, al, mr, m);
         if (!got && ok) { nb->type = type; nb->list = list; nb->next = g_blocks[list]; g_blocks[list] = nb; S.blocks++; S.block_bytes += nb->size; S.kb[list & 1] += nb->size; got = take(nb, n, al, mr, m); nb = NULL; }
         if (!ok) S.fail++;
+        const uint64_t lists = S.block_bytes;
         pthread_mutex_unlock(&g_imu);
+        if (nb && ok) { nb->type = type; pthread_mutex_lock(&g_smu); if (pool_put(nb, lists, pooled ? 2 : 0)) nb = NULL; pthread_mutex_unlock(&g_smu); }   // (Lichii: an unneeded block into the pool)
         if (nb) { if (nb->dm) vk.vkFreeMemory(V.dev, nb->dm, NULL); vke_fini(&nb->free); free(nb); }   // not needed (another thread's block had room) or not allocated
         if (!got) return dedicated(img, type, mr, m);   // the block could not be allocated: this image as before
     }
@@ -350,7 +411,10 @@ void vka_imem_free(vka_imem *m) {
         int empties = 0; for (int k = 0; k < 2; k++) for (iblock *x = g_blocks[b->list ^ (uint32_t)k]; x; x = x->next) empties += vke_empty(&x->free);   // (Lichii: one for both kinds)
         if (empties > 1) {
             for (iblock **p = &g_blocks[b->list]; *p; p = &(*p)->next) if (*p == b) { *p = b->next; break; }
-            gone = b; S.blocks--; S.freed++; S.block_bytes -= b->size; S.kb[b->list & 1] -= b->size;
+            S.blocks--; S.block_bytes -= b->size; S.kb[b->list & 1] -= b->size;
+            pthread_mutex_lock(&g_smu); const int kept = pool_put(b, S.block_bytes, 1); pthread_mutex_unlock(&g_smu);   // (Lichii: kept as a spare within the budget)
+            if (kept) VKA_SC_ADD(VS_KEEP_N, 1);
+            else { gone = b; S.freed++; VKA_SC_ADD(VS_BFREE_N, 1); }
         }
     }
     pthread_mutex_unlock(&g_imu);
@@ -382,6 +446,10 @@ void vka_imem_stats(char *o, size_t n) {
         snprintf(o + l, n - l, "; made ahead: %llu blocks (%.0f MiB of %.0f) in %.0f ms (longest %.1f ms), taken %llu, %.0f MiB untaken, given back %llu%s%s, %llu given back for %llu large allocations (%.0f MiB); room made before a block %llu times in %.0f ms",
                  (unsigned long long)AH.made, AH.bytes / 1048576.0, ahead_target() / 1048576.0, AH.ns / 1e6, AH.max / 1e6, (unsigned long long)AH.taken, vka_imem_ahead_bytes() / 1048576.0,
                  (unsigned long long)AH.back, stop[AH.stop & 3], sa, (unsigned long long)TR.n, (unsigned long long)TR.allocs, TR.bytes / 1048576.0, (unsigned long long)RM.n, RM.ns / 1e6);
+        l = strlen(o);   // Lichii: the pool after the blocks made ahead (untaken above: all its blocks), EDEN_NX2_NVN_IMEM_KEEP_MB and _LOW_WATER
+        snprintf(o + l, n - l, "; spare pool (keep %.0f MiB, low water %d): taken made ahead %llu, kept %llu, refilled %llu; emptied blocks kept %llu (%.0f MiB); refilled %llu in %.0f ms (longest %.1f ms), %llu failed",
+                 pool_keep_bytes() / 1048576.0, pool_low_water(), (unsigned long long)PL.taken[0], (unsigned long long)PL.taken[1], (unsigned long long)PL.taken[2], (unsigned long long)PL.kept,
+                 PL.kept_bytes / 1048576.0, (unsigned long long)PL.made, PL.ns / 1e6, PL.max / 1e6, (unsigned long long)PL.failed);
         pthread_mutex_unlock(&g_smu); }
     if (Z.made) { uint64_t zi, za, zb, zs; vkz_stats(&Z, &zi, &za, &zb, &zs); size_t l = strlen(o);
         snprintf(o + l, n - l, "; zero-shared: %llu images in %llu allocations (%.0f MiB, %.0f MiB saved), %llu made their own", (unsigned long long)zi, (unsigned long long)za, zb / 1048576.0, zs / 1048576.0, (unsigned long long)Z.owned); }

@@ -74,7 +74,7 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_BC", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
                                      "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_WAIT_SPIN_US", "EDEN_NX2_NVN_TINY_WATCH",
                                      "EDEN_NX2_NVN_IMEM_AHEAD_MB", "EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB", "EDEN_NX2_NVN_IMEM_ROOM", "EDEN_NX2_NVN_STREAM_WARM",
-                                     "EDEN_NX2_NVN_IMEM_AHEAD_TRADE", "EDEN_NX2_NVN_HOLE_SKIP", "DM_VK_ZSHARE",
+                                     "EDEN_NX2_NVN_IMEM_AHEAD_TRADE", "EDEN_NX2_NVN_HOLE_SKIP", "DM_VK_ZSHARE", "EDEN_NX2_NVN_IMEM_KEEP_MB", "EDEN_NX2_NVN_IMEM_LOW_WATER",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 
@@ -153,7 +153,7 @@ static void stats_line(uint64_t f) {
          (unsigned long long)f, n, fps[0], fps[1], (b->t - a->t) / 1e6 / k, (b->draws - a->draws) / k, (b->skipped - a->skipped) / k, (b->disp - a->disp) / k, (b->rp - a->rp) / k,
          (b->bar - a->bar) / k, (b->ops - a->ops) / k, (b->subs - a->subs) / k, (b->rec_ns - a->rec_ns) / 1e6 / k, ng ? gpu / ng : -1.0, ng, placed / 1e6, peak / 1e6, img / 1e6, img_n, img_gw / 1e6, (img - img_gw) / 1e6, sn ? sw : " none");
     { char ab[400]; vka_tex_alias_stats(ab, sizeof ab); VLOG("ctl: %s", ab); }
-    { char im[600]; vka_imem_stats(im, sizeof im); VLOG("ctl: %s", im); }
+    { char im[1600]; vka_imem_stats(im, sizeof im); VLOG("ctl: %s", im); }
     { char bs[1000]; vka_tex_big_stats(bs, sizeof bs); if (bs[0]) VLOG("ctl: %s", bs); }
 }
 // ---------- Lichii: the control file ----------
@@ -241,7 +241,7 @@ void vka_ctl_frame(uint64_t f) {   // mtl_set_frame: frame f begins
         if (lim > 0 && f >= 10) { const frec *a = &g_rec[(f - 9) % NREC], *b = &g_rec[(f - 8) % NREC];
             double vka_gpu_span_ms(uint64_t);
             if (a->frame == f - 9 && b->frame == f - 8 && (b->t - a->t) / 1e6 > lim) {
-                char sl[2560]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
+                char sl[3072]; vka_stream_line(a->sc, b->sc, sl, sizeof sl);
                 // (Lichii: and how long the whole system stalled on memory meanwhile: reclaim, compaction, refaults of any thread)
                 VLOG("slow frame %llu: %.1f ms; recording %.2f ms, GPU busy %.2f span %.2f ms; %llu draws, %llu dispatches, %llu submissions; system memory stall (PSI) %.1f ms, all tasks %.1f ms%s%s", (unsigned long long)(f - 9), (b->t - a->t) / 1e6,
                      (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f - 9), vka_gpu_span_ms(f - 9), (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->disp - a->disp), (unsigned long long)(b->subs - a->subs),

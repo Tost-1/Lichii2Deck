@@ -233,6 +233,9 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        // Lichii: programs whose stages the replay thread resolved (vka_shader.c vka_prog_shaders: translations kept from earlier runs looked up, the others translated
        // on the frame path, and their shaders made), and the time
        VS_PROG_N, VS_PROG_NS,
+       // Lichii: image blocks taken from spares (the pool of blocks made ahead, kept and refilled, or a list's own spare), emptied blocks kept in the pool and freed, and the
+       // blocks the spare thread made to refill the pool (n, ns; vka_imgmem.c)
+       VS_SPH_N, VS_KEEP_N, VS_BFREE_N, VS_PLM_N, VS_PLM_NS,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
