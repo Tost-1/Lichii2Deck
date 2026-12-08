@@ -136,8 +136,8 @@ int vka_init(void);   // 1 = the device is up (idempotent, any thread); 0 = no V
 int vka_ok(void);
 uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
 void vka_mem_import_choose(int dmabuf);   // Lichii: with host_import, whether pools are host-pointer imports or udmabufs (vka_mem.c); dmabuf: VK_EXT_external_memory_dma_buf is there
-VkResult vka_submit_q(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
-                      uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals);   // on queue q, with extra timeline signals; vka_submit = queue 0
+VkResult vka_submit_q(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
+                      uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals);   // on queue q, with extra timeline signals; vka_submit = queue 0. pre: run before cb in the same batch (0: none)
 uint64_t vka_up_last(void);   // the upload timeline's last batch value (a submission on another queue waits for it)
 VkSemaphore vka_up_timeline(void);
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal);

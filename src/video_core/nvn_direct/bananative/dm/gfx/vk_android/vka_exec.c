@@ -389,7 +389,7 @@ static void crumb_report(uint64_t fence) {
 // The part's queue event waits and signals (the NVN queues as Vulkan queues, V.multi): timeline values of the events' semaphores, taken by the part's vkQueueSubmit
 enum { PWS = 16 };
 typedef struct { uint32_t nw, ns; VkSemaphore ws[PWS], ss[PWS]; uint64_t wv[PWS], sv[PWS]; } part_sync;
-typedef struct { VkCommandBuffer cb; uint32_t q; int queue; part_sync sy; } part_arg;   // q: the part's bottom (part_submit) or top (part_begin) timestamp query, UINT32_MAX = none; queue: its Vulkan queue
+typedef struct { VkCommandBuffer cb; uint32_t q; int queue; part_sync sy; VkCommandBuffer pre; } part_arg;   // q: the part's bottom (part_submit) or top (part_begin) timestamp query, UINT32_MAX = none; queue: its Vulkan queue; pre: its ended pre command buffer (0: none)
 static part_sync g_psy;   // the part being recorded
 static int g_qi;          // the submission's Vulkan queue (vka_rp_sub_begin: its NVN queue's)
 // The Vulkan queue of an NVN queue (V.multi), given at its first submission. Lichii: the one the fewest live NVN queues use (one of its own while the family has enough), and
@@ -509,15 +509,15 @@ void vka_rp_sub_wait(uint64_t fence) {
 // 600; 0 = one part) of the part in progress, the part is ended and submitted without a signal, and the submission goes on in the slot's next command buffer. The parts run
 // in order on the one queue, and the barriers recorded in a part cover what later parts do (submission order); only the last part signals the submission's fence.
 // On the Adreno 840 phone, Donkey Kong Bananza's level recorded ~45 ms a frame before its GPU work (~30 ms) began, and the game waited for that frame's fence (@sync_ms ~64)
-static VkResult submit_part(int queue, VkCommandBuffer cb, uint64_t fence, const part_sync *sy) {
+static VkResult submit_part(int queue, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t fence, const part_sync *sy) {
     VkPipelineStageFlags st[PWS]; for (uint32_t i = 0; i < PWS; i++) st[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    return vka_submit_q(queue, cb, fence, sy->nw, sy->ws, sy->wv, st, sy->ns, sy->ss, sy->sv);
+    return vka_submit_q(queue, pre, cb, fence, sy->nw, sy->ws, sy->wv, st, sy->ns, sy->ss, sy->sv);
 }
 static void part_submit(const void *a) {   // the part ends and goes to the queue (on the encoder thread when it is on)
     part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;
     if (pa.q != UINT32_MAX) qf.write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qp, pa.q);
     VkResult r = vk.vkEndCommandBuffer(cb);
-    if (!r) r = submit_part(pa.queue, cb, 0, &pa.sy);
+    if (!r) r = submit_part(pa.queue, pa.pre, cb, 0, &pa.sy);
     if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("part of a submission: %d", r); }   // (Lichii: refused after vka_stop)
 }
 static void part_begin(const void *a) {
@@ -533,7 +533,9 @@ static void labels_close(void);
 // Lichii: in phases (vka_pre_phase), one secondary command buffer each: the draws' argument passes, task dispatches, task sums and mesh dispatches, each phase run
 // after the one before with one compute barrier, not each draw's steps after each other with a full barrier between every two (4 a draw with a task program). The
 // pre command buffers have a pool of their own, used by the replay thread alone, so they are recorded while the command encoder records the part (vka_enc.c); their
-// submit goes through the encoder, in order with the part's. A timestamp before and after each one measures the emulation's GPU time (vka_pre_gpu)
+// submit goes through the encoder, in order with the part's. A timestamp before and after each one measures the emulation's GPU time (vka_pre_gpu).
+// Lichii, EDEN_NX2_NVN_PRE_MERGE (default 1, live): a pre command buffer goes to the queue in its part's vkQueueSubmit, before the part in the same batch (it then waits
+// for the part's queue waits too), not in a submit of its own: one submit fewer for each pre-pass, about 11 a frame of ~0.24 ms each in Ocarina of Time's grass. 0: its own
 uint32_t g_setrt_n;   // OP_SET_RT ops replayed in this frame (vka_draw.c keys passes by it)
 VkCommandBuffer vka_pre_cb(void) { return g_pre; }
 uint64_t vka_slot_fence(unsigned slot) { return g_slot[slot % NSLOT].fence; }   // (Fritchii: the mesh emulation ring, vka_draw.c)
@@ -585,7 +587,7 @@ typedef struct { VkCommandBuffer cb; int queue; } pre_arg;
 static void pre_submit_q(const void *a) {   // (the encoder thread when it is on) an ended pre command buffer to the queue
     pre_arg pa; memcpy(&pa, a, sizeof pa);
     part_sync none; memset(&none, 0, sizeof none);
-    VkResult r = submit_part(pa.queue, pa.cb, 0, &none);
+    VkResult r = submit_part(pa.queue, VK_NULL_HANDLE, pa.cb, 0, &none);
     if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("mesh emulation pre-pass command buffer: %d", r); }
 }
 static void pre_submit(int queue) {   // the part's pre command buffer to the queue, before the part (through the encoder when it is on: in order with the part's submit)
@@ -593,6 +595,13 @@ static void pre_submit(int queue) {   // the part's pre command buffer to the qu
     pre_arg pa = {g_pre, queue};
     if (pre_end() && !vka_enc_call(pre_submit_q, &pa, sizeof pa)) pre_submit_q(&pa);
     g_pre = VK_NULL_HANDLE;
+}
+static VkCommandBuffer pre_take(int queue) {   // the part's pre command buffer ended, for the part's own submit (EDEN_NX2_NVN_PRE_MERGE); 0: none, or submitted alone
+    if (!g_pre) return VK_NULL_HANDLE;
+    if (!VKA_ENV("EDEN_NX2_NVN_PRE_MERGE", 1)) { pre_submit(queue); return VK_NULL_HANDLE; }
+    VkCommandBuffer c = pre_end() ? g_pre : VK_NULL_HANDLE;
+    g_pre = VK_NULL_HANDLE;
+    return c;
 }
 static int chunk(void) {   // 1 = the part was ended and submitted
     unsigned k = (g_slot_i - 1) % NSLOT;
@@ -611,7 +620,7 @@ static int chunk(void) {   // 1 = the part was ended and submitted
     if (ts) g_slot_parts[k] = part + 1;
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
     // With the encoder the part's end, its submit and the next part's reset and begin are made on its thread, in order with the calls before: the replay thread goes on
-    pre_submit(g_qi);   // (the part's pre command buffer first)
+    pe.pre = pre_take(g_qi);   // (the part's pre command buffer first)
     if (vka_enc_call(part_submit, &pe, sizeof pe)) { vka_enc_call(part_begin, &pb, sizeof pb); vka_enc_switch(next); }
     else { part_submit(&pe); part_begin(&pb); }
     g_cb = next;
@@ -696,8 +705,8 @@ uint64_t vka_rp_sub_commit(uint64_t reserved) {
     vka_tex_gw_commit(fence);
     vka_floor_commit(tail);
     vka_up_flush(); vka_up_throttle();   // before the submission that may use what it made
-    pre_submit(g_qi);   // (Fritchii: the last part's pre command buffer)
-    if (!r) r = submit_part(g_qi, g_cb, fence, &g_psy);
+    VkCommandBuffer pre = pre_take(g_qi);   // (Fritchii: the last part's pre command buffer)
+    if (!r) r = submit_part(g_qi, pre, g_cb, fence, &g_psy);
     memset(&g_psy, 0, sizeof g_psy);
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence; g_crumb_fence[(g_slot_i - 1) % NSLOT] = fence;
     if (vka_nan_on()) vka_nan_commit(fence);

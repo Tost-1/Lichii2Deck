@@ -326,16 +326,16 @@ int vka_ok(void) { return __atomic_load_n(&g_state, __ATOMIC_ACQUIRE) > 0; }
 // Fence n's queue and value on its timeline (multi): the completion thread waits for that, then signals V.tl = n. q < 0: no GPU work signals it (the host takes it as reached)
 enum { FQ_RING = 4096 };
 static struct { uint64_t fence, qv; int q; } g_fq[FQ_RING];
-static uint64_t sub_ex(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
+static uint64_t sub_ex(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
                        uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals, VkSemaphore bin_signal, VkResult *res);
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal) {
-    VkResult r; sub_ex(-1, cb, signal, nwait, wait, wait_vals, stages, 0, NULL, NULL, bin_signal, &r); return r;
+    VkResult r; sub_ex(-1, VK_NULL_HANDLE, cb, signal, nwait, wait, wait_vals, stages, 0, NULL, NULL, bin_signal, &r); return r;
 }
-VkResult vka_submit_q(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
+VkResult vka_submit_q(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
                       uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals) {
-    VkResult r; sub_ex(q, cb, signal, nwait, wait, wait_vals, stages, nsig, sig_sems, sig_vals, VK_NULL_HANDLE, &r); return r;
+    VkResult r; sub_ex(q, pre, cb, signal, nwait, wait, wait_vals, stages, nsig, sig_sems, sig_vals, VK_NULL_HANDLE, &r); return r;
 }
-static uint64_t sub_ex(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
+static uint64_t sub_ex(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
                        uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals, VkSemaphore bin_signal, VkResult *res) {
     int host = q < 0 || !V.multi; if (q < 0 || q >= V.nq - 1 || !V.multi) q = 0;   // (host: the host queue V.q; with signal, its fences are recorded under queue 0's slot... none signal: the replay's go through queues 0..nq-2)
     VkSemaphore sig[24]; uint64_t sv[24]; uint32_t ns = 0;
@@ -352,8 +352,9 @@ static uint64_t sub_ex(int q, VkCommandBuffer cb, uint64_t signal, uint32_t nwai
     if (!host && vka_up_timeline() && vka_up_last()) { ws[nwait] = vka_up_timeline(); wv[nwait] = vka_up_last(); wst[nwait++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT; }
     vks_queue_locked(&nwait, ws, wv, wst);
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nwait, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = sv};
+    VkCommandBuffer cbs[2]; uint32_t ncb = 0; if (pre) cbs[ncb++] = pre; if (cb) cbs[ncb++] = cb;
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nwait, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
-                       .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
+                       .commandBufferCount = ncb, .pCommandBuffers = cbs, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
     const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0; const long ff = vka_fph_begin();
     VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(host ? V.q : V.qs[q], 1, &si, VK_NULL_HANDLE);
     vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);   // (Lichii: the slow-frame line)
