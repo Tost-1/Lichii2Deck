@@ -1639,8 +1639,8 @@ static void fb_not(const char *why) {
 // They are read when the slot's fence is done: arenas grow to what a submission asked for and a quarter, at most half the ring. 64 MiB at first: Lichii's own never grew
 // past that in Ocarina of Time on the Steam Deck
 // Lichii, EDEN_NX2_NVN_MESH_ARENA (default 1, live): arenas are sized from the most any of the last 64 to 128 arenas asked for, and a half, in 16 MiB steps, at least
-// 32 MiB and at most a quarter of the ring, so a frame's arena and its other ranges fit beside the previous frame's: a 128 MiB arena in the 256 MiB ring wrapped onto
-// the previous frame's every frame and waited for its fence (7 ms a frame in Ocarina of Time's grass). Past a quarter only when a submission asked for more than that,
+// 32 MiB and at most three eighths of the ring, so a frame's arena and its other ranges fit beside the previous frame's: a 128 MiB arena in the 256 MiB ring wrapped onto
+// the previous frame's every frame and waited for its fence (7 ms a frame in Ocarina of Time's grass). Past that only when a submission asked for more than that,
 // then up to half the ring (the ring waits come back until the need falls). 0: grow only, as before
 static struct { VkDeviceSize off, size; int on; } g_ar;   // this submission's
 static VkDeviceSize g_ar_size, g_ar_slot[NSLOT];   // the next arena's size; the one each slot's submission took (0: none)
@@ -1649,7 +1649,8 @@ static VkDeviceSize ar_fit(VkDeviceSize hw) {
     const VkDeviceSize ring = mesh_fb_cap(), step = (VkDeviceSize)16 << 20;
     VkDeviceSize t = (hw + hw / 2 + step - 1) / step * step;
     if (t < 2 * step) t = 2 * step;
-    if (t > ring / 4) t = hw > ring / 4 ? (t < ring / 2 ? t : ring / 2) : ring / 4;
+    const VkDeviceSize cap = ring / 8 * 3;   // (with the ~25 MiB of other ranges still within half the ring)
+    if (t > cap) t = hw > cap ? (t < ring / 2 ? t : ring / 2) : cap;
     return t;
 }
 static vka_span g_arc; static VkDeviceSize g_arc_stride;   // the counters, a block a slot
