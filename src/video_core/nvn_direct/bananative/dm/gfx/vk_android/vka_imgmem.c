@@ -140,6 +140,7 @@ static int pool_put(iblock *b, uint64_t blocks, int how) {
     if (how != 2) b->src = 1;
     if (how == 1) { PL.kept++; PL.kept_bytes += b->size; b->free.f[0] = (vke_ext){0, b->free.units}; b->free.nf = 1; }   // (whole again: units a lost free left out)
     b->next = g_ahead; g_ahead = b; atomic_fetch_add(&g_ahead_held, b->size);
+    pthread_cond_broadcast(&g_sdone);   // (an image waiting for a refill takes this one)
     return 1;
 }
 static iblock *pool_pop(uint32_t type, uint64_t need) {   // a pool block of the memory type with room for need bytes (caller holds g_smu; NULL: none)
