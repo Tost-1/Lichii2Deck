@@ -105,7 +105,7 @@ static struct { uint64_t made, made_ns, made_max, taken, failed, inl, inl_ns, in
 _Thread_local int vka_imem_may_wait, vka_imem_refused;
 static int spares_want(void) { int n = VKA_ENV("EDEN_NX2_NVN_IMEM_SPARES", 1); return n < 0 ? 0 : n > NSPARE ? NSPARE : n; }
 static void mw_clear(int l) { if (g_spare_mw[l]) { g_spare_mw[l] = 0; atomic_fetch_sub(&g_mwait, 1); } }   // (caller holds g_smu)
-// Lichii: image memory made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB, live; default 3072 for Ocarina of Time on a small device, else 0): 64 MiB blocks of the memory type of the
+// Lichii: image memory made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB, live; default 3712 for Ocarina of Time on a small device, else 0): 64 MiB blocks of the memory type of the
 // first block asked for, made by the spare thread from then on while the system has more than EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB (live, default 2048) available, and taken
 // before any spare. Ocarina of Time's first turn after its load made 2.6 GiB of blocks in 20 s on the Steam Deck while the system swapped; amdgpu makes a block under a
 // lock its command submission takes, so every vkQueueSubmit over 50 ms in that turn (29, 7.1 s in all) waited exactly as long as a spare block being made (up to 0.8 s).
@@ -113,21 +113,21 @@ static void mw_clear(int l) { if (g_spare_mw[l]) { g_spare_mw[l] = 0; atomic_fet
 static iblock *g_ahead; static uint32_t g_ahead_type = UINT32_MAX; static _Atomic uint64_t g_ahead_held;
 static struct { uint64_t made, bytes, ns, max, taken, back, stop_avail; int stop; } AH;   // (under g_smu) stop: 1 the floor, 2 memory tight, 3 an allocation failed
 static uint64_t ahead_target(void) {
-    static int def = -1; if (def < 0) { int fritchii_oot_title(void); def = fritchii_oot_title() && vka_small_device() ? 3072 : 0; }
+    static int def = -1; if (def < 0) { int fritchii_oot_title(void); def = fritchii_oot_title() && vka_small_device() ? 3712 : 0; }
     const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_AHEAD_MB", def); return mb > 0 ? (uint64_t)mb << 20 : 0;
 }
 static int ahead_want(void) { return g_ahead_type != UINT32_MAX && !AH.stop && AH.bytes + BLOCK <= ahead_target(); }   // (caller holds g_smu)
 // Lichii: the blocks made ahead are the pool of spare blocks of their memory type (g_ahead) while EDEN_NX2_NVN_IMEM_AHEAD_MB is set. Once all made ahead were taken (about 87 s
 // into Ocarina of Time on the Steam Deck), emptied blocks were freed and new ones made while the system swapped, up to 406 ms each, and the submissions beside one waited as
 // long (on the spare thread or in line alike: amdgpu makes a block under a lock its command submission takes). Now an emptied block of that memory type goes back to the pool
-// while the blocks and the pool together stay within EDEN_NX2_NVN_IMEM_KEEP_MB (live; default -1: the ahead budget; 0: freed as before), and beyond it while the pool holds
+// while the blocks and the pool together stay within EDEN_NX2_NVN_IMEM_KEEP_MB (live; default 4096; -1: the ahead budget; 0: freed as before), and beyond it while the pool holds
 // fewer than twice EDEN_NX2_NVN_IMEM_LOW_WATER blocks (live, default 2, at most 16; 0: none, and no refill): a block is made again only when the images need more than the
 // pool and the lists hold. Under the mark the spare thread makes the pool's next 64 MiB block (refilled), and an image that finds the pool empty waits for that block
 // instead of allocating in line. Neither at EDEN_NX2_NVN_SPARE_DROP_PCT pressure, where vka_imem_spares_drop gives the pool back
 static struct { uint64_t kept, kept_bytes, made, ns, max, failed, taken[3]; int stop; } PL;   // (under g_smu) stop: a refill failed (tried again after the next block taken from the pool; the lists' own spares meanwhile)
 static uint8_t g_pool_busy;   // the spare thread makes a block for the pool now (under g_smu)
 static int pool_low_water(void) { int n = VKA_ENV("EDEN_NX2_NVN_IMEM_LOW_WATER", 2); return n < 0 ? 0 : n > 16 ? 16 : n; }
-static uint64_t pool_keep_bytes(void) { const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_KEEP_MB", -1); return mb < 0 ? ahead_target() : (uint64_t)mb << 20; }
+static uint64_t pool_keep_bytes(void) { const int mb = VKA_ENV("EDEN_NX2_NVN_IMEM_KEEP_MB", 4096); return mb < 0 ? ahead_target() : (uint64_t)mb << 20; }
 static int pool_room(void) { return vka_mem_pressure() < VKA_ENV("EDEN_NX2_NVN_SPARE_DROP_PCT", 95); }
 static int pool_under(int blocks) { return vka_imem_ahead_bytes() < (uint64_t)blocks * BLOCK; }
 static int refill_want(void) { return g_ahead_type != UINT32_MAX && ahead_target() && !PL.stop && !ahead_want() && pool_low_water() && pool_under(pool_low_water()) && pool_room(); }   // (caller holds g_smu)

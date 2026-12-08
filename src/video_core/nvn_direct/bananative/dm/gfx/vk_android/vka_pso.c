@@ -278,7 +278,7 @@ static void *saver_main(void *a) {
     }
     return NULL;
 }
-// From the replay thread at each submission: a save is due DM_VK_PCACHE_SAVE_S seconds (Lichii: default 300) after the last one when pipelines were made since; it runs on the saver
+// From the replay thread at each submission: a save is due DM_VK_PCACHE_SAVE_S seconds (Lichii: default 0, none) after the last one when pipelines were made since; it runs on the saver
 // thread. force (the end of the run, the shader library check): now, on the caller's thread.
 // Lichii: a periodic save only when the frame path made pipelines since the last one. vkGetPipelineCacheData holds the cache while it copies it (~200 MB,
 // ~130 ms on the NVIDIA driver), and a pipeline or library the replay thread makes meanwhile waits for it: the background optimizer's pipelines, which land all through a
@@ -287,6 +287,8 @@ static void *saver_main(void *a) {
 // Lichii: every 300 s by default (DM_VK_PCACHE_SAVE_S, upstream 20). With new content all session long (Knockout Tour: 3,000 shaders in 30 min) the frame path makes
 // pipelines between any two saves, so the 20 s saves ran all session: 76 of 280 MB, 420-500 ms each on the saver thread, and the replay's pipelines and libraries waited
 // for the copy (two 345 ms frames at one at 1257.9 s in the user's session). A run that ends without parking loses at most 300 s of pipelines, which it makes again
+// Lichii: no periodic save by default (DM_VK_PCACHE_SAVE_S=0): the cache is saved after the shader library check at the start and at the end of the run. A 300 s save
+// under memory pressure on the Steam Deck held a pipeline the frame path made for 1.8 s. A run that ends without parking loses the session's new pipelines
 static uint64_t g_saved_frame_at;
 void vka_pso_save(int force) {
     if (!g_pc || vka_stopping()) return;
@@ -294,7 +296,7 @@ void vka_pso_save(int force) {
     if (!force) {
         if (__atomic_load_n(&g_made, __ATOMIC_RELAXED) == g_saved_at) return;
         uint64_t fm = __atomic_load_n(&g_frame_made, __ATOMIC_RELAXED); if (fm == g_saved_frame_at) return;
-        int s = VKA_ENV("DM_VK_PCACHE_SAVE_S", 300); if (s < 1) s = 1;
+        const int s = VKA_ENV("DM_VK_PCACHE_SAVE_S", 0); if (s < 1) return;
         if (t - g_save_ns < (uint64_t)s * 1000000000ull) return;
         g_save_ns = t; g_saved_frame_at = fm;
         if (g_sv_up) { pthread_mutex_lock(&g_sv_mu); g_sv_want = 1; pthread_cond_signal(&g_sv_cv); pthread_mutex_unlock(&g_sv_mu); return; }

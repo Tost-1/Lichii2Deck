@@ -478,7 +478,7 @@ static int ul_create(uint32_t cnt, uintptr_t lo, VkDeviceSize n) {   // the udma
 }
 // Lichii (diagnostic): guest memory a udmabuf pinned first (not again in a pack), and of it the pages the guest had never touched: holes in its memory file, which the
 // pin allocates (a page in swap is not a hole). Read through a file description of its own (/proc/self/fd), so the memory file's offset is not moved.
-// EDEN_NX2_NVN_PIN_SCAN=0: not looked at
+// Only with EDEN_NX2_NVN_PIN_SCAN=1 (the lseek walk is a kernel cost per udmabuf)
 static _Atomic uint64_t g_ub_bytes, g_ub_new;
 static uint64_t ul_holes(uint32_t cnt) {   // caller holds g_pl
     static int src = -1, fd = -1; uint64_t h = 0;
@@ -493,7 +493,7 @@ static uint64_t ul_holes(uint32_t cnt) {   // caller holds g_pl
 }
 static int udmabuf_of(uintptr_t lo, VkDeviceSize n) {
     uint32_t cnt = 0; if (!ul_add(&cnt, lo, n)) return -1;
-    if (VKA_ENV("EDEN_NX2_NVN_PIN_SCAN", 1)) { atomic_fetch_add(&g_ub_bytes, n); atomic_fetch_add(&g_ub_new, ul_holes(cnt)); }
+    if (VKA_ENV("EDEN_NX2_NVN_PIN_SCAN", 0)) { atomic_fetch_add(&g_ub_bytes, n); atomic_fetch_add(&g_ub_new, ul_holes(cnt)); }
     return ul_create(cnt, lo, n);
 }
 #endif

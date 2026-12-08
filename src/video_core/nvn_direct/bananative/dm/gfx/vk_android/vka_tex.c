@@ -2193,7 +2193,7 @@ static size_t lg_line(char *o, size_t n) {   // caller holds g_tmu; the tallies 
     if (k < n) k += (size_t)snprintf(o + k, n - k, "; superseded targets made again %llu (%.0f MiB; %llu for pool-reading shaders; by another texture of their storage %llu, %.0f MiB), sampled again %llu (before a draw %llu), kept as a texture ID names them "
                                      "%llu now (%.0f MiB), %llu new (%.0f MiB); idle and past EDEN_NX2_NVN_RT_KEEP_MB %d let go of %llu (%.0f MiB), their IDs given the null view %llu times, made again by another use %llu; newer targets over less than EDEN_NX2_NVN_RT_COVER_PCT of one, kept %llu times; targets under EDEN_NX2_NVN_RT_TINY_KB %d never let go of: %llu now (%.1f MiB)%s",
                                      (unsigned long long)g_rt_back_n, g_rt_back_b / 1048576.0, (unsigned long long)g_rt_back_pool, (unsigned long long)g_rt_back_mem_n, g_rt_back_mem_b / 1048576.0, (unsigned long long)g_rt_sampled, (unsigned long long)g_rt_nodraw,
-                                     (unsigned long long)g_rt_kept_now_n, g_rt_kept_now_b / 1048576.0, (unsigned long long)g_rt_named_n, g_rt_named_b / 1048576.0, VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256),
+                                     (unsigned long long)g_rt_kept_now_n, g_rt_kept_now_b / 1048576.0, (unsigned long long)g_rt_named_n, g_rt_named_b / 1048576.0, VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 0),
                                      (unsigned long long)g_rt_over_n, g_rt_over_b / 1048576.0, (unsigned long long)g_rt_park_null, (unsigned long long)g_rt_unpark, (unsigned long long)g_rt_partial,
                                      VKA_ENV("EDEN_NX2_NVN_RT_TINY_KB", 64), (unsigned long long)g_rt_tiny_n, g_rt_tiny_b / 1048576.0, let_go_on() ? "" : "; letting go off (EDEN_NX2_NVN_LET_GO=0)");
     if (VKA_ENV("EDEN_NX2_NVN_STALE_LOG", 0) && k < n) k += (size_t)snprintf(o + k, n - k, "; stale samples: texture IDs over another image of their storage drawn since %llu, superseded targets %llu",
@@ -2258,7 +2258,7 @@ static void superseded_targets(int tight) {
     // Lichii: kept without a bound, they held 1.1-1.6 GB in Ocarina of Time's walk: its game keeps a texture ID for each target of its pools, and a new area makes
     // hundreds of new targets over the same pools. On the console a newer target's draw overwrote their memory, so a shader reading one there reads that target's bits,
     // not the kept content. Kept: every one used in the last EDEN_NX2_NVN_RT_PARK_IDLE ticks (default 2400, about 13 s at 30 fps), and of the older ones the most
-    // recently used up to EDEN_NX2_NVN_RT_KEEP_MB (default 256; 0: all, as before). The rest are let go of and parked: their IDs get the null view and are not made
+    // recently used up to EDEN_NX2_NVN_RT_KEEP_MB (default 0: all; parking darkened characters on the Steam Deck). The rest are let go of and parked: their IDs get the null view and are not made
     // again for pool-reading shaders (EDEN_NX2_NVN_RT_PARK=0: made again from storage, zeros); a draw into one or a bound use makes it again and its IDs name it (vka_tex_get)
     if (nc && VKA_ENV("EDEN_NX2_NVN_RT_SUPERSEDE_NAMED", 1) && g_pread_tick + (uint64_t)VKA_ENV("EDEN_NX2_NVN_IDLE_TICKS", 2400) >= g_tick) {
         vka_img **nm = malloc((size_t)nc * sizeof *nm); if (nm) memcpy(nm, c, (size_t)nc * sizeof *nm);
@@ -2267,7 +2267,7 @@ static void superseded_targets(int tight) {
         for (int k = 0; nm && k < nc; k++) if (nm[k]->evmark != 3) nm[nn++] = nm[k];   // (the named ones)
         for (int k = 0; k < m; k++) c[k]->evmark = 0;
         nc = m;
-        const uint64_t keep = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 256) << 20, pidle = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_PARK_IDLE", 2400); uint64_t kb = 0;
+        const uint64_t keep = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_KEEP_MB", 0) << 20, pidle = (uint64_t)VKA_ENV("EDEN_NX2_NVN_RT_PARK_IDLE", 2400); uint64_t kb = 0;
         if (keep && nn) qsort(nm, (size_t)nn, sizeof *nm, used_desc_cmp);
         g_rt_kept_now_n = g_rt_kept_now_b = 0;
         const int park_pct = VKA_ENV("EDEN_NX2_NVN_RT_PARK_COVER_PCT", 90);
