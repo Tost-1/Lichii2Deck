@@ -791,14 +791,10 @@ int vka_mem_budget(uint64_t *usage, uint64_t *budget) {   // the host's device-l
 // frame), read anywhere through vka_mem_pressure. The first Deck run of Ocarina of Time grew to 105 % of the heaps and 195 % of the host's budget with nothing holding back,
 // until the kernel had no memory for a submission and the device was lost. Over EDEN_NX2_NVN_TIGHT_PCT (default 80) the replay is tight (vka_mem_tight): no 256 MiB
 // image blocks, superseded targets and idle images let go of sooner, large ASTC textures without their finest level (vka_tex.c, vka_imgmem.c)
-// On an integrated GPU only the heaps count (EDEN_NX2_NVN_TIGHT_HOST, default -1: 1 also the host's budget, 0 only the heaps on any GPU): the host's fixed 4 GiB cap
-// kept the Steam Deck tight for good (134 % of it with the heaps at 67 %), and with it every saving that costs time. A discrete GPU's heaps include system memory, so
-// there the host's budget (its device-local heap) counts too
+// On an integrated GPU only the heaps count: the host's fixed 4 GiB cap kept the Steam Deck tight for good (134 % of it with the heaps at 67 %), and with it every
+// saving that costs time. A discrete GPU's heaps include system memory, so there the host's budget (its device-local heap) counts too
 static _Atomic int g_press, g_press_host; static _Atomic uint64_t g_heap_use, g_heap_bud, g_host_use, g_host_bud;
-static int host_counts(uint64_t heap_budget) {
-    const int h = VKA_ENV("EDEN_NX2_NVN_TIGHT_HOST", -1);
-    return !heap_budget || h > 0 || (h < 0 && !vka_integrated());
-}
+static int host_counts(uint64_t heap_budget) { return !heap_budget || !vka_integrated(); }
 static void heaps_read(VkPhysicalDeviceMemoryProperties2 *p, VkPhysicalDeviceMemoryBudgetPropertiesEXT *b) {   // (no budget: zeros)
     static PFN_vkGetPhysicalDeviceMemoryProperties2 get; if (!get && g_adopt.get_instance_proc_addr) get = (PFN_vkGetPhysicalDeviceMemoryProperties2)g_adopt.get_instance_proc_addr(g_adopt.instance, "vkGetPhysicalDeviceMemoryProperties2");
     *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT}; *p = (VkPhysicalDeviceMemoryProperties2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, b};
@@ -905,7 +901,7 @@ int vka_small_device(void) {
         uint64_t dl = 0; for (uint32_t i = 0; i < V.memp.memoryHeapCount; i++) if (V.memp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) dl += V.memp.memoryHeaps[i].size;
         s = vka_integrated() || dl < (uint64_t)VKA_ENV("EDEN_NX2_NVN_SMALL_MB", 6144) << 20;
         VLOG("%s device (%s, device-local heaps %.0f MiB): %s", s ? "small" : "large", vka_integrated() ? "integrated" : "discrete", dl / 1048576.0,
-             s ? "large ASTC textures are made without their finest level (EDEN_NX2_NVN_TEX_TRIM)" : "ASTC textures keep every level unless memory is tight");
+             s ? "large ASTC textures are made without their finest level" : "ASTC textures keep every level unless memory is tight");
     }
     return s;
 }

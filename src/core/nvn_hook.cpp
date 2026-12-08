@@ -951,13 +951,11 @@ void LogStubCensus(State& state, u64 present) {
 // While the presenter learns the display's refresh from present waits (VideoCore::DisplayCadence),
 // the interval is the whole number of refresh periods nearest it (3 at 30 fps on a 90 Hz display, 2
 // at 45), and the deadlines follow the display's phase so each frame is queued in the middle of its
-// vblank's window. EDEN_NX2_NVN_PACE=0: not held, as before; EDEN_NX2_NVN_PACE_ALIGN=0: the limit's
-// own interval, no phase. Both read at each present (live through EDEN_NX2_NVN_CTL). Every 10 s:
-// the intervals between its presents.
-// Ocarina of Time's title movie is not held (EDEN_NX2_NVN_PACE_MOVIE=0, live: held as before): the
-// game draws it as fast as it can (60-90 fps on the normal renderer), and the hold kept it at the
-// 30 Hz limit. The movie is the replay meeting the movie network's first pass, the key the movie
-// copy uses, in the last quarter second; the hold starts again with the frames after it.
+// vblank's window. Every 10 s: the intervals between its presents.
+// Ocarina of Time's title movie is not held: the game draws it as fast as it can (60-90 fps on the
+// normal renderer), and the hold kept it at the 30 Hz limit. The movie is the replay meeting the
+// movie network's first pass, the key the movie copy uses, in the last quarter second; the hold
+// starts again with the frames after it.
 int LiveSwitch(const char* name, int fallback) {
     const char* const value = std::getenv(name);
     return value != nullptr && *value != '\0' ? std::atoi(value) : fallback;
@@ -969,25 +967,22 @@ void PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
     const std::chrono::nanoseconds interval{1'000'000'000LL / hz};
     // (not held with the speed limit off or at another speed: the limit's cadence is for 100 %)
     const bool full_speed = Settings::SpeedLimitEnabled() && Settings::SpeedLimit() == 100;
-    const bool movie =
-        LiveSwitch("EDEN_NX2_NVN_PACE_MOVIE", 1) != 0 && nvn_direct_movie_age_ms() < 250;
-    const bool on = LiveSwitch("EDEN_NX2_NVN_PACE", 1) != 0 && full_speed && !movie;
-    const bool align = LiveSwitch("EDEN_NX2_NVN_PACE_ALIGN", 1) != 0;
-    VideoCore::DisplayCadence::SetWanted(on && align && !paced);
+    const bool movie = nvn_direct_movie_age_ms() < 250;
+    const bool on = full_speed && !movie;
+    VideoCore::DisplayCadence::SetWanted(on && !paced);
     // Whole periods of the display: within 3 % of the interval, else the interval as it is
     const auto period = VideoCore::DisplayCadence::Period();
     const long long periods =
         period.count() > 0 ? std::llround(static_cast<double>(interval.count()) /
                                           static_cast<double>(period.count()))
                            : 0;
-    const bool aligned = align && periods >= 1 &&
+    const bool aligned = periods >= 1 &&
                          std::llabs(interval.count() - periods * period.count()) * 100 <=
                              interval.count() * 3;
     // The presenter holds each composite into its slot on the display's grid while the cadence is
     // whole vblanks (PresentManager::HoldForGrid) and steers these deadlines by its corrections
-    // instead of the queue phase's. EDEN_NX2_NVN_PACE_GRID=0 (live): not held, as before.
-    const bool grid_asked = LiveSwitch("EDEN_NX2_NVN_PACE_GRID", 1) != 0;
-    const bool grid = on && aligned && !paced && grid_asked;
+    // instead of the queue phase's.
+    const bool grid = on && aligned && !paced;
     VideoCore::DisplayCadence::SetGrid(grid ? static_cast<int>(periods) : 0);
     if (auto line = state.present_intervals.Note(now, interval)) {
         const auto counts = VideoCore::DisplayCadence::TakeGridCounts();
@@ -1002,13 +997,11 @@ void PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
                                                      .count() /
                                                  static_cast<double>(counts.held)
                                            : 0.0)
-            : on && aligned && !paced ? std::string{"; EDEN_NX2_NVN_PACE_GRID=0"}
-                                      : std::string{};
+            : std::string{};
         const std::string cadence =
             !on || paced ? std::string{}
             : aligned    ? fmt::format(", every {} vblanks of the display's {:.2f} Hz", periods,
                                        1e9 / static_cast<double>(period.count()))
-            : !align     ? std::string{", EDEN_NX2_NVN_PACE_ALIGN=0"}
             : period.count() > 0
                 ? fmt::format(", not a whole number of the display's {:.2f} Hz vblanks",
                               1e9 / static_cast<double>(period.count()))
@@ -1024,10 +1017,9 @@ void PaceDirectStart(State& state, Service::Nx2PresentBookkeeping& present, bool
                      : 0.0,
                  state.start_resets, state.start_slips,
                  std::chrono::duration<double, std::milli>(state.start_corrected).count(),
-                 on            ? "EDEN_NX2_NVN_PACE on"
-                 : movie      ? "not held: the title movie (EDEN_NX2_NVN_PACE_MOVIE)"
-                 : full_speed ? "EDEN_NX2_NVN_PACE=0"
-                              : "not held: the speed limit is off or not 100 %",
+                 on      ? "held"
+                 : movie ? "not held: the title movie"
+                         : "not held: the speed limit is off or not 100 %",
                  paced ? ", paced by the speed or FPS limit" : "", cadence, grid_line);
         state.start_holds = state.start_resets = state.start_slips = 0;
         state.start_held = state.start_corrected = {};

@@ -67,14 +67,14 @@ static const char *const g_restart[] = {"DM_VK_VALIDATE", "DM_VK_DRIVER", "DM_VK
 static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S", "DM_VK_HANG_EXIT", "DM_VK_FRAME_RATE", "DM_VK_FRAME_RATE_HOLD", "DM_VK_PCACHE_SAVE_S", "DM_VK_GPL_GIVEUP", "DM_VK_GPL_PROBE", "DM_VK_PREWARM_KEEP", "DM_VK_PRETRANSFORM", "DM_VK_TEX_TRACK",
                                      "DM_VK_CHUNK", "DM_VK_PASS_CLEARS", "DM_VK_PASS_KEEP", "DM_VK_DYN_FILTER", "DM_VK_PROF", "DM_VK_ROWS", "DM_VK_SYNCLOG", "DM_VK_UBWC", "DM_VK_IMG_UPGRADE", "DM_VK_DONE_LAST", "DM_VK_AFF_REPLAY", "DM_VK_AFF_ALL",
                                      "DM_VK_NANSCAN_DUMP", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_BAR_KEEP", "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN",
-                                     "DM_VK_ENC", "DM_VK_TEX_MEMO", "DM_VK_CHUNK_PASS", "EDEN_NX2_NVN_TEX_LOOKUP", "EDEN_NX2_NVN_ENC_SPIN_US", "EDEN_NX2_NVN_ENC_NAP_US", "EDEN_NX2_NVN_ENC_DRAIN",
-                                     "EDEN_NX2_NVN_WALK_PREFETCH", "EDEN_NX2_NVN_PACE", "EDEN_NX2_NVN_PACE_MOVIE", "EDEN_NX2_NVN_PACE_ALIGN", "EDEN_NX2_NVN_PACE_GRID", "EDEN_NX2_NVN_PACE_TRACE", "EDEN_NX2_NVN_DISPLAY_HZ", "EDEN_NX2_NVN_DISPLAY_MAX_HZ", "EDEN_NX2_NVN_RT_TINY_KB",
-                                     "EDEN_NX2_NVN_LET_GO", "EDEN_NX2_NVN_LET_GO_ZERO", "FRITCHII_RT_SUPERSEDE", "FRITCHII_RT_SUPERSEDE_IDLE", "EDEN_NX2_NVN_RT_SUPERSEDE_NAMED",
+                                     "DM_VK_ENC", "DM_VK_TEX_MEMO", "DM_VK_CHUNK_PASS",
+                                     "EDEN_NX2_NVN_PACE_TRACE", "EDEN_NX2_NVN_DISPLAY_HZ", "EDEN_NX2_NVN_RT_TINY_KB",
+                                     "FRITCHII_RT_SUPERSEDE", "FRITCHII_RT_SUPERSEDE_IDLE",
                                      "EDEN_NX2_NVN_RT_COVER_PCT",
-                                     "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
-                                     "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_NVN_TINY_WATCH",
-                                     "EDEN_NX2_NVN_IMEM_AHEAD_MB", "EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB", "EDEN_NX2_NVN_IMEM_ROOM", "EDEN_NX2_NVN_STREAM_WARM",
-                                     "EDEN_NX2_NVN_MESH_ARENA", "EDEN_NX2_NVN_PRE_MERGE", "EDEN_NX2_NVN_PLACE_ASYNC", "EDEN_NX2_NVN_PIN_LAZY", "DM_VK_ZSHARE", "EDEN_NX2_NVN_IMEM_KEEP_MB", "EDEN_NX2_NVN_IMEM_LOW_WATER",
+                                     "EDEN_NX2_NVN_TEX_TRIM_PX",
+                                     "EDEN_NX2_NVN_TINY_WATCH",
+                                     "EDEN_NX2_NVN_IMEM_AHEAD_MB", "EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB",
+                                     "DM_VK_ZSHARE", "EDEN_NX2_NVN_IMEM_KEEP_MB", "EDEN_NX2_NVN_IMEM_LOW_WATER",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 

@@ -1639,10 +1639,10 @@ static void fb_not(const char *why) {
 // handed out on the GPU by the counter words of the slot's, in host memory: 0 the words handed out, 1 the workgroups that did not fit (not drawn), 2 the words asked for.
 // They are read when the slot's fence is done: arenas grow to what a submission asked for and a quarter, at most half the ring. 64 MiB at first: Lichii's own never grew
 // past that in Ocarina of Time on the Steam Deck
-// Lichii, EDEN_NX2_NVN_MESH_ARENA (default 1, live): arenas are sized from the most any of the last 64 to 128 arenas asked for, and a half, in 16 MiB steps, at least
-// 32 MiB and at most three eighths of the ring, so a frame's arena and its other ranges fit beside the previous frame's: a 128 MiB arena in the 256 MiB ring wrapped onto
-// the previous frame's every frame and waited for its fence (7 ms a frame in Ocarina of Time's grass). Past that only when a submission asked for more than that,
-// then up to half the ring (the ring waits come back until the need falls). 0: grow only, as before
+// Lichii: arenas are sized from the most any of the last 64 to 128 arenas asked for, and a half, in 16 MiB steps, at least 32 MiB and at most three eighths of the
+// ring, so a frame's arena and its other ranges fit beside the previous frame's: a 128 MiB arena in the 256 MiB ring wrapped onto the previous frame's every frame and
+// waited for its fence (7 ms a frame in Ocarina of Time's grass). Past that only when a submission asked for more than that, then up to half the ring (the ring
+// waits come back until the need falls)
 static struct { VkDeviceSize off, size; int on; } g_ar;   // this submission's
 static VkDeviceSize g_ar_size, g_ar_slot[NSLOT];   // the next arena's size; the one each slot's submission took (0: none)
 static VkDeviceSize g_ar_hw[2]; static unsigned g_ar_hwn; static uint64_t g_ar_resized;   // the most asked in this and the last window of 64 arenas; sizes changed since the last line
@@ -1668,22 +1668,16 @@ void vka_mesh_fb_sub_begin(unsigned slot) {
     g_ar.on = 0;
     if (g_ar_slot[slot % NSLOT]) {   // what that submission's draws asked of its arena
         uint32_t *c = (uint32_t *)(void *)(g_arc.ptr + (slot % NSLOT) * g_arc_stride);
-        const VkDeviceSize asked = (VkDeviceSize)c[2] * 4, most = mesh_fb_cap() / 2;
+        const VkDeviceSize asked = (VkDeviceSize)c[2] * 4;
         if (asked > g_ar_peak) g_ar_peak = asked;
         g_ar_drop += c[1];
         if (asked > g_ar_hw[0]) g_ar_hw[0] = asked;
         if (++g_ar_hwn == 64) { g_ar_hw[1] = g_ar_hw[0]; g_ar_hw[0] = 0; g_ar_hwn = 0; }
-        if (VKA_ENV("EDEN_NX2_NVN_MESH_ARENA", 1)) {
-            const VkDeviceSize t = ar_fit(g_ar_hw[0] > g_ar_hw[1] ? g_ar_hw[0] : g_ar_hw[1]);
-            if (t != g_ar_size) {
-                if (asked > g_ar_slot[slot % NSLOT] || t > mesh_fb_cap() / 4 || g_ar_size > mesh_fb_cap() / 4)
-                    VLOG("mesh emulation: a submission asked for %.1f MiB of output, arenas %s to %llu MiB", asked / 1048576.0, t > g_ar_size ? "grow" : "shrink", (unsigned long long)(t >> 20));
-                g_ar_size = t; g_ar_resized++;
-            }
-        } else if (asked > g_ar_slot[slot % NSLOT] && g_ar_size < most) {
-            VkDeviceSize b = 1; while (b < asked + asked / 4) b <<= 1;
-            g_ar_size = b < most ? b : most;
-            VLOG("mesh emulation: a submission asked for %.1f MiB of output, arenas grow to %llu MiB", asked / 1048576.0, (unsigned long long)(g_ar_size >> 20));
+        const VkDeviceSize t = ar_fit(g_ar_hw[0] > g_ar_hw[1] ? g_ar_hw[0] : g_ar_hw[1]);
+        if (t != g_ar_size) {
+            if (asked > g_ar_slot[slot % NSLOT] || t > mesh_fb_cap() / 4 || g_ar_size > mesh_fb_cap() / 4)
+                VLOG("mesh emulation: a submission asked for %.1f MiB of output, arenas %s to %llu MiB", asked / 1048576.0, t > g_ar_size ? "grow" : "shrink", (unsigned long long)(t >> 20));
+            g_ar_size = t; g_ar_resized++;
         }
         c[0] = c[1] = c[2] = 0; g_ar_slot[slot % NSLOT] = 0;
     }
@@ -1757,7 +1751,7 @@ static int mesh_arena(VkDescriptorBufferInfo *out, VkDescriptorBufferInfo *cnt) 
         memset(g_arc.ptr, 0, (size_t)(NSLOT * g_arc_stride));
     }
     if (!g_ar.on) {
-        if (!g_ar_size) { const VkDeviceSize m = mesh_fb_cap() / (VKA_ENV("EDEN_NX2_NVN_MESH_ARENA", 1) ? 4 : 2); g_ar_size = (VkDeviceSize)64 << 20 < m ? (VkDeviceSize)64 << 20 : m; }
+        if (!g_ar_size) { const VkDeviceSize m = mesh_fb_cap() / 4; g_ar_size = (VkDeviceSize)64 << 20 < m ? (VkDeviceSize)64 << 20 : m; }
         if (!mesh_fb_room(g_ar_size, V.sb_align ? V.sb_align : 16, &g_ar.off, 1)) return 0;
         g_ar.size = g_ar_size; g_ar.on = 1; g_ar_slot[g_slot] = g_ar_size; g_ar_taken++;
     }
@@ -1827,7 +1821,7 @@ static const char *g_fb_why;
 // Where a draw's steps go: the pass stays open and they go to the phases of the part's pre command buffer (g_pre_pass), or the pass ends and they go in line,
 // a barrier after each (fb_bar). 1 = the pre command buffer
 // Lichii, DM_VK_MESH_PRE=2: a draw whose pass has no pre command buffer (not foreseen, rp_begin) ends the pass if it is open and splits the part there: its compute
-// and that of the pass's next emulated draws go before the pass, which costs one pass end at most, not one a draw. DM_VK_MESH_PRE_MISS=0 (live): in line instead
+// and that of the pass's next emulated draws go before the pass, which costs one pass end at most, not one a draw
 static const p_set_rt *g_fb_rt; static int g_fb_has_rt;   // the targets of the draw in progress (vka_draw)
 static int fb_where(void) {
     VkCommandBuffer vka_pre_cb(void); int vka_pre_split(void);
@@ -1840,7 +1834,7 @@ static int fb_where(void) {
         const int want = !open && pk_want(pk_bit(g_fb_rt, g_fb_has_rt, 0));
         if (open) { g_fb_splits++; g_fb_reopen = 1; }
         vka_rp_end();
-        if ((want || VKA_ENV("DM_VK_MESH_PRE_MISS", 1)) && vka_pre_split() && vka_pre_cb()) {
+        if (vka_pre_split() && vka_pre_cb()) {
             if (want) g_pk_made++; else { g_pk_miss++; g_pk_miss_end += open; }
             g_pre_next = 1; g_fb_pre++; return 1;
         }
@@ -1860,8 +1854,7 @@ static void fb_inval(int pre) { if (!pre) { vka_dyn_invalidate(); return; } g_pd
 // Lichii: a mesh draw with a task program (as Lichii's own emulation, vk_graphics_pipeline.cpp): the task program's compute shader writes each task workgroup's payload,
 // its mesh workgroup count at word 1 (fb->payload_words words a workgroup); vulkan_nvn_direct_mesh_tasks.comp sums the counts into each task's first mesh workgroup and
 // the mesh dispatch's and the draw's arguments, and takes their output from the arena; the mesh program's compute shader runs that many workgroups, each finding its task
-// and payload by those sums. An indirect draw's task count is the GPU's (vulkan_nvn_direct_mesh_args.comp, at most MESH_FB_MAX_TASKS). EDEN_NX2_NVN_MESH_TASK=0: such
-// draws are not emulated
+// and payload by those sums. An indirect draw's task count is the GPU's (vulkan_nvn_direct_mesh_args.comp, at most MESH_FB_MAX_TASKS). Not with native mesh shaders
 enum { MESH_FB_MAX_TASKS = 4096 };
 static int mesh_fb_task(const vka_dstate *d, const vka_mesh_fb *fb, const p_draw *dw) {
     const VkDeviceSize pw = (VkDeviceSize)fb->payload_words * 4, al = V.sb_align ? V.sb_align : 16;
@@ -2027,10 +2020,10 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
         { static int st = -1, sp = -1; if (st < 0) { st = (int)VKA_ENV("DM_VK_SKIP_TASK", 0); sp = (int)VKA_ENV("DM_VK_SKIP_MESHPRIM", 0); }   // diagnostics: mesh draws with a task program / per-primitive outputs skipped
           if ((st && sh[6]) || (sp && ((sh[7]->e->flags & DMSH_VK_F_MESH_PRIM) || (sh[1] && (sh[1]->e->flags & DMSH_VK_F_MESH_PRIM))))) { g_skipped++; return; } }   // DM_VK_SKIP_TASK=1: mesh draws with a task program skipped (diagnostic)
         static int fb_on = -1; if (fb_on < 0) fb_on = (int)VKA_ENV("DM_VK_MESH_FB", 1);   // Fritchii: the mesh emulation (above vka_draw)
-        // Lichii, EDEN_NX2_NVN_MESH_TASK: programs with a task program emulated too (mesh_fb_task); default on without native mesh shaders, where they are not drawn otherwise
-        static int task_on = -1; if (task_on < 0) task_on = (int)VKA_ENV("EDEN_NX2_NVN_MESH_TASK", !V.mesh);
+        // Lichii: programs with a task program emulated too (mesh_fb_task) without native mesh shaders, where they are not drawn otherwise
+        const int task_on = !V.mesh;
         if (fb_on) {
-            const char *no = sh[6] && !task_on ? "a task program (EDEN_NX2_NVN_MESH_TASK=0)" : (sh[7]->e->flags & DMSH_VK_F_MESH_PRIM) ? "per-primitive outputs" : (sh[1] && (sh[1]->e->flags & DMSH_VK_F_MESH_PRIM)) ? "a pixel shader with per-primitive inputs"
+            const char *no = sh[6] && !task_on ? "a task program" : (sh[7]->e->flags & DMSH_VK_F_MESH_PRIM) ? "per-primitive outputs" : (sh[1] && (sh[1]->e->flags & DMSH_VK_F_MESH_PRIM)) ? "a pixel shader with per-primitive inputs"
                            : dw->prim != NVN_PRIM_MESH ? "a 3D mesh draw" : dw->ind && (dw->mdi_cnt || dw->mdi_max > 1) ? "a multi-draw" : NULL;
             if (!no) {   // DM_VK_MESH_FB_SKIP=<keys>: those mesh programs drawn natively (to find one the emulation draws wrong)
                 // Default with native mesh shaders: Ocarina of Time's fern, whose depth prepass (a934ed1af79131cc) and colour pass with an equal depth test (edeefae4c37b0257)
@@ -2385,7 +2378,7 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
 // linear blit when the network upscales (the scene image larger than the tonemapped one). The three passes before it are skipped only while last frame's replacement
 // worked and the same images still take it (a failed replacement runs the whole chain next frame).
 // Keys are the translated compute shaders' (game build E0F3CCFA...). FRITCHII_OOT_BYPASS=0 / 1 overrides the setting. Lichii: with the setting left at its default
-// (Game, not set for the game itself) it is on with an integrated GPU (the Deck: frames over 36.7 ms 22 % -> 4 %); EDEN_NX2_OOT_NOSHARP_IGPU=0 follows the setting alone
+// (Game, not set for the game itself) it is on with an integrated GPU (the Deck: frames over 36.7 ms 22 % -> 4 %)
 #define OOT_PRE 0xf8965bffbdf51d78ull
 #define OOT_NET 0x8df148d58b7cbe8eull
 #define OOT_NET2 0xfa3033d05c0a41d6ull   // the network as this game build on the Deck translates it (in the same place of the chain)
@@ -2404,7 +2397,7 @@ static int oot_bypass(uint64_t key) {
         int fritchii_oot_no_sharpening(void); int vka_integrated(void);
         const char *why = "FRITCHII_OOT_BYPASS"; on = (int)VKA_ENV("FRITCHII_OOT_BYPASS", -1);
         if (on < 0) { why = "the setting"; on = fritchii_oot_no_sharpening(); }
-        if (on < 0) { why = "the default with an integrated GPU"; on = VKA_ENV("EDEN_NX2_OOT_NOSHARP_IGPU", 1) && vka_integrated(); }
+        if (on < 0) { why = "the default with an integrated GPU"; on = vka_integrated(); }
         if (on) VLOG("Ocarina of Time: No sharpening (%s): the anti-aliasing network is replaced by a copy", why);
     }
     if (!on || (key != OOT_PRE && key != 0xd17eefaff4f0bc23ull && key != 0xa335c1db6270c355ull && key != OOT_NET && key != OOT_NET2)) return 0;
@@ -2560,9 +2553,9 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
       if (on) { void vka_cs_probe_dump(VkCommandBuffer, uint64_t, int, vka_img *const *, const int *, int);
                 for (int i = 0; i < g_wk.n[5] && pn < 32; i++) if (g_wk.r[5][i].tid && (g_wk.r[5][i].what == VKA_R_TEX || g_wk.r[5][i].what == VKA_R_IMG)) { pims[pn] = vka_tex_id_img(g_wk.r[5][i].tid, g_cb); pbs[pn++] = (int)g_wk.r[5][i].binding; }
                 int vka_probe_turn(uint64_t, int); if (!vka_probe_turn(sh[5]->key, 0)) pn = 0; else { vka_cs_probe_dump(g_cb, sh[5]->key, 0, pims, pbs, pn); if (!pn) pn = -1; } } }   // (-1: its turn, no images)
-    // Lichii: a dispatch's own textures are made now, never held back for the streaming budget (EDEN_NX2_NVN_STREAM_CS_WAIT=1: as a draw's): a compute pass that
+    // Lichii: a dispatch's own textures are made now, never held back for the streaming budget: a compute pass that
     // writes a volume or table the next frames read (fog, exposure) keeps what it computed from a texture's zeros
-    vka_tex_nowait = !VKA_ENV("EDEN_NX2_NVN_STREAM_CS_WAIT", 0);
+    vka_tex_nowait = 1;
     if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { vka_tex_nowait = 0; g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
     vka_tex_nowait = 0;
     VkDescriptorBufferInfo pbuf[16]; int pbb[16], pnb = 0;   // Fritchii, FRITCHII_CS_PROBE: the storage buffers, dumped before and after

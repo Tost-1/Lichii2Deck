@@ -55,13 +55,12 @@ extern "C" int fritchii_oot_no_sharpening(void) {
 // Ocarina of Time's movies: the bilinear copy in place of the game's movie network, as the normal
 // renderer always draws them (kepler_compute.cpp) and upstream's Automatic picks for the replay,
 // whose tensor operations are emulated (the Deck: about 100 ms of GPU a title screen frame).
-// EDEN_NX2_NVN_OOT_MOVIE_COPY=0 runs the game's network; EDEN_NX2_OOT_MOVIE_NETWORK=0/1 overrides both
+// EDEN_NX2_OOT_MOVIE_NETWORK=1 runs the game's network (0: the copy)
 extern "C" int fritchii_oot_movie_bilinear(void) {
     if (Settings::GetCurrentProgramID() != VideoCommon::OotNetwork::ProgramId) return 0;
     const char* const env = std::getenv("EDEN_NX2_OOT_MOVIE_NETWORK");
     if (env != nullptr && (env[0] == '0' || env[0] == '1')) return env[0] == '0';
-    const char* const copy = std::getenv("EDEN_NX2_NVN_OOT_MOVIE_COPY");
-    return copy == nullptr || copy[0] != '0';
+    return 1;
 }
 
 // Ocarina of Time is running (the replay's defaults for it, such as vka_imgmem.c's image memory made ahead)

@@ -27,14 +27,13 @@ typedef struct iblock { struct iblock *next; VkDeviceMemory dm; uint32_t type, l
 // Lichii: images with attachment use (render targets, and the few uncompressed textures that may be drawn into) take blocks of their own (vka_imem_rt). Ocarina of
 // Time makes hundreds of targets at an area change and lets them go together, while its textures live on: in shared blocks the targets' room stayed allocated around
 // the textures left in each block (225-940 MiB free in blocks on the Steam Deck, blocks under half used holding idle targets beside live textures). Apart, the targets'
-// blocks empty together and go back to the driver. EDEN_NX2_NVN_IMEM_RT_BLOCKS=0 (live, for the images made from then on): one set of blocks for all, as before
+// blocks empty together and go back to the driver
 static iblock *g_blocks[4 * VK_MAX_MEMORY_TYPES];   // by (memory type * 2 + size class (0: 64 MiB blocks, 1: 256 MiB blocks)) * 2 + kind (1: attachment use)
 static pthread_mutex_t g_imu = PTHREAD_MUTEX_INITIALIZER;
 // Stats (under g_imu): blocks, images in blocks (count, units' bytes, the images' own sizes), dedicated allocations (count, bytes), blocks freed, block allocations that failed;
 // Lichii: blocks' and runs' bytes by kind
 static struct { uint64_t blocks, runs, run_bytes, req_bytes, ded, ded_bytes, freed, fail, block_bytes, kb[2], kr[2]; } S;
 _Thread_local int vka_imem_rt;
-static int rt_blocks(void) { return VKA_ENV("EDEN_NX2_NVN_IMEM_RT_BLOCKS", 1) != 0; }   // (a block keeps its list: one made before a change is freed into it)
 _Atomic uint64_t vka_imem_allocs[2];   // Lichii: allocations begun, ended (vka_sub_mark)
 static VkResult alloc_mem(const VkMemoryAllocateInfo *ai, VkDeviceMemory *dm) {
     atomic_fetch_add_explicit(&vka_imem_allocs[0], 1, memory_order_relaxed);
@@ -90,18 +89,17 @@ static int take_best(uint32_t list, uint32_t n, uint32_t al, const VkMemoryRequi
 // Fritchii: one spare block per memory type and size class, allocated ahead on a thread of its own (FRITCHII_IMEM_SPARE=0: off). A camera turn in Ocarina of Time streams
 // ~3 GB of textures in a few seconds: each new 256 MiB block's vkAllocateMemory held up the replay thread. A list that takes its spare asks for the next one
 // Lichii: spares also while memory is tight (they were off then, and the Steam Deck was tight for good: single 64 MiB allocations held the replay thread for up to
-// 1.4 s while the kernel found the pages), EDEN_NX2_NVN_IMEM_SPARES (live, default 1, at most 4) a list. A list asks for them at its first new block and again as soon as
-// one is taken. With none ready, a texture that may wait for the streaming budget waits for one instead (vka_imem_may_wait: vka_imem_bind returns VK_NOT_READY, and
-// vka_tex.c holds every such texture back until the spare is there, vka_imem_waiting); an image that cannot wait takes the spare being made if one is (counted), else
-// allocates in line (counted: "in line" in the stats and the slow-frame line). EDEN_NX2_NVN_SPARES_TIGHT=0: none while memory is tight, as before; EDEN_NX2_NVN_IMEM_WAIT=0:
-// no image waits for a spare, not even for one being made (in line, as before)
+// 1.4 s while the kernel found the pages), one a list. A list asks for it at its first new block and again as soon as it is taken. With none ready, a texture
+// that may wait for the streaming budget waits for one instead (vka_imem_may_wait: vka_imem_bind returns VK_NOT_READY, and vka_tex.c holds every such texture back
+// until the spare is there, vka_imem_waiting); an image that cannot wait takes the spare being made if one is (counted), else allocates in line (counted: "in line"
+// in the stats and the slow-frame line)
 enum { NSPARE = 4, NLIST = 2 * VK_MAX_MEMORY_TYPES };
 static iblock *g_spare[NLIST][NSPARE]; static int g_nspare[NLIST]; static uint64_t g_spare_size[NLIST]; static uint8_t g_spare_want[NLIST], g_spare_busy[NLIST], g_spare_mw[NLIST];
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_scv = PTHREAD_COND_INITIALIZER, g_sdone = PTHREAD_COND_INITIALIZER; static int g_spare_thr;
 static _Atomic int g_mwait;   // lists a texture is waiting on (g_spare_mw set)
 static struct { uint64_t made, made_ns, made_max, taken, failed, inl, inl_ns, inl_max, waits, wait_ns, held; } SP;   // (under g_smu, inl under g_imu)
 _Thread_local int vka_imem_may_wait, vka_imem_refused;
-static int spares_want(void) { int n = VKA_ENV("EDEN_NX2_NVN_IMEM_SPARES", 1); return n < 0 ? 0 : n > NSPARE ? NSPARE : n; }
+static int spares_want(void) { return 1; }
 static void mw_clear(int l) { if (g_spare_mw[l]) { g_spare_mw[l] = 0; atomic_fetch_sub(&g_mwait, 1); } }   // (caller holds g_smu)
 // Lichii: image memory made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB, live; default 3712 for Ocarina of Time on a small device, else 0): 64 MiB blocks of the memory type of the
 // first block asked for, made by the spare thread from then on while the system has more than EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB (live, default 2048) available, and taken
@@ -154,11 +152,11 @@ static void pool_landed(uint32_t type) {   // a block for the pool made or not (
     for (int l = 0; l < NLIST; l++) if ((uint32_t)l / 2 == type) mw_clear(l);
     pthread_cond_broadcast(&g_sdone);
 }
-// Lichii: room made before a block allocation of the spare thread while the system's available memory is low (EDEN_NX2_NVN_IMEM_ROOM, live, default 1): the block's size of
+// Lichii: room made before a block allocation of the spare thread while the system's available memory is low: the block's size of
 // anonymous memory written and given back, so the kernel reclaims for it here, before amdgpu takes the lock its submissions wait for, and finds the block's pages free
 static struct { uint64_t n, ns; } RM;   // (under g_smu)
 static uint64_t room_make(uint64_t bytes) {   // the time it took (0: not made)
-    if (VKA_ENV("EDEN_NX2_NVN_IMEM_ROOM", 1) <= 0 || !vka_mem_sys_low()) return 0;
+    if (!vka_mem_sys_low()) return 0;
     const uint64_t t0 = now_ns();
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return 0;
@@ -238,8 +236,7 @@ static iblock *spare_take(uint32_t list, uint64_t bsize, uint64_t need, int *wai
     static int on = -1; if (on < 0) on = (int)VKA_ENV("FRITCHII_IMEM_SPARE", 1);
     *wait = 0; *pooled = 0;
     { iblock *a = ahead_take(list / 2, need); if (a) { *pooled = 1; return a; } }
-    if (!on || !spares_want() || (vka_mem_tight() && !VKA_ENV("EDEN_NX2_NVN_SPARES_TIGHT", 1))) return NULL;
-    const int wait_on = VKA_ENV("EDEN_NX2_NVN_IMEM_WAIT", 1) != 0;
+    if (!on) return NULL;
     pthread_mutex_lock(&g_smu);
     spare_thread();
     // (Lichii: the spare thread makes or is about to make the pool's next block, which serves this list: no spare of the list's own beside it)
@@ -251,7 +248,7 @@ static iblock *spare_take(uint32_t list, uint64_t bsize, uint64_t need, int *wai
         if (!g_spare_mw[list]) { g_spare_mw[list] = 1; atomic_fetch_add(&g_mwait, 1); }
         SP.held++; pthread_mutex_unlock(&g_smu); *wait = 1; return NULL;
     }
-    if (!g_nspare[list] && (g_spare_busy[list] || pool_on) && wait_on) {   // one is being made: waited for (no second allocation beside it)
+    if (!g_nspare[list] && (g_spare_busy[list] || pool_on)) {   // one is being made: waited for (no second allocation beside it)
         const uint64_t t0 = now_ns();
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 5;
         while (!g_nspare[list] && !(b = pool_pop(type, need)) && (g_spare_busy[list] || g_pool_busy || (pool_on && refill_want())))
@@ -295,7 +292,7 @@ VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *m
     if (al & (al - 1)) return dedicated(img, type, mr, m);   // (Vulkan alignments are powers of two)
     // (Lichii: large images take 64 MiB blocks too while memory is tight: a new 256 MiB block is mostly room no image uses yet. Also while the system's available
     // memory is low, vka_mem_sys_low: the Steam Deck's heaps stayed under the tight mark while it swapped, with a 256 MiB spare block and 256 MiB blocks)
-    const uint32_t sl = type * 2 + (mr->size >= VKA_IMEM_MAX), list = sl * 2 + (vka_imem_rt && rt_blocks()); uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
+    const uint32_t sl = type * 2 + (mr->size >= VKA_IMEM_MAX), list = sl * 2 + (vka_imem_rt != 0); uint64_t bsize = mr->size >= VKA_IMEM_MAX && !vka_mem_tight() && !vka_mem_sys_low() ? BIG_BLOCK : BLOCK;
     // (Lichii: while the system's available memory is low, the small images' blocks and their spare are EDEN_NX2_NVN_LOW_BLOCK_MB, default 32: a block allocated then
     // waits for the kernel to find its pages, and the Steam Deck's submits stalled behind it, up to 0.8 s for 64 MiB. Every image under VKA_IMEM_MAX fits any of them;
     // the large images keep 64 MiB blocks. 0 or 64: as before)
@@ -416,9 +413,9 @@ void vka_imem_stats(char *o, size_t n) {
              (unsigned long long)S.blocks, S.block_bytes / 1048576.0, (unsigned long long)S.freed, S.req_bytes / 1048576.0, (unsigned long long)S.runs,
              (S.run_bytes - S.req_bytes) / 1048576.0, ((double)S.block_bytes - S.run_bytes) / 1048576.0, (unsigned long long)S.ded, S.ded_bytes / 1048576.0);
     if (S.fail) { size_t l = strlen(o); snprintf(o + l, n - l, "; %llu block allocations failed (those images dedicated)", (unsigned long long)S.fail); }
-    { size_t l = strlen(o);   // Lichii: by kind (EDEN_NX2_NVN_IMEM_RT_BLOCKS)
-      snprintf(o + l, n - l, "; blocks of attachable images %.0f MiB (%.1f free), of the others %.0f MiB (%.1f free)%s", S.kb[1] / 1048576.0, ((double)S.kb[1] - S.kr[1]) / 1048576.0,
-               S.kb[0] / 1048576.0, ((double)S.kb[0] - S.kr[0]) / 1048576.0, rt_blocks() ? "" : " (EDEN_NX2_NVN_IMEM_RT_BLOCKS=0: one set)"); }
+    { size_t l = strlen(o);   // Lichii: by kind (vka_imem_rt)
+      snprintf(o + l, n - l, "; blocks of attachable images %.0f MiB (%.1f free), of the others %.0f MiB (%.1f free)", S.kb[1] / 1048576.0, ((double)S.kb[1] - S.kr[1]) / 1048576.0,
+               S.kb[0] / 1048576.0, ((double)S.kb[0] - S.kr[0]) / 1048576.0); }
     {   // Lichii: the blocks made ahead and the ones the replay waited for or made in line
         pthread_mutex_lock(&g_smu); size_t l = strlen(o);
         snprintf(o + l, n - l, "; spare blocks: %llu made ahead in %.0f ms (longest %.1f ms), %llu taken, %llu failed; textures held back for one %llu times; waited for one being made %llu times "
@@ -426,7 +423,7 @@ void vka_imem_stats(char *o, size_t n) {
                  (unsigned long long)SP.failed, (unsigned long long)SP.held, (unsigned long long)SP.waits, SP.wait_ns / 1e6, (unsigned long long)SP.inl, SP.inl_ns / 1e6, SP.inl_max / 1e6);
         static const char *const stop[] = {"", "; stopped at the floor (EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB), ", "; stopped: memory tight", "; stopped: an allocation failed"};
         char sa[64] = ""; if (AH.stop == 1) snprintf(sa, sizeof sa, "%.0f MiB available", AH.stop_avail / 1048576.0);
-        l = strlen(o);   // Lichii: the blocks made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB) and the room made before blocks (EDEN_NX2_NVN_IMEM_ROOM)
+        l = strlen(o);   // Lichii: the blocks made ahead (EDEN_NX2_NVN_IMEM_AHEAD_MB) and the room made before blocks
         snprintf(o + l, n - l, "; made ahead: %llu blocks (%.0f MiB of %.0f) in %.0f ms (longest %.1f ms), taken %llu, %.0f MiB untaken, given back %llu%s%s; room made before a block %llu times in %.0f ms",
                  (unsigned long long)AH.made, AH.bytes / 1048576.0, ahead_target() / 1048576.0, AH.ns / 1e6, AH.max / 1e6, (unsigned long long)AH.taken, vka_imem_ahead_bytes() / 1048576.0,
                  (unsigned long long)AH.back, stop[AH.stop & 3], sa, (unsigned long long)RM.n, RM.ns / 1e6);

@@ -1020,7 +1020,7 @@ static int addr_nw(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off
     if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->lo + g->boff; if (bda) *bda = g->bda ? g->bda + (addr - g->lo) : 0; }
     return ok;
 }
-// Lichii: a miss over a pool whose placement is queued (EDEN_NX2_NVN_PLACE_ASYNC) waits for it and looks again: the game had the address before it handed the command over.
+// Lichii: a miss over a pool whose placement is queued (placer_main) waits for it and looks again: the game had the address before it handed the command over.
 // It looks again whether it waited or not: the placer may have placed the pool and taken the ask off the queue between the miss and the wait
 int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
     if (addr_nw(addr, len, buf, off, bda)) return 1;
@@ -1074,7 +1074,7 @@ static int va_map(uintptr_t lo, uintptr_t hi, const void *phys);
 void mtl_pool_alias(const void *va, uint64_t n, const void *phys) {
     uintptr_t lo = key((uintptr_t)va), hi = lo + n, pk = key((uintptr_t)phys);
     if (!vka_ok() || !n) return;
-    const int vr = va_map(lo, hi, phys);   // Lichii: 1 = left to the GPU's asks (EDEN_NX2_NVN_PIN_LAZY); 0 = a virtual pool's range placed now, as below, under g_vrs
+    const int vr = va_map(lo, hi, phys);   // Lichii: 1 = left to the GPU's asks (pin_lazy); 0 = a virtual pool's range placed now, as below, under g_vrs
     if (vr > 0) return;
     if (phys) pool_need(phys, n, "a virtual pool's mapping", 0);   // (the physical pool placed first, here and now: the alias names its segment)
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
@@ -1266,9 +1266,9 @@ static void pool_need(const void *addr, uint64_t len, const char *why, int may_q
     negent *ng = &t_neg[(a >> 16) & (NNEG - 1)];
     uint64_t gen = atomic_load_explicit(&g_lzgen, memory_order_acquire);
     if (ng->gen == gen && a >= ng->a && e <= ng->e) return;
-    // Lichii: on the game's threads the pools left to place are queued for the placer thread (EDEN_NX2_NVN_PLACE_ASYNC). Imports only: the guest's pages stay where
+    // Lichii: on the game's threads the pools left to place are queued for the placer thread. Imports only: the guest's pages stay where
     // they are, so the CPU sees no change and only the GPU's lookups need the placement (they wait for it: vka_addr, vka_mem_chunks)
-    if (may_queue && !vka_on_replay && !t_bg && V.host_import && VKA_ENV("EDEN_NX2_NVN_PLACE_ASYNC", 1)) {
+    if (may_queue && !vka_on_replay && !t_bg && V.host_import) {
         uintptr_t wlo = UINTPTR_MAX, whi = 0;   // the pools it may place
         pthread_mutex_lock(&g_pmu);
         for (int i = 0; i < g_npool; i++) if (g_pool[i].lazy && g_pool[i].mem < e && a < g_pool[i].mem + (g_pool[i].size ? g_pool[i].size : 1) && !parts_placed(&g_pool[i], a, e)) {
@@ -1346,15 +1346,15 @@ static int need_sync(uintptr_t a, uintptr_t e, const char *why, negent *ng, uint
 }
 // ---------- Placing off the game's threads (Lichii) ----------
 // A pool was placed inside the game's NVN call that first gave the GPU an address in it: on the Steam Deck an import costs about 0.65 ms a MiB (udmabuf, pin,
-// vkAllocateMemory), and Ocarina of Time's file select places a 149 MiB pool in its first frame (95 ms of a 189 ms frame). EDEN_NX2_NVN_PLACE_ASYNC=1 (default, live):
+// vkAllocateMemory), and Ocarina of Time's file select places a 149 MiB pool in its first frame (95 ms of a 189 ms frame). Now
 // the ask is queued for the placer thread and the call returns at once. Nothing on the CPU needs the placement (an import leaves the guest's pages where they are);
 // the GPU reaches a pool only through a lookup or the raw global memory table, and both wait for it:
 // - a lookup that misses (vka_addr, vka_addr_run) over the pools a queued ask may place waits until that ask is done and looks again. The game had the address before
 //   it handed over the command that uses it, so the ask is in the queue by then
 // - vka_mem_chunks waits for every ask queued before the submission being recorded (its ticket: vka_mem_place_ticket at the push, vka_mem_place_upto at the replay).
 //   gmem_map builds its kept table again when the ask now due (vka_mem_place_due) is newer than the last one the table holds
-// Kept on the calling thread: the replay thread's own asks, a virtual pool's mapping placed whole (mtl_pool_alias reads the segments at once; its pages left pending by
-// EDEN_NX2_NVN_PIN_LAZY are queued as asks are, see below), the placer's and the ahead thread's, and
+// Kept on the calling thread: the replay thread's own asks, a virtual pool's mapping placed whole (mtl_pool_alias reads the segments at once; its pages left pending
+// are queued as asks are, see below), the placer's and the ahead thread's, and
 // every ask with placed maps (the Android swap). A pool finalized while queued is not in the table when the placer gets to it; one being placed holds mtl_pool_del until
 // it is (as for any placement on another thread). Waits are counted (the slow-frame line's `pool placement`, the 10 s line). The teardown stops the placer and joins it
 // (aq_stop: the placement it is in ends, the asks left are dropped) before the table goes
@@ -1398,7 +1398,7 @@ static int aq_push(uintptr_t a, uintptr_t e, uintptr_t wlo, uintptr_t whi, const
     pthread_mutex_lock(&g_amu);
     if (!g_aq_thr && !g_aq_stop) {
         g_aq_thr = pthread_create(&g_aq_t, NULL, placer_main, NULL) ? -1 : 1;
-        if (g_aq_thr > 0) VLOG("memory pools are placed on a thread of their own: the game's NVN calls queue them and return (EDEN_NX2_NVN_PLACE_ASYNC=0: in the call)");
+        if (g_aq_thr > 0) VLOG("memory pools are placed on a thread of their own: the game's NVN calls queue them and return");
         else VRED("no pool placer thread: pools are placed in the game's NVN calls");
     }
     if (g_aq_thr <= 0 || g_aq_stop) { pthread_mutex_unlock(&g_amu); return 0; }
@@ -1450,7 +1450,7 @@ static void aq_stop(void) {   // (the teardown: the placer ends the placement it
 // A virtual pool's mapping placed the physical memory it names at once, whole (mtl_pool_alias): Ocarina of Time maps a 610 MiB physical pool into a virtual pool at its
 // start, and on the Steam Deck the udmabufs pinned all of it, most of it pages the guest never touched (the pin allocates them, and pinned pages cannot be swapped). The GPU
 // reaches a virtual pool only by an address the game was given in it (a buffer, its address, a texture's address, the pool's address: mtl_pool_need), as any pool.
-// EDEN_NX2_NVN_PIN_LAZY=1 (default, live: mappings made from then on): a mapping aliases the physical memory placed already and leaves the rest pending. An ask in a
+// Lichii: a mapping aliases the physical memory placed already and leaves the rest pending. An ask in a
 // virtual pool marks the granules it touches (part_gran, from the pool's start) asked, and pending pages in asked granules are placed and aliased: after the ask (on the
 // game's threads queued for the placer, as pools are, so lookups and the raw global memory table wait for it), or at a later mapping into an asked granule (the pool's
 // address asks the whole pool: its mappings are placed as before). The virtual pools' ranges come from hle_nvn.c (mtl_pool_vrange); a mapping outside them is placed
@@ -1462,8 +1462,8 @@ static _Atomic uintptr_t g_vr_lo = UINTPTR_MAX, g_vr_hi;   // the ranges' bounds
 static _Atomic uint64_t g_vp_put, g_vp_placed;   // bytes left pending at mappings, and placed since (the 10 s line)
 static pthread_mutex_t g_vmu = PTHREAD_MUTEX_INITIALIZER;
 static int pin_lazy(void) {
-    if (!V.host_import || !lazy_on() || !VKA_ENV("EDEN_NX2_NVN_PIN_LAZY", 1)) return 0;
-    static _Atomic int once; if (!atomic_exchange(&once, 1)) VLOG("virtual pool mappings: the physical memory they name is placed when the GPU is first given an address in it (EDEN_NX2_NVN_PIN_LAZY=0: at the mapping)");
+    if (!V.host_import || !lazy_on()) return 0;
+    static _Atomic int once; if (!atomic_exchange(&once, 1)) VLOG("virtual pool mappings: the physical memory they name is placed when the GPU is first given an address in it");
     return 1;
 }
 static int vr_of(uintptr_t a) { for (int i = 0; i < g_nvr; i++) if (a >= g_vr[i].lo && a < g_vr[i].hi) return i; return -1; }   // caller holds g_vmu
@@ -1559,7 +1559,7 @@ static void va_need(uintptr_t addr, uint64_t len, const char *why, int may_queue
     }
     pthread_mutex_unlock(&g_vmu);
     if (!any) return;
-    if (may_queue && !vka_on_replay && !t_bg && VKA_ENV("EDEN_NX2_NVN_PLACE_ASYNC", 1) && aq_push(ga, ge, ga, ge, why)) return;
+    if (may_queue && !vka_on_replay && !t_bg && aq_push(ga, ge, ga, ge, why)) return;
     pthread_mutex_lock(&g_vrs); t_vrs = 1; va_resolve(ga, ge, why); t_vrs = 0; pthread_mutex_unlock(&g_vrs);
 }
 // mtl_pool_alias's first step: -1 = not in a virtual pool's range (as before); 0 = in one, its pending pages over [lo, hi) dropped and g_vrs held (the caller aliases
@@ -1589,7 +1589,7 @@ static int va_map(uintptr_t lo, uintptr_t hi, const void *phys) {
     static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 4) VLOG("virtual pool pages %#lx+%#lx mapped to physical pool memory at %p: %.0f MiB of it placed already and aliased, %.0f MiB left until the GPU is given an address in them",
                                                                (unsigned long)lo, (unsigned long)(hi - lo), phys, now / 1048576.0, left / 1048576.0);
     pthread_mutex_lock(&g_vmu); uintptr_t a, b; const uint8_t *ph; const int ask = left && vp_next(lo, hi, &a, &b, &ph); pthread_mutex_unlock(&g_vmu);
-    if (ask && !(!vka_on_replay && !t_bg && VKA_ENV("EDEN_NX2_NVN_PLACE_ASYNC", 1) && aq_push(lo, hi, lo, hi, k_why[7]))) va_resolve(lo, hi, k_why[7]);
+    if (ask && !(!vka_on_replay && !t_bg && aq_push(lo, hi, lo, hi, k_why[7]))) va_resolve(lo, hi, k_why[7]);
     t_vrs = 0; pthread_mutex_unlock(&g_vrs);
     return 1;
 }
@@ -1662,7 +1662,7 @@ void vka_mem_place_stats(char *o, size_t n) {
     if (k < n && atomic_load(&g_ub_bytes)) k += (size_t)snprintf(o + k, n - k, " pinned by udmabufs %.0f MiB, of it never touched by the guest before %.0f MiB (the pin allocated it);",
                                                                   atomic_load(&g_ub_bytes) / 1048576.0, atomic_load(&g_ub_new) / 1048576.0);
 #endif
-    if (k < n && atomic_load(&g_vp_put)) {   // Lichii: virtual pool pages left until the GPU is given an address in them (EDEN_NX2_NVN_PIN_LAZY)
+    if (k < n && atomic_load(&g_vp_put)) {   // Lichii: virtual pool pages left until the GPU is given an address in them (pin_lazy)
         uint64_t now = 0; pthread_mutex_lock(&g_vmu); for (int i = 0; i < g_nvp; i++) now += g_vp[i].hi - g_vp[i].lo; pthread_mutex_unlock(&g_vmu);
         k += (size_t)snprintf(o + k, n - k, " virtual pool pages not placed at their mapping %.0f MiB, of them placed since %.0f MiB, not placed now %.0f MiB;",
                               atomic_load(&g_vp_put) / 1048576.0, atomic_load(&g_vp_placed) / 1048576.0, now / 1048576.0);

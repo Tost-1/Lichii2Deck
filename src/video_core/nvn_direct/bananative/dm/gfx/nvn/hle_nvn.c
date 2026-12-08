@@ -1688,7 +1688,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     pthread_mutex_unlock(&g_vp_mu);
 #if !PLAT_APPLE
-    mtl_pool_vrange(a, len, 1);   // Lichii: the GPU's asks in it are tracked (vka_mem.c, EDEN_NX2_NVN_PIN_LAZY)
+    mtl_pool_vrange(a, len, 1);   // Lichii: the GPU's asks in it are tracked (vka_mem.c pin_lazy)
 #endif
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
     return a;

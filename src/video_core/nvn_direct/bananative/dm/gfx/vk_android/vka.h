@@ -334,7 +334,7 @@ int vka_mem_tight(void);                    // at or over EDEN_NX2_NVN_TIGHT_PCT
 int vka_mem_sys_low(void);                  // Lichii: the system's available memory is under EDEN_NX2_NVN_SYS_LOW_MB (allocation-side savings only)
 int vka_psi_mem(uint64_t *some_us, uint64_t *full_us);   // Lichii: the system's memory stall totals (/proc/pressure/memory), 0 without
 uint64_t vka_mem_over(int pct);             // bytes over pct % of the budgets that count
-int vka_mem_host_counts(void);              // the host's budget counts in the pressure (EDEN_NX2_NVN_TIGHT_HOST)
+int vka_mem_host_counts(void);              // the host's budget counts in the pressure (not on an integrated GPU)
 void vka_mem_pressure_line(char *o, size_t n);
 int vka_integrated(void);                   // an integrated GPU: its memory is the system's, shared with the guest
 int vka_small_device(void);                 // Lichii: an integrated GPU or small device-local heaps, decided once (vka_dev.c)
@@ -404,7 +404,6 @@ typedef struct vka_img {
     uint8_t remade;          // Fritchii: made again after superseded_targets let its serial go (FRITCHII_RT_REMADE_LOG)
     uint8_t evmark;          // Lichii: the budget's pass over registered texture IDs (vka_tex.c named_mark), 0 outside it
     uint8_t rt_kept;          // Lichii: a superseded target kept because a texture ID names it (counted once; vka_tex.c superseded_targets)
-    uint8_t made_as;          // Lichii: made without its finest level (2: ASTC) or BC1 by the exact alpha test (4): let go of when that switch goes off live (vka_tex.c remake_on_switch)
     uint64_t drawn[2];       // Lichii: the last two frames (presents filled, plus 1) a pass drew into it, the newest first (vka_draw.c drawn_again)
 } vka_img;
 // Texture level lv as a level of im (a sparse texture's image starts at level im->base): 0 when the image does not hold it

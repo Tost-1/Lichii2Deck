@@ -14,8 +14,6 @@
 // Lichii: it spins for 10 us, not 200, and then naps (Linux): 50 us futex waits with a 1 us timer slack, which no call of the replay thread's ends, for 2 ms after its last
 // call; after that it sleeps until the replay thread wakes it. While it naps or sleeps it does not hold the ring (g_own): a replay thread that would wait for it (a sync,
 // the stop, a full ring) or hands it a part's submit makes the calls itself instead (try_drain), so a submission never waits for the encoder thread to wake.
-// EDEN_NX2_NVN_ENC_SPIN_US, EDEN_NX2_NVN_ENC_NAP_US (0: no naps) and EDEN_NX2_NVN_ENC_DRAIN (0: never, 1: where the replay thread waits, 2: and at a part's submit) are
-// live, from the next submission; 200 / 0 / 0 is the encoder as it was.
 #if defined(__ANDROID__)
 #include "vka.h"
 #if !defined(_WIN32)
@@ -60,8 +58,11 @@ static int g_up;                           // 1 thread running, -1 failed
 static uint64_t g_n_calls, g_n_direct, g_n_waits, g_wait_ns; static _Atomic uint64_t g_busy_ns;   // statistics (vka_enc_stats)
 // Lichii: the ring's consumer (1: a thread makes its calls: the encoder thread while awake, the replay thread while it drains), the spin and nap, and their statistics
 static _Atomic int g_own;
+#if defined(_WIN32)
+static _Atomic uint64_t g_spin_ns = 10000, g_nap_ns = 0;   // (no naps: the address wait counts milliseconds)
+#else
 static _Atomic uint64_t g_spin_ns = 10000, g_nap_ns = 50000;
-static int g_drain = 2;
+#endif
 enum { NAP_WINDOW_NS = 2000000 };   // naps this long after the encoder's last call, then sleeps until woken
 static _Atomic uint64_t g_n_sleep, g_n_nap; static uint64_t g_n_wake, g_n_drain, g_drain_ns;
 #if !defined(_WIN32)
@@ -100,7 +101,7 @@ static inline void flush_pub(void);
 static inline void wake_check(void);
 static int try_drain(void);
 static void wait_tail(uint64_t want) {
-    if (g_drain >= 1 && try_drain()) return;   // the encoder thread did not hold the ring: every call made here
+    if (try_drain()) return;   // the encoder thread did not hold the ring: every call made here
     flush_pub(); wake_check();   // what it waits for must be handed over
     uint64_t t0_ = 0;
     for (int i = 0;; i++) {   // the encoder is usually close behind: wait on its tail for up to ~0.2 ms
@@ -605,15 +606,6 @@ void vka_enc_start(VkCommandBuffer cb) {
     // turning (65.8 against 63.6). DM_VK_ENC=0 turns it off
     if (!VKA_ENV("DM_VK_ENC", 1) || vka_gp_active || vka_nan_on() || !up()) { atomic_store(&g_ecb, VK_NULL_HANDLE); return; }
     { int bt = VKA_ENV("DM_VK_ENC_BATCH", 4096); g_batch = bt < 0 ? 0 : bt > (1 << 20) ? (1 << 20) : (uint32_t)bt; }   // live: from this submission
-    {   // Lichii: the spin, the naps and where the replay thread makes the calls itself (see the top), live from this submission
-        int sp = VKA_ENV("EDEN_NX2_NVN_ENC_SPIN_US", 10), np = VKA_ENV("EDEN_NX2_NVN_ENC_NAP_US", 50);
-#if defined(_WIN32)
-        np = 0;   // (the address wait counts milliseconds)
-#endif
-        atomic_store_explicit(&g_spin_ns, (uint64_t)(sp < 0 ? 0 : sp > 100000 ? 100000 : sp) * 1000, memory_order_relaxed);
-        atomic_store_explicit(&g_nap_ns, (uint64_t)(np < 0 ? 0 : np > 1000 ? 1000 : np) * 1000, memory_order_relaxed);
-        g_drain = VKA_ENV("EDEN_NX2_NVN_ENC_DRAIN", 2);
-    }
     atomic_store(&g_ecb, cb);
 }
 // Before vkEndCommandBuffer, a submit, or any other use of the command buffer or its pool: every call made
@@ -630,10 +622,10 @@ int vka_enc_call(void (*fn)(const void *), const void *arg, size_t n) {
     return 1;
 }
 // The replay thread goes on in another command buffer (a part of the submission, vka_exec.c chunk) whose reset and begin it queued with vka_enc_call
-// (Lichii, EDEN_NX2_NVN_ENC_DRAIN=2: or made here at once when the encoder thread naps or sleeps, so the part goes to the GPU without waiting for it to wake)
+// (Lichii: or made here at once when the encoder thread naps or sleeps, so the part goes to the GPU without waiting for it to wake)
 void vka_enc_switch(VkCommandBuffer cb) {
     atomic_store(&g_ecb, cb);
-    if (g_drain >= 2 && g_ph != atomic_load_explicit(&g_tail, memory_order_acquire) && try_drain()) return;
+    if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire) && try_drain()) return;
     flush_pub(); wake_check();
 }
 void vka_enc_stats(char *b, size_t n, double frames) {   // per frame

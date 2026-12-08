@@ -23,7 +23,7 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why);
 // pool's memory (vka_mem.c). Where the host cannot alias the pages themselves (no vm_remap of placed Vulkan memory); the CPU reads them through the page table
 void mtl_pool_alias(const void *va, uint64_t len, const void *phys);
 // Lichii: a sparse virtual pool's own range [base, base+len) is reserved (on 1) or goes (on 0, after its mappings were taken down): the Vulkan replay places the physical
-// memory its mappings name when the GPU is given an address in them (vka_mem.c, EDEN_NX2_NVN_PIN_LAZY)
+// memory its mappings name when the GPU is given an address in them (vka_mem.c pin_lazy)
 void mtl_pool_vrange(const void *base, uint64_t len, int on);
 // The CPU signaled the event whose value is at val (nvnEventSignal): the Vulkan replay applies it in order with the submissions around it (vka_exec.c event waits)
 void mtl_event_cpu(volatile uint32_t *val, int mode, uint32_t v);

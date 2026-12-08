@@ -61,7 +61,7 @@ public:
     }
 
     /// Rates above `hz` are taken only when intervals of about one such period are seen as they
-    /// are (EDEN_NX2_NVN_DISPLAY_MAX_HZ); 0 takes any. Under gamescope present waits sometimes end
+    /// are (125 Hz in Note); 0 takes any. Under gamescope present waits sometimes end
     /// half a vblank off the grid, so a 90 Hz display shows intervals of 1.5 vblanks, and what they
     /// leave past whole periods once made the estimator learn 180 Hz. A FIFO display never shows
     /// two frames less than a period apart, so a real period is also seen whole.
@@ -358,7 +358,7 @@ private:
     Window window;
 };
 
-/// Direct NVN's composites held to the display's grid (EDEN_NX2_NVN_PACE_GRID), on the
+/// Direct NVN's composites held to the display's grid, on the
 /// presenter's thread: each frame has a slot, the window of one vblank, a cadence after the one
 /// before. A composite that reaches the presenter before its slot's window opens is held into it,
 /// so it never shows a vblank early; one that comes after the window closed takes the window it
@@ -463,7 +463,7 @@ std::optional<Window> Note(Clock::time_point queued, Clock::time_point shown, bo
 void AddCorrection(std::chrono::nanoseconds correction);
 
 /// The frames' cadence in periods of the display while the presenter holds the composites to the
-/// grid (EDEN_NX2_NVN_PACE_GRID), else 0. Set at each game present.
+/// grid, else 0. Set at each game present.
 void SetGrid(int periods);
 [[nodiscard]] int Grid();
 

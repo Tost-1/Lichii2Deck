@@ -534,8 +534,8 @@ static void labels_close(void);
 // after the one before with one compute barrier, not each draw's steps after each other with a full barrier between every two (4 a draw with a task program). The
 // pre command buffers have a pool of their own, used by the replay thread alone, so they are recorded while the command encoder records the part (vka_enc.c); their
 // submit goes through the encoder, in order with the part's. A timestamp before and after each one measures the emulation's GPU time (vka_pre_gpu).
-// Lichii, EDEN_NX2_NVN_PRE_MERGE (default 1, live): a pre command buffer goes to the queue in its part's vkQueueSubmit, before the part in the same batch (it then waits
-// for the part's queue waits too), not in a submit of its own: one submit fewer for each pre-pass, about 11 a frame of ~0.24 ms each in Ocarina of Time's grass. 0: its own
+// Lichii: a pre command buffer goes to the queue in its part's vkQueueSubmit, before the part in the same batch (it then waits for the part's queue waits too), not
+// in a submit of its own: one submit fewer for each pre-pass, about 11 a frame of ~0.24 ms each in Ocarina of Time's grass
 uint32_t g_setrt_n;   // OP_SET_RT ops replayed in this frame (vka_draw.c keys passes by it)
 VkCommandBuffer vka_pre_cb(void) { return g_pre; }
 uint64_t vka_slot_fence(unsigned slot) { return g_slot[slot % NSLOT].fence; }   // (Fritchii: the mesh emulation ring, vka_draw.c)
@@ -583,22 +583,8 @@ static int pre_end(void) {   // (the replay thread) g_pre's phases in order, the
     if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("mesh emulation pre-pass command buffer: %d", r); }
     return !r;
 }
-typedef struct { VkCommandBuffer cb; int queue; } pre_arg;
-static void pre_submit_q(const void *a) {   // (the encoder thread when it is on) an ended pre command buffer to the queue
-    pre_arg pa; memcpy(&pa, a, sizeof pa);
-    part_sync none; memset(&none, 0, sizeof none);
-    VkResult r = submit_part(pa.queue, VK_NULL_HANDLE, pa.cb, 0, &none);
-    if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("mesh emulation pre-pass command buffer: %d", r); }
-}
-static void pre_submit(int queue) {   // the part's pre command buffer to the queue, before the part (through the encoder when it is on: in order with the part's submit)
-    if (!g_pre) return;
-    pre_arg pa = {g_pre, queue};
-    if (pre_end() && !vka_enc_call(pre_submit_q, &pa, sizeof pa)) pre_submit_q(&pa);
-    g_pre = VK_NULL_HANDLE;
-}
-static VkCommandBuffer pre_take(int queue) {   // the part's pre command buffer ended, for the part's own submit (EDEN_NX2_NVN_PRE_MERGE); 0: none, or submitted alone
+static VkCommandBuffer pre_take(void) {   // the part's pre command buffer ended, for the part's own submit; 0: none
     if (!g_pre) return VK_NULL_HANDLE;
-    if (!VKA_ENV("EDEN_NX2_NVN_PRE_MERGE", 1)) { pre_submit(queue); return VK_NULL_HANDLE; }
     VkCommandBuffer c = pre_end() ? g_pre : VK_NULL_HANDLE;
     g_pre = VK_NULL_HANDLE;
     return c;
@@ -620,7 +606,7 @@ static int chunk(void) {   // 1 = the part was ended and submitted
     if (ts) g_slot_parts[k] = part + 1;
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
     // With the encoder the part's end, its submit and the next part's reset and begin are made on its thread, in order with the calls before: the replay thread goes on
-    pe.pre = pre_take(g_qi);   // (the part's pre command buffer first)
+    pe.pre = pre_take();   // (the part's pre command buffer first)
     if (vka_enc_call(part_submit, &pe, sizeof pe)) { vka_enc_call(part_begin, &pb, sizeof pb); vka_enc_switch(next); }
     else { part_submit(&pe); part_begin(&pb); }
     g_cb = next;
@@ -705,7 +691,7 @@ uint64_t vka_rp_sub_commit(uint64_t reserved) {
     vka_tex_gw_commit(fence);
     vka_floor_commit(tail);
     vka_up_flush(); vka_up_throttle();   // before the submission that may use what it made
-    VkCommandBuffer pre = pre_take(g_qi);   // (Fritchii: the last part's pre command buffer)
+    VkCommandBuffer pre = pre_take();   // (Fritchii: the last part's pre command buffer)
     if (!r) r = submit_part(g_qi, pre, g_cb, fence, &g_psy);
     memset(&g_psy, 0, sizeof g_psy);
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence; g_crumb_fence[(g_slot_i - 1) % NSLOT] = fence;
@@ -1390,14 +1376,12 @@ static void label_op(const p_debug_label *l) {
 }
 static void labels_close(void) { for (; g_label_depth > 0; g_label_depth--) label_put(LABEL_POP, NULL); }
 // Walks w until its lists end
-// (Lichii: the next record's first two cache lines are fetched while this one is replayed: the game wrote them on another core.
-// EDEN_NX2_NVN_WALK_PREFETCH=0, read at each submission: not)
+// (Lichii: the next record's first two cache lines are fetched while this one is replayed: the game wrote them on another core)
 static void walk(walk_t *w) {
-    const int pf = VKA_ENV("EDEN_NX2_NVN_WALK_PREFETCH", 1);
     while (w->n > 0) {
         const uint8_t *p = w->p[w->n - 1];
         op_hdr h; memcpy(&h, p, sizeof h);
-        if (pf) { __builtin_prefetch(p + h.size); __builtin_prefetch(p + h.size + 64); }   // (a prefetch never faults)
+        __builtin_prefetch(p + h.size); __builtin_prefetch(p + h.size + 64);   // (a prefetch never faults)
         const void *a = p + 8;
         int bar_kept = 0;   // a game barrier taken inside the open pass (vka_rp_game_barrier): no pass end, no full barrier
         if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) chunk_check();   // before a draw that opens a new pass

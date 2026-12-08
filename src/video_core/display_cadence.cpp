@@ -64,9 +64,7 @@ std::optional<Window> Note(Clock::time_point queued, Clock::time_point shown, bo
     std::scoped_lock lock{state.mutex};
     const char* const hz = std::getenv("EDEN_NX2_NVN_DISPLAY_HZ");
     state.estimator.ForceRate(hz != nullptr ? std::atof(hz) : 0.0);
-    // (125: above 120 Hz, a rate must be seen whole; 0: any rate, as before)
-    const char* const max_hz = std::getenv("EDEN_NX2_NVN_DISPLAY_MAX_HZ");
-    state.estimator.LimitRate(max_hz != nullptr && *max_hz != '\0' ? std::atof(max_hz) : 125.0);
+    state.estimator.LimitRate(125.0); // (above 120 Hz, a rate must be seen whole)
     const double correction = state.estimator.Note(queued, shown, correct);
     const double period = state.estimator.PeriodNs();
     if (period > 0 && std::abs(period - state.logged_period) > 0.02 * period) {

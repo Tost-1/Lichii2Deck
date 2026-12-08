@@ -143,7 +143,7 @@ private:
     void LogDisplayCadence(const std::optional<VideoCore::DisplayCadence::Window>& window);
 
     /// Direct NVN, on the present thread: holds a composite into its slot on the display's grid
-    /// while the frame pacer asks for it (EDEN_NX2_NVN_PACE_GRID). True when it is on the grid.
+    /// while the frame pacer asks for it. True when it is on the grid.
     bool HoldForGrid(const Frame* frame);
 
     /// While the host display starts the game's frames (VideoCore::HostVsync): holds at most one
