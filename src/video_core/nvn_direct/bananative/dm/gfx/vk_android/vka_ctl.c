@@ -74,7 +74,7 @@ static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S"
                                      "EDEN_NX2_NVN_TEX_TRIM", "EDEN_NX2_NVN_TEX_TRIM_BC", "EDEN_NX2_NVN_TEX_TRIM_PX", "EDEN_NX2_NVN_ASTC_EXACT_ALPHA",
                                      "EDEN_NX2_NVN_IMEM_RT_BLOCKS", "EDEN_NX2_WAIT_SPIN_US", "EDEN_NX2_NVN_TINY_WATCH",
                                      "EDEN_NX2_NVN_IMEM_AHEAD_MB", "EDEN_NX2_NVN_IMEM_AHEAD_FLOOR_MB", "EDEN_NX2_NVN_IMEM_ROOM", "EDEN_NX2_NVN_STREAM_WARM",
-                                     "EDEN_NX2_NVN_IMEM_AHEAD_TRADE", "EDEN_NX2_NVN_HOLE_SKIP", "EDEN_NX2_NVN_MESH_ARENA", "EDEN_NX2_NVN_PRE_MERGE", "DM_VK_ZSHARE", "EDEN_NX2_NVN_IMEM_KEEP_MB", "EDEN_NX2_NVN_IMEM_LOW_WATER",
+                                     "EDEN_NX2_NVN_IMEM_AHEAD_TRADE", "EDEN_NX2_NVN_HOLE_SKIP", "EDEN_NX2_NVN_MESH_ARENA", "EDEN_NX2_NVN_PRE_MERGE", "EDEN_NX2_NVN_PLACE_ASYNC", "DM_VK_ZSHARE", "EDEN_NX2_NVN_IMEM_KEEP_MB", "EDEN_NX2_NVN_IMEM_LOW_WATER",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", NULL};
 static int in(const char *const *t, const char *k) { for (; *t; t++) if (!strcmp(*t, k)) return 1; return 0; }
 

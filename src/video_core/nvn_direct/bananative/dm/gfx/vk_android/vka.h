@@ -238,6 +238,9 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        VS_SPH_N, VS_KEEP_N, VS_BFREE_N, VS_PLM_N, VS_PLM_NS,
        // Lichii: of the GPU waits, those for the mesh emulation's ring (vka_draw.c mesh_fb_room: a range still in use by an earlier submission)
        VS_MRW_N, VS_MRW_NS,
+       // Lichii: pool placements (vka_mem.c "Placing off the game's threads"): asks on the game's threads that placed or waited for a placement (n, ns), asks queued for the
+       // placer thread, its placements (n, ns), and waits for them on any thread (n, ns)
+       VS_GPL_N, VS_GPL_NS, VS_APQ_N, VS_APL_N, VS_APL_NS, VS_APW_N, VS_APW_NS,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
@@ -298,6 +301,8 @@ uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *
 int vka_pool_bda(uint64_t addr, VkDeviceAddress *bda);   // the device address of a pool byte (the table the binding side reads)
 void *vka_mem_mapped(size_t n);   // no placed maps: a mapped allocation as a segment where the driver maps it (the selftest on an emulator)
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max);   // the placed segments by address (guest range and device address); the count
+uint64_t vka_mem_place_ticket(void);   // Lichii: the last pool placement queued for the placer thread (vka_worker.c stamps each submission with it)
+void vka_mem_place_upto(uint64_t tk);  // Lichii: the replay thread records a submission stamped tk (vka_mem_chunks waits for the placements up to it)
 uint64_t vka_mem_placed_bytes(uint64_t *peak);     // bytes of placed Vulkan memory now (and the peak)
 
 // ---------- Textures (vka_tex.c) ----------

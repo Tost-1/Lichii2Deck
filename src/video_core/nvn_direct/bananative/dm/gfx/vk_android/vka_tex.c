@@ -1764,6 +1764,11 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     if ((size_t)k >= n) return 1;
     // Lichii: the rest of the replay thread's time in its submissions: CPU against wall (blocked = in the kernel: faults, locks, waits), and what it waited for
     const uint64_t ph = d[VS_MAJF_TEX] + d[VS_MAJF_PSO] + d[VS_MAJF_SUB] + d[VS_MAJF_PLACE];
+    // Lichii: pool placement on the other threads (vka_mem.c "Placing off the game's threads"): in the game's NVN calls, queued for the placer, its time, waits for it
+    int m = snprintf(o + k, n - (size_t)k, "%spool placement: in the game's calls %llu in %.1f ms; queued %llu, the placer %llu in %.1f ms, waits for it %llu in %.1f ms", k ? "; " : "",
+                     (unsigned long long)d[VS_GPL_N], d[VS_GPL_NS] / 1e6, (unsigned long long)d[VS_APQ_N], (unsigned long long)d[VS_APL_N], d[VS_APL_NS] / 1e6, (unsigned long long)d[VS_APW_N], d[VS_APW_NS] / 1e6);
+    if (m > 0) k += m;
+    if ((size_t)k >= n) return 1;
     snprintf(o + k, n - (size_t)k, "%sreplay thread: CPU %.1f of %.1f ms (kernel %.1f ms; blocked %.1f ms; %llu voluntary, %llu involuntary switches); pipelines made %.1f ms, waited for %.1f ms; encoder waits %.1f ms; "
                                    "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms (the mesh ring %llu in %.1f ms); texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
                                    "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor (storage checks %llu, uploads %llu, "

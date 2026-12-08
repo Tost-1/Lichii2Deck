@@ -1012,12 +1012,19 @@ static const seg_t *lookup(uintptr_t a, seg_t *tmp) {   // the segment holding a
     pthread_rwlock_unlock(&g_rw);
     return r;
 }
-int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
+static int aq_wait(uintptr_t lo, uintptr_t hi);   // (Placing off the game's threads, below)
+static int addr_nw(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {   // vka_addr without the wait for queued placements (this file's own asks)
     addr = key((uintptr_t)addr);
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp);
     int ok = g && addr + len <= g->hi;
     if (ok) { if (buf) *buf = g->buf; if (off) *off = addr - g->lo + g->boff; if (bda) *bda = g->bda ? g->bda + (addr - g->lo) : 0; }
     return ok;
+}
+// Lichii: a miss over a pool whose placement is queued (EDEN_NX2_NVN_PLACE_ASYNC) waits for it and looks again: the game had the address before it handed the command over
+int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda) {
+    if (addr_nw(addr, len, buf, off, bda)) return 1;
+    const uintptr_t k = key((uintptr_t)addr);
+    return aq_wait(k, k + (len ? len : 1)) && addr_nw(addr, len, buf, off, bda);
 }
 
 // Diagnostics (DM_VK_NANSCAN): the segment holding addr and its neighbours
@@ -1033,6 +1040,7 @@ void vka_mem_describe(uint64_t addr, char *out, size_t n) {
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     addr = key((uintptr_t)addr);
     seg_t tmp; const seg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
+    if (!g && aq_wait((uintptr_t)addr, (uintptr_t)addr + 1)) g = lookup((uintptr_t)addr, &tmp);   // (a queued placement: as vka_addr)
     if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = addr - g->lo + g->boff; }
     return n;
 }
@@ -1058,10 +1066,11 @@ static void alias_drop_buf(VkBuffer buf, VkDeviceSize lo, VkDeviceSize hi) {   /
     for (int i = 0; i < g_nsg; i++) if (!g_sg[i].mem && g_sg[i].buf == buf && g_sg[i].boff >= lo && g_sg[i].boff < hi) { memmove(&g_sg[i], &g_sg[i + 1], (size_t)(g_nsg - i - 1) * sizeof *g_sg); g_nsg--; i--; atomic_fetch_add(&g_sg_gen, 1); }
     pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
 }
+static void pool_need(const void *addr, uint64_t len, const char *why, int may_queue);   // (Pools below)
 void mtl_pool_alias(const void *va, uint64_t n, const void *phys) {
     uintptr_t lo = key((uintptr_t)va), hi = lo + n, pk = key((uintptr_t)phys);
     if (!vka_ok() || !n) return;
-    if (phys) mtl_pool_need(phys, n, "a virtual pool's mapping");   // (the physical pool placed first: the alias names its segment)
+    if (phys) pool_need(phys, n, "a virtual pool's mapping", 0);   // (the physical pool placed first, here and now: the alias names its segment)
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
     alias_cut(lo, hi);
     int ok = 1;
@@ -1080,7 +1089,9 @@ void mtl_pool_alias(const void *va, uint64_t n, const void *phys) {
 }
 
 // The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned
+static void aq_wait_upto(void);   // (Placing off the game's threads, below)
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
+    aq_wait_upto();   // Lichii: shaders reach pools through this table, not a lookup: every placement queued before the submission being recorded is in it
     pthread_rwlock_rdlock(&g_rw);
     int n = 0; for (int i = 0; i < g_nsg && n < max; i++) if (g_sg[i].bda) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
     if (n == max && n < g_nsg) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
@@ -1166,15 +1177,17 @@ static struct { const void *mem; uint64_t size; } g_ahead[AHEAD_Q];
 static unsigned g_ahead_h, g_ahead_t; static int g_ahead_thr;
 static pthread_mutex_t g_ahead_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ahead_cv = PTHREAD_COND_INITIALIZER;
 void mtl_pool_need(const void *addr, uint64_t len, const char *why);
+static __thread int t_bg;   // Lichii: this thread places ahead or for the queue (Placing off the game's threads, below): it places itself and never waits for the queue
+static void pool_need(const void *addr, uint64_t len, const char *why, int may_queue);
 static void *ahead_main(void *arg) {
-    (void)arg;
+    (void)arg; t_bg = 1;
     for (;;) {
         pthread_mutex_lock(&g_ahead_mu);
         while (g_ahead_h == g_ahead_t) pthread_cond_wait(&g_ahead_cv, &g_ahead_mu);
         const void *mem = g_ahead[g_ahead_t % AHEAD_Q].mem; uint64_t size = g_ahead[g_ahead_t % AHEAD_Q].size; g_ahead_t++;
         pthread_mutex_unlock(&g_ahead_mu);
         if (vka_mem_pressure() >= VKA_ENV("EDEN_NX2_NVN_AHEAD_PCT", 50)) { ahead_hold(mem, size); continue; }
-        mtl_pool_need(mem, size, k_why[0]);   // (a pool deleted meanwhile is not in the table: nothing to place)
+        pool_need(mem, size, k_why[0], 0);   // (a pool deleted meanwhile is not in the table: nothing to place)
     }
     return NULL;
 }
@@ -1192,7 +1205,7 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     int placed = 0, lg = 0, lazy = 0, part = 0; uint64_t t0 = mono_ns(), tot = 0; seglist l = {0};
     if (can_place(size) && lazy_on()) { lazy = 1; part = vkp_by_parts(size, part_min(), part_gran()); }
     else if (can_place(size)) { pthread_mutex_lock(&g_pl); placed = place_pool((uintptr_t)mem, size, &l, &lg, &tot, NULL); pthread_mutex_unlock(&g_pl); }
-    else placed = vka_addr((uintptr_t)mem, size, NULL, NULL, NULL);   // the selftest's mapped allocation
+    else placed = addr_nw((uintptr_t)mem, size, NULL, NULL, NULL);   // the selftest's mapped allocation
     pthread_mutex_lock(&g_pmu);
     if (g_npool == g_poolcap) { g_poolcap = g_poolcap ? g_poolcap * 2 : 64; g_pool = realloc(g_pool, (size_t)g_poolcap * sizeof *g_pool); }
     g_pool[g_npool++] = (pool_ent){(uintptr_t)mem, size, l, lazy, part, ++g_pool_id, 0, 0, 0, part ? calloc((size_t)(size / part_gran() / 64 + 1), 8) : NULL, 0};
@@ -1207,13 +1220,14 @@ void mtl_pool_add(const void *mem, uint64_t size) {
                                                       mem, (unsigned long long)size, (unsigned long long)(part_gran() >> 20), (unsigned long long)(part_min() >> 20));
         return;
     }
-    VkDeviceAddress bda = 0; vka_addr((uintptr_t)mem, 1, NULL, NULL, &bda);
+    VkDeviceAddress bda = 0; addr_nw((uintptr_t)mem, 1, NULL, NULL, &bda);
     if (!placed) { static _Atomic int nred; if (size && atomic_fetch_add(&nred, 1) < 8) VRED("memory pool %p+%#llx is not in placed memory: the GPU does not see it", mem, (unsigned long long)size); }
     else if (first) VLOG("memory pool %p+%#llx placed at device address %#llx (%.1f ms)", mem, (unsigned long long)size, (unsigned long long)bda, (mono_ns() - t0) / 1e6);
     if (lg) placed_line(tot);
 }
 // The GPU is given [addr, addr+len) (why: by what): every pool not placed yet that overlaps it is placed now, whole (its other addresses follow from this one), or, for a
-// pool placed by parts, the granules [addr, addr+len) touches. Returns once they are placed, also when another thread is placing one of them
+// pool placed by parts, the granules [addr, addr+len) touches. Returns once they are placed, also when another thread is placing one of them (Lichii: on the game's
+// threads, once they are queued: Placing off the game's threads, below)
 // Ranges a thread asked for with nothing left to place (no pool not placed yet overlaps them, or the parts they touch are placed), while g_lzgen stands (direct-mapped by
 // 64 KiB block): the asks that keep missing one placed segment (a buffer past its pool's end, one across two segments, a buffer of a sparse virtual pool) skip the scan of every pool
 enum { NNEG = 64, NDONE = 8 };
@@ -1232,15 +1246,40 @@ static void parts_mark(pool_ent *p, uintptr_t lo, uintptr_t hi) {   // caller ho
 }
 typedef struct { uint64_t gen; uintptr_t a, e; } negent;
 static __thread negent t_neg[NNEG];
-void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
+static int aq_push(uintptr_t a, uintptr_t e, uintptr_t wlo, uintptr_t whi, const char *why);   // (Placing off the game's threads, below)
+static _Atomic uint64_t g_gpl_n, g_gpl_ns;   // Lichii: asks on the game's threads that placed or waited for a placement, and their time (the 10 s line)
+static int need_sync(uintptr_t a, uintptr_t e, const char *why, negent *ng, uint64_t gen);
+static void pool_need(const void *addr, uint64_t len, const char *why, int may_queue) {
     if (!atomic_load_explicit(&g_nlazy, memory_order_relaxed)) return;
     uintptr_t a = (uintptr_t)addr, e = a + (len ? len : 1);
     if (e < a) e = UINTPTR_MAX;
-    if (vka_addr(a, e - a, NULL, NULL, NULL)) return;   // placed already (the common case: one lookup, cached per thread)
+    if (addr_nw(a, e - a, NULL, NULL, NULL)) return;   // placed already (the common case: one lookup, cached per thread)
     negent *ng = &t_neg[(a >> 16) & (NNEG - 1)];
     uint64_t gen = atomic_load_explicit(&g_lzgen, memory_order_acquire);
     if (ng->gen == gen && a >= ng->a && e <= ng->e) return;
-    uint64_t done[NDONE]; int ndone = 0;   // pools placed by parts this call has placed its part of (each is still not wholly placed: the scan skips it)
+    // Lichii: on the game's threads the pools left to place are queued for the placer thread (EDEN_NX2_NVN_PLACE_ASYNC). Imports only: the guest's pages stay where
+    // they are, so the CPU sees no change and only the GPU's lookups need the placement (they wait for it: vka_addr, vka_mem_chunks)
+    if (may_queue && !vka_on_replay && !t_bg && V.host_import && VKA_ENV("EDEN_NX2_NVN_PLACE_ASYNC", 1)) {
+        uintptr_t wlo = UINTPTR_MAX, whi = 0;   // the pools it may place
+        pthread_mutex_lock(&g_pmu);
+        for (int i = 0; i < g_npool; i++) if (g_pool[i].lazy && g_pool[i].mem < e && a < g_pool[i].mem + (g_pool[i].size ? g_pool[i].size : 1) && !parts_placed(&g_pool[i], a, e)) {
+            if (g_pool[i].mem < wlo) wlo = g_pool[i].mem;
+            if (g_pool[i].mem + (g_pool[i].size ? g_pool[i].size : 1) > whi) whi = g_pool[i].mem + (g_pool[i].size ? g_pool[i].size : 1);
+        }
+        if (whi <= wlo) *ng = (negent){gen, a, e};   // nothing to place (gen read before the scan)
+        pthread_mutex_unlock(&g_pmu);
+        if (whi <= wlo || aq_push(a, e, wlo, whi, why)) return;
+    }
+    const uint64_t t0 = mono_ns();
+    if (need_sync(a, e, why, ng, gen) && !vka_on_replay && !t_bg) {   // Lichii: the game's threads' share (the slow-frame line, the 10 s line)
+        const uint64_t dt = mono_ns() - t0;
+        VKA_SC_ADD(VS_GPL_N, 1); VKA_SC_ADD(VS_GPL_NS, dt); atomic_fetch_add(&g_gpl_n, 1); atomic_fetch_add(&g_gpl_ns, dt);
+    }
+}
+void mtl_pool_need(const void *addr, uint64_t len, const char *why) { pool_need(addr, len, why, 1); }
+// The placements themselves (pool_need): 0 = nothing placed and no wait for another thread's placement
+static int need_sync(uintptr_t a, uintptr_t e, const char *why, negent *ng, uint64_t gen) {
+    uint64_t done[NDONE]; int ndone = 0, did = 0;   // pools placed by parts this call has placed its part of (each is still not wholly placed: the scan skips it)
     for (;;) {
         pthread_mutex_lock(&g_pmu);
         int k = -1, busy = 0;
@@ -1249,9 +1288,10 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
             if (skip || parts_placed(&g_pool[i], a, e)) continue;
             if (g_pool[i].lazy == 2) busy = 1; else { k = i; break; }
         }
-        if (k < 0 && busy) { const uint64_t w0 = now_ns(); pthread_cond_wait(&g_lzcv, &g_pmu); pthread_mutex_unlock(&g_pmu); VKA_SC_RADD(VS_PLACE_NS, now_ns() - w0); continue; }
-        if (k < 0) { *ng = (negent){gen, a, e}; pthread_mutex_unlock(&g_pmu); return; }   // (gen read before the scan: a pool added since bumped it)
-        if (ndone == NDONE) { pthread_mutex_unlock(&g_pmu); static _Atomic int nr; if (!atomic_fetch_add(&nr, 1)) VRED("the GPU is given %#lx+%#lx across more than %d memory pools placed by parts: the rest is not placed", (unsigned long)a, (unsigned long)(e - a), NDONE); return; }
+        if (k < 0 && busy) { const uint64_t w0 = now_ns(); pthread_cond_wait(&g_lzcv, &g_pmu); pthread_mutex_unlock(&g_pmu); VKA_SC_RADD(VS_PLACE_NS, now_ns() - w0); did++; continue; }
+        if (k < 0) { *ng = (negent){gen, a, e}; pthread_mutex_unlock(&g_pmu); return did; }   // (gen read before the scan: a pool added since bumped it)
+        if (ndone == NDONE) { pthread_mutex_unlock(&g_pmu); static _Atomic int nr; if (!atomic_fetch_add(&nr, 1)) VRED("the GPU is given %#lx+%#lx across more than %d memory pools placed by parts: the rest is not placed", (unsigned long)a, (unsigned long)(e - a), NDONE); return did; }
+        did++;
         pool_ent pe = g_pool[k]; g_pool[k].lazy = 2;
         pthread_mutex_unlock(&g_pmu);
         uint64_t plo = pe.mem, phi = pe.mem + pe.size;
@@ -1260,7 +1300,7 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
         const long ff = vka_fph_begin();
         pthread_mutex_lock(&g_pl);
         int placed = place_pool(plo, phi - plo, &l, &lg, &tot, &mine);
-        if (placed && !whole) { uintptr_t sa = a > pe.mem ? a : pe.mem, se = e < pe.mem + pe.size ? e : pe.mem + pe.size; span = !vka_addr(sa, se - sa, NULL, NULL, NULL); }
+        if (placed && !whole) { uintptr_t sa = a > pe.mem ? a : pe.mem, se = e < pe.mem + pe.size ? e : pe.mem + pe.size; span = !addr_nw(sa, se - sa, NULL, NULL, NULL); }
         pthread_mutex_unlock(&g_pl);
         vka_fph_end(ff, VS_MAJF_PLACE); VKA_SC_RADD(VS_PLACE_N, 1); VKA_SC_RADD(VS_PLACE_NS, mono_ns() - t0);   // (Lichii: the slow-frame line)
         pthread_mutex_lock(&g_pmu);   // (mtl_pool_del waits while the pool is being placed: it is still in the table)
@@ -1294,6 +1334,93 @@ void mtl_pool_need(const void *addr, uint64_t len, const char *why) {
                                      (unsigned long)pe.mem, (unsigned long long)pe.size, (unsigned long)a, (unsigned long)(e - a), why);
         if (lg) placed_line(tot);
     }
+}
+// ---------- Placing off the game's threads (Lichii) ----------
+// A pool was placed inside the game's NVN call that first gave the GPU an address in it: on the Steam Deck an import costs about 0.65 ms a MiB (udmabuf, pin,
+// vkAllocateMemory), and Ocarina of Time's file select places a 149 MiB pool in its first frame (95 ms of a 189 ms frame). EDEN_NX2_NVN_PLACE_ASYNC=1 (default, live):
+// the ask is queued for the placer thread and the call returns at once. Nothing on the CPU needs the placement (an import leaves the guest's pages where they are);
+// the GPU reaches a pool only through a lookup or the raw global memory table, and both wait for it:
+// - a lookup that misses (vka_addr, vka_addr_run) over the pools a queued ask may place waits until that ask is done and looks again. The game had the address before
+//   it handed over the command that uses it, so the ask is in the queue by then
+// - vka_mem_chunks waits for every ask queued before the submission being recorded (its ticket: vka_mem_place_ticket at the push, vka_mem_place_upto at the replay)
+// Kept on the calling thread: the replay thread's own asks, a virtual pool's mapping (mtl_pool_alias reads the segments at once), the placer's and the ahead thread's, and
+// every ask with placed maps (the Android swap). A pool finalized while queued is not in the table when the placer gets to it; one being placed holds mtl_pool_del until
+// it is (as for any placement on another thread). Waits are counted (the slow-frame line's `pool placement`, the 10 s line)
+typedef struct { uintptr_t a, e, wlo, whi; uint64_t tk; const char *why; int run; } areq;   // the ask (as given), the pools it may place (keyed, as lookups are), its ticket
+static areq *g_aq; static int g_naq, g_aqcap, g_aq_thr; static uint64_t g_aq_tk;   // asks queued or being placed, in order (under g_amu)
+static _Atomic int g_aq_live; static _Atomic uint64_t g_aq_last;   // asks in g_aq; the last ticket given
+static pthread_mutex_t g_amu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_aq_cv = PTHREAD_COND_INITIALIZER, g_aq_done = PTHREAD_COND_INITIALIZER;
+static _Atomic uint64_t g_apq_n, g_apl_n, g_apl_ns, g_apw_n[2], g_apw_ns[2];   // asks queued, placed by the placer (n, ns), waits for it ([0] the replay's, [1] other threads')
+static __thread uint64_t t_upto = UINT64_MAX;   // the replay thread: the ticket of the submission it records
+uint64_t vka_mem_place_ticket(void) { return atomic_load_explicit(&g_aq_last, memory_order_acquire); }
+void vka_mem_place_upto(uint64_t tk) { t_upto = tk; }
+static void *placer_main(void *arg) {
+    (void)arg; t_bg = 1; pthread_setname_np(pthread_self(), "vk-place");
+    for (;;) {
+        pthread_mutex_lock(&g_amu);
+        int i;
+        for (;;) { for (i = 0; i < g_naq && g_aq[i].run; i++) {} if (i < g_naq) break; pthread_cond_wait(&g_aq_cv, &g_amu); }
+        g_aq[i].run = 1; const areq r = g_aq[i];
+        pthread_mutex_unlock(&g_amu);
+        const uint64_t t0 = mono_ns();
+        pool_need((const void *)r.a, r.e - r.a, r.why, 0);
+        const uint64_t dt = mono_ns() - t0;
+        VKA_SC_ADD(VS_APL_N, 1); VKA_SC_ADD(VS_APL_NS, dt); atomic_fetch_add(&g_apl_n, 1); atomic_fetch_add(&g_apl_ns, dt);
+        pthread_mutex_lock(&g_amu);
+        for (i = 0; i < g_naq; i++) if (g_aq[i].tk == r.tk) { memmove(&g_aq[i], &g_aq[i + 1], (size_t)(g_naq - i - 1) * sizeof *g_aq); g_naq--; break; }
+        atomic_store_explicit(&g_aq_live, g_naq, memory_order_release);
+        pthread_cond_broadcast(&g_aq_done);
+        pthread_mutex_unlock(&g_amu);
+    }
+    return NULL;
+}
+// 1 = queued (or the same ask waits in the queue already: its pools widened by these); 0 = no placer thread or no room: the caller places
+static int aq_push(uintptr_t a, uintptr_t e, uintptr_t wlo, uintptr_t whi, const char *why) {
+    const uintptr_t klo = key(wlo), khi = klo + (whi - wlo);
+    pthread_mutex_lock(&g_amu);
+    if (!g_aq_thr) {
+        pthread_t t; g_aq_thr = pthread_create(&t, NULL, placer_main, NULL) ? -1 : 1;
+        if (g_aq_thr > 0) { pthread_detach(t); VLOG("memory pools are placed on a thread of their own: the game's NVN calls queue them and return (EDEN_NX2_NVN_PLACE_ASYNC=0: in the call)"); }
+        else VRED("no pool placer thread: pools are placed in the game's NVN calls");
+    }
+    if (g_aq_thr < 0) { pthread_mutex_unlock(&g_amu); return 0; }
+    for (int i = 0; i < g_naq; i++) if (!g_aq[i].run && g_aq[i].a <= a && e <= g_aq[i].e) {   // (one not begun: its scan still comes, and sees what this one saw)
+        if (klo < g_aq[i].wlo) g_aq[i].wlo = klo;
+        if (khi > g_aq[i].whi) g_aq[i].whi = khi;
+        pthread_mutex_unlock(&g_amu); return 1;
+    }
+    if (g_naq == g_aqcap) { int nc = g_aqcap ? 2 * g_aqcap : 64; areq *n = realloc(g_aq, (size_t)nc * sizeof *n); if (!n) { pthread_mutex_unlock(&g_amu); return 0; } g_aq = n; g_aqcap = nc; }
+    g_aq[g_naq++] = (areq){a, e, klo, khi, ++g_aq_tk, why, 0};
+    atomic_store_explicit(&g_aq_last, g_aq_tk, memory_order_release); atomic_store_explicit(&g_aq_live, g_naq, memory_order_release);
+    pthread_cond_signal(&g_aq_cv);
+    pthread_mutex_unlock(&g_amu);
+    VKA_SC_ADD(VS_APQ_N, 1); atomic_fetch_add(&g_apq_n, 1);
+    return 1;
+}
+// Wait while an ask over [lo, hi) (keyed) is queued or being placed (upto: or one with a ticket up to it); 1 = it waited. Never on the placer or the ahead thread
+static int aq_wait_on(uintptr_t lo, uintptr_t hi, uint64_t upto) {
+    if (t_bg || !atomic_load_explicit(&g_aq_live, memory_order_acquire)) return 0;
+    uint64_t t0 = 0;
+    pthread_mutex_lock(&g_amu);
+    for (;;) {
+        int hit = 0; for (int i = 0; i < g_naq && !hit; i++) hit = (g_aq[i].wlo < hi && lo < g_aq[i].whi) || g_aq[i].tk <= upto;
+        if (!hit) break;
+        if (!t0) t0 = mono_ns();
+        pthread_cond_wait(&g_aq_done, &g_amu);
+    }
+    pthread_mutex_unlock(&g_amu);
+    if (!t0) return 0;
+    const uint64_t dt = mono_ns() - t0; const int o = !vka_on_replay;
+    VKA_SC_ADD(VS_APW_N, 1); VKA_SC_ADD(VS_APW_NS, dt); atomic_fetch_add(&g_apw_n[o], 1); atomic_fetch_add(&g_apw_ns[o], dt);
+    return 1;
+}
+static int aq_wait(uintptr_t lo, uintptr_t hi) { return aq_wait_on(lo, hi, 0); }
+static void aq_wait_upto(void) { aq_wait_on(0, 0, t_upto); }
+static void aq_drain(void) {   // (the teardown: the asks left are placed before the table goes; at most 2 s)
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 2;
+    pthread_mutex_lock(&g_amu);
+    while (g_naq && g_aq_thr > 0) if (pthread_cond_timedwait(&g_aq_done, &g_amu, &dl)) break;
+    pthread_mutex_unlock(&g_amu);
 }
 static void lazy_release_note(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_lock(&g_pmu);   // pools not placed yet (DM_VK_PLACE_LAZY) over the range: their storage leaves the guest too
@@ -1333,9 +1460,13 @@ void vka_mem_place_stats(char *o, size_t n) {
     if (k < n && atomic_load(&g_ub_bytes)) k += (size_t)snprintf(o + k, n - k, " pinned by udmabufs %.0f MiB, of it never touched by the guest before %.0f MiB (the pin allocated it);",
                                                                   atomic_load(&g_ub_bytes) / 1048576.0, atomic_load(&g_ub_new) / 1048576.0);
 #endif
-    if (k < n) snprintf(o + k, n - k, " held back from placing ahead %llu (%.0f MiB), of them placed later %llu (%.0f MiB); by parts (from %llu MiB, %llu MiB granules) %d pools, %.0f of %.0f MiB placed; %d whole pools not placed (%.0f MiB)",
+    if (k < n) k += (size_t)snprintf(o + k, n - k, " held back from placing ahead %llu (%.0f MiB), of them placed later %llu (%.0f MiB); by parts (from %llu MiB, %llu MiB granules) %d pools, %.0f of %.0f MiB placed; %d whole pools not placed (%.0f MiB)",
                         (unsigned long long)atomic_load(&g_held_n), atomic_load(&g_held_b) / 1048576.0, (unsigned long long)atomic_load(&g_held_later_n), atomic_load(&g_held_later_b) / 1048576.0,
                         (unsigned long long)(part_min() >> 20), (unsigned long long)(part_gran() >> 20), np, pb / 1048576.0, ps / 1048576.0, nl, lb / 1048576.0);
+    // Lichii: where pools were placed since the start (Placing off the game's threads)
+    if (k < n) snprintf(o + k, n - k, "; placed in the game's calls %llu in %.0f ms; queued for the placer %llu, placed there %llu in %.0f ms; waits for the placer: the replay %llu in %.0f ms, other threads %llu in %.0f ms",
+                        (unsigned long long)atomic_load(&g_gpl_n), atomic_load(&g_gpl_ns) / 1e6, (unsigned long long)atomic_load(&g_apq_n), (unsigned long long)atomic_load(&g_apl_n), atomic_load(&g_apl_ns) / 1e6,
+                        (unsigned long long)atomic_load(&g_apw_n[0]), atomic_load(&g_apw_ns[0]) / 1e6, (unsigned long long)atomic_load(&g_apw_n[1]), atomic_load(&g_apw_ns[1]) / 1e6);
 }
 // The live memory pools (the frame capture's regions, vka_capture.c): at most max of them, the count returned
 int vka_pools(uint64_t *lo, uint64_t *size, int max) {
@@ -1359,6 +1490,7 @@ int dm_gfx_guest_release(uintptr_t lo, uintptr_t hi) { return vka_mem_release(lo
 
 // Lichii: the teardown (vka_dev.c vka_destroy): every import and pack, the views of guest memory under them, udmabuf's device
 void vka_mem_destroy(void) {
+    aq_drain();
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
     for (int i = 0; i < g_nsg; i++) {
         seg_t *s = &g_sg[i];

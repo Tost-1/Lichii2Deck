@@ -36,6 +36,7 @@ enum { J_SUB = 1, J_PRESENT, J_FORGET, J_EVENT };
 typedef struct {
     int kind;
     uint64_t serial, fence, frame; int origin_ll;   // J_SUB: the queue, its window origin, the fence reserved for it, the game's frame when it submitted
+    uint64_t place_tk;                           // J_SUB (Lichii): the pool placements queued before it (vka_mem_place_ticket)
     const uint8_t **h; int nh;                   // J_SUB: the command handles, in order
     uint64_t wait[NVN_QUEUE_WAITS]; int nwait;   // J_SUB: the fences it waits for (mtl_sub_wait)
     uint64_t ticket; tex_t t; double period; int has_crop, crop[4];   // J_PRESENT
@@ -113,7 +114,7 @@ static void *worker_main(void *arg) {
         struct rusage ru0 = {0}; if (j.kind == J_SUB) getrusage(RUSAGE_THREAD, &ru0);   // (Lichii: the replay thread's page faults, for the slow-frame line)
         aff_check();
         if (j.kind == J_SUB) {
-            vka_rp_queue_activate(j.serial); vka_rp_set_queue_origin(j.origin_ll);
+            vka_rp_queue_activate(j.serial); vka_rp_set_queue_origin(j.origin_ll); vka_mem_place_upto(j.place_tk);
             vka_gp_sub_frame(j.frame); vka_exec_sub_frame(j.frame); vka_rp_sub_begin();
             for (int i = 0; i < j.nwait; i++) vka_rp_sub_wait(j.wait[i]);
             for (int i = 0; i < j.nh; i++) vka_rp_exec(j.h[i], j.fence);
@@ -236,7 +237,7 @@ uint64_t mtl_sub_commit(void) {
     job_t j = {J_SUB}; j.serial = g_pend_serial; j.origin_ll = g_pend_origin; j.nh = g_cur.nh;
     j.nwait = g_cur.nwait; memcpy(j.wait, g_cur.wait, sizeof j.wait);
     j.h = malloc((size_t)(j.nh ? j.nh : 1) * sizeof *j.h); if (j.nh) memcpy(j.h, g_cur.h, (size_t)j.nh * sizeof *j.h);
-    j.fence = vka_fence_next(); j.frame = vka_frame();
+    j.fence = vka_fence_next(); j.frame = vka_frame(); j.place_tk = vka_mem_place_ticket();
     for (int i = 0; i < j.nh; i++) fence_syncs(j.h[i], j.fence, 0);
     { void vka_fog_snapshot(uint64_t serial, uint64_t fence); vka_fog_snapshot(j.serial, j.fence); }   // Fritchii (vka_draw.c fog_bind)
     push(&j);
