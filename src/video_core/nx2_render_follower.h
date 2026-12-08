@@ -188,7 +188,7 @@ public:
             }
             read_at += header.bytes;
             freed.store(read_at, std::memory_order_release);
-            played.store(header.number, std::memory_order_release);
+            played.store(header.number, std::memory_order_seq_cst);
             WakeEngine();
             return header.kind;
         }
