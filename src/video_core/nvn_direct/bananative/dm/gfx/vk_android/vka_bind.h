@@ -80,6 +80,12 @@ typedef int (*vka_read_fn)(void *ctx, uint64_t addr, void *out, size_t n);
 // (nvn_direct.h NVN_DIRECT_DESC_MESH_PAYLOAD, _OFFSETS, _ARGS): a VKA_R_MESH_AUX of that bank the draw binds (vka_draw.c g_mesh_aux)
 #define VKA_KIND_MESH_AUX 74
 
+// Lichii: what a walk result depends on, for the replay's bind-time cache (vka_draw.c): the binding slots it was read from (VKA_DEP: a class and a slot each), and vol when
+// it also reads guest memory (a handle or pointer kept in a uniform buffer, or behind a pointer), which changes without a bind and is read again at every draw
+enum { VKA_DEP_UBO = 1, VKA_DEP_SSBO, VKA_DEP_TEX, VKA_DEP_SAMP, VKA_DEP_IMG, VKA_DEP_C2 };   // C2: the driver's handle tables of the stage (every texture, sampler and image slot)
+#define VKA_DEP(c, s) ((uint16_t)((c) << 8 | ((s) & 255)))
+typedef struct { uint8_t n, vol; uint16_t d[4]; } vka_dep;
+
 #define VKA_WALK_REFUSE (-1)
 // Walks one stage's binding records (e->bind_count of them from b) for NVN stage nvn_stage. Writes at most max results to out and returns their count, or VKA_WALK_REFUSE with
 // *why set when the draw cannot run correctly. Storage buffers of global memory (SBUF, SBUF_UBO, UBO_PTR): with the library's ssbo_align (header; DMSH_VK_SSBO_ALIGN) they are
@@ -87,6 +93,13 @@ typedef int (*vka_read_fn)(void *ctx, uint64_t addr, void *out, size_t n);
 // device's dev_align refuses the draw. An UNKNOWN record refuses it too. *uses_pool is set when the shader reads set 1 (the texture, sampler or image pool)
 int vka_walk(const vka_bstate *s, int nvn_stage, const dmsh_vk_entry *e, const dmsh_vk_bind *b, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx,
              vka_res *out, int max, int *uses_pool, char *why, size_t whyn);
+// vka_walk with, for each result, the binding record and element it came from and what it was read from (ix: max entries, or NULL)
+typedef struct { uint16_t bi, k; vka_dep dep; } vka_wix;
+int vka_walk_ex(const vka_bstate *s, int nvn_stage, const dmsh_vk_entry *e, const dmsh_vk_bind *b, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx,
+                vka_res *out, vka_wix *ix, int max, int *uses_pool, char *why, size_t whyn);
+// One element k of binding record b (vka_walk's loop body): 1 = *out is its result, or VKA_WALK_REFUSE with *why set. dep (optional): what the result was read from
+int vka_walk_rec(const vka_bstate *s, int nvn_stage, const dmsh_vk_bind *b, unsigned k, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx, vka_res *out, vka_dep *dep,
+                 char *why, size_t whyn);
 // Fills a driver segment as the GPU's driver would (nvn_mtl.m encode_args NVN_RB_DRV0 / DRV2 / PUSH): DMSH_DRV_SIZE bytes for banks 0 and 2, DMSH_PUSH_SIZE for the push bank.
 // pool: the shader reads the pools (c2 then holds the handles without the pools' bases, as the game wrote them)
 void vka_drv_fill(const vka_bstate *s, int nvn_stage, int bank, int pool, uint8_t *d);

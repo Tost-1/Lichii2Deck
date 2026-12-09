@@ -66,7 +66,7 @@ static const char *const g_restart[] = {"DM_VK_VALIDATE", "DM_VK_DRIVER", "DM_VK
 // Switches the replay reads again after a change (VKA_ENV, or at use); a table, so the log line can say which kind a key is
 static const char *const g_live[] = {"DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S", "DM_VK_HANG_EXIT", "DM_VK_FRAME_RATE", "DM_VK_FRAME_RATE_HOLD", "DM_VK_PCACHE_SAVE_S", "DM_VK_GPL_GIVEUP", "DM_VK_GPL_PROBE", "DM_VK_PREWARM_KEEP", "DM_VK_PRETRANSFORM", "DM_VK_TEX_TRACK",
                                      "DM_VK_CHUNK", "DM_VK_PASS_CLEARS", "DM_VK_PASS_KEEP", "DM_VK_DYN_FILTER", "DM_VK_PROF", "DM_VK_ROWS", "DM_VK_SYNCLOG", "DM_VK_UBWC", "DM_VK_IMG_UPGRADE", "DM_VK_DONE_LAST", "DM_VK_AFF_REPLAY", "DM_VK_AFF_ALL",
-                                     "DM_VK_NANSCAN_DUMP", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_BAR_KEEP", "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN",
+                                     "DM_VK_NANSCAN_DUMP", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_BAR_KEEP", "DM_VK_DRV_MEMO", "DM_VK_BIND_VERIFY", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN",
                                      "DM_VK_ENC", "DM_VK_TEX_MEMO", "DM_VK_CHUNK_PASS",
                                      "EDEN_NX2_NVN_PACE_TRACE", "EDEN_NX2_NVN_DISPLAY_HZ", "EDEN_NX2_NVN_RT_TINY_KB",
                                      "FRITCHII_RT_SUPERSEDE", "FRITCHII_RT_SUPERSEDE_IDLE",
@@ -133,9 +133,10 @@ static void snap(frec *r, uint64_t f) {
 static void cap_line(uint64_t f) {   // frame f, once its GPU time is in (8 frames on)
     const frec *a = &g_rec[f % NREC], *b = &g_rec[(f + 1) % NREC];
     if (a->frame != f || b->frame != f + 1) return;
-    VLOG("ctl: capture frame %llu: %.2f ms, %llu draws (%llu skipped), %llu dispatches, %llu render passes, %llu full barriers, %llu clears / copies, %llu submissions; recording %.2f ms, GPU %.2f ms",
+    VLOG("ctl: capture frame %llu: %.2f ms, %llu draws (%llu skipped), %llu dispatches, %llu render passes, %llu full barriers, %llu clears / copies, %llu submissions, vkQueueSubmit %llu (%llu on the replay thread, %llu on vk-enc); recording %.2f ms, GPU %.2f ms",
          (unsigned long long)f, (b->t - a->t) / 1e6, (unsigned long long)(b->draws - a->draws), (unsigned long long)(b->skipped - a->skipped), (unsigned long long)(b->disp - a->disp),
          (unsigned long long)(b->rp - a->rp), (unsigned long long)(b->bar - a->bar), (unsigned long long)(b->ops - a->ops), (unsigned long long)(b->subs - a->subs),
+         (unsigned long long)(b->sc[VS_SUBQ_N] - a->sc[VS_SUBQ_N]), (unsigned long long)(b->sc[VS_SUB_N] - a->sc[VS_SUB_N]), (unsigned long long)(b->sc[VS_SUBQ_ENC_N] - a->sc[VS_SUBQ_ENC_N]),
          (b->rec_ns - a->rec_ns) / 1e6, mtl_gpu_ms(f));
 }
 static void stats_line(uint64_t f) {
@@ -149,9 +150,10 @@ static void stats_line(uint64_t f) {
     for (int i = 0; i < g_novr && sn < sizeof sw; i++) sn += (size_t)snprintf(sw + sn, sizeof sw - sn, " %s=%s", g_ovr[i].key, g_ovr[i].set ? g_ovr[i].val : "(unset)");
     pthread_mutex_unlock(&g_emu);
     VLOG("ctl: stats at frame %llu, last %d frames: %.1f fps (%.1f presented), %.2f ms a frame; per frame %.0f draws (%.0f skipped), %.0f dispatches, %.0f render passes, %.0f full barriers, "
-         "%.0f clears / copies, %.1f submissions, recording %.2f ms, GPU %.2f ms (%d frames); placed memory %.0f MB (peak %.0f); images %.0f MB (%d; GPU-written %.0f MB, from storage %.0f MB); switches set live:%s",
+         "%.0f clears / copies, %.1f submissions, vkQueueSubmit %.1f (%.1f on the replay thread, %.1f on vk-enc), recording %.2f ms, GPU %.2f ms (%d frames); placed memory %.0f MB (peak %.0f); images %.0f MB (%d; GPU-written %.0f MB, from storage %.0f MB); switches set live:%s",
          (unsigned long long)f, n, fps[0], fps[1], (b->t - a->t) / 1e6 / k, (b->draws - a->draws) / k, (b->skipped - a->skipped) / k, (b->disp - a->disp) / k, (b->rp - a->rp) / k,
-         (b->bar - a->bar) / k, (b->ops - a->ops) / k, (b->subs - a->subs) / k, (b->rec_ns - a->rec_ns) / 1e6 / k, ng ? gpu / ng : -1.0, ng, placed / 1e6, peak / 1e6, img / 1e6, img_n, img_gw / 1e6, (img - img_gw) / 1e6, sn ? sw : " none");
+         (b->bar - a->bar) / k, (b->ops - a->ops) / k, (b->subs - a->subs) / k, (b->sc[VS_SUBQ_N] - a->sc[VS_SUBQ_N]) / k, (b->sc[VS_SUB_N] - a->sc[VS_SUB_N]) / k, (b->sc[VS_SUBQ_ENC_N] - a->sc[VS_SUBQ_ENC_N]) / k,
+         (b->rec_ns - a->rec_ns) / 1e6 / k, ng ? gpu / ng : -1.0, ng, placed / 1e6, peak / 1e6, img / 1e6, img_n, img_gw / 1e6, (img - img_gw) / 1e6, sn ? sw : " none");
     { char ab[400]; vka_tex_alias_stats(ab, sizeof ab); VLOG("ctl: %s", ab); }
     { char im[1600]; vka_imem_stats(im, sizeof im); VLOG("ctl: %s", im); }
     { char bs[1000]; vka_tex_big_stats(bs, sizeof bs); if (bs[0]) VLOG("ctl: %s", bs); }

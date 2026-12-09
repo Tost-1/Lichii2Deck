@@ -28,14 +28,25 @@ static uint64_t ubo_word(const vka_bstate *s, int st, int reg, unsigned off, uns
 static int ubo_tex_id(const vka_bstate *s, uint32_t h) { int t = (int)(h & 0xfffff); return t ? t + s->tex_base : 0; }
 static int ubo_samp_id(const vka_bstate *s, uint32_t h) { int x = (int)(h >> 20); return x ? x + s->samp_base : 0; }
 
+// What a result is read from (vka_dep): one slot, a texture slot (vka_tex_slot: its image slot too), the uniform slot of a word read from memory (which is read again at each draw)
+static void dep_add(vka_dep *dp, int cls, unsigned slot) { if (dp->n < 4) dp->d[dp->n++] = VKA_DEP(cls, slot); else dp->vol = 1; }
+static void dep_tex(vka_dep *dp, unsigned reg) {
+    if (reg >= 32 && reg - 32 < DMSH_C2_IMG_SLOTS) dep_add(dp, VKA_DEP_IMG, reg - 32);
+    if (reg < VKA_NTEX) dep_add(dp, VKA_DEP_TEX, reg);
+}
+static void dep_ubo(vka_dep *dp, int reg) { if (reg >= 0 && reg < 16) dep_add(dp, VKA_DEP_UBO, (unsigned)reg); dp->vol = 1; }
+
 // The sampler half of a combined image sampler (skind, sreg, soff); element k of an array
-static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned k, vka_read_fn rd, void *ctx) {
+static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned k, vka_read_fn rd, void *ctx, vka_dep *dp) {
     switch (b->skind) {
-    case DMSH_VK_KIND_SAMP_TEX: return b->sreg >= 0 && b->sreg < VKA_NTEX ? (int)(vka_tex_slot(s, st, (unsigned)b->sreg) >> 20 & 0xfff) : 0;   // the handle the texture half reads
-    case DMSH_VK_KIND_SAMP: return b->sreg >= 0 && b->sreg < 128 ? (int)(s->samp[st][b->sreg] >> 20 & 0xfff) : 0;
+    case DMSH_VK_KIND_SAMP_TEX: if (b->sreg >= 0 && b->sreg < VKA_NTEX) dep_tex(dp, (unsigned)b->sreg);
+        return b->sreg >= 0 && b->sreg < VKA_NTEX ? (int)(vka_tex_slot(s, st, (unsigned)b->sreg) >> 20 & 0xfff) : 0;   // the handle the texture half reads
+    case DMSH_VK_KIND_SAMP: if (b->sreg >= 0 && b->sreg < 128) dep_add(dp, VKA_DEP_SAMP, (unsigned)b->sreg);
+        return b->sreg >= 0 && b->sreg < 128 ? (int)(s->samp[st][b->sreg] >> 20 & 0xfff) : 0;
     case DMSH_VK_KIND_SAMP_ID: return b->sreg > 0 ? b->sreg : 0;   // a constant of the shader (nvn_mtl.m NVN_RB_SAMPI): taken as it is
-    case DMSH_VK_KIND_SAMP_UBO: return ubo_samp_id(s, (uint32_t)ubo_word(s, st, b->sreg, b->soff, 4, rd, ctx));
+    case DMSH_VK_KIND_SAMP_UBO: dep_ubo(dp, b->sreg); return ubo_samp_id(s, (uint32_t)ubo_word(s, st, b->sreg, b->soff, 4, rd, ctx));
     case DMSH_VK_KIND_SAMP_C2A: {   // the handle at c2 byte off + 8 k, ORed with the separate sampler word at soff (nvn_mtl.m NVN_RB_SAMPA)
+        dep_add(dp, VKA_DEP_C2, 0);
         uint64_t sw = b->soff != 0xFFFF ? vka_c2_handle(s, st, b->soff) : 0;
         return (int)((vka_c2_handle(s, st, b->off + 8u * k) | sw) >> 20 & 0xfff); }
     default: return 0;
@@ -47,22 +58,18 @@ static int refuse(char *why, size_t n, const char *fmt, ...) {
     return VKA_WALK_REFUSE;
 }
 
-int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_bind *bs, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *ctx,
-             vka_res *out, int max, int *uses_pool, char *why, size_t whyn) {
-    int n = 0;
+int vka_walk_rec(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned k, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *ctx, vka_res *out, vka_dep *dep,
+                 char *why, size_t whyn) {
+    vka_dep dtmp, *dp = dep ? dep : &dtmp; memset(dp, 0, sizeof *dp);
     if (st < 0 || st >= VKA_NSTAGE) return refuse(why, whyn, "NVN stage %d", st);
-    for (unsigned i = 0; i < e->bind_count; i++) {
-        const dmsh_vk_bind *b = &bs[i];
-        if (b->kind == DMSH_VK_KIND_UNKNOWN) return refuse(why, whyn, "binding %u has no placed kind", b->binding);
-        if (b->set == DMSH_VK_SET_POOL || b->kind == DMSH_VK_KIND_TEX_POOL || b->kind == DMSH_VK_KIND_SAMP_POOL) { if (uses_pool) *uses_pool = 1; continue; }
-        unsigned cnt = b->count ? b->count : 1;
-        for (unsigned k = 0; k < cnt; k++) {
-            if (n >= max) return refuse(why, whyn, "more than %d descriptors", max);
+    {
+        {
             vka_res r = {VKA_R_NULL, b->desc, b->flags, b->dim, b->binding, (uint16_t)k, 0, 0, 0, 0, 0};
             int reg = b->reg;
             int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || reg < 0;
             switch (b->kind) {
             case DMSH_VK_KIND_CBUF:
+                if (!noslot && reg < 16) dep_add(dp, VKA_DEP_UBO, (unsigned)reg);
                 if (!noslot && reg < 16 && s->ubo[st][reg].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg].addr; r.size = s->ubo[st][reg].size; }
                 break;
             case DMSH_VK_KIND_C1: r.what = VKA_R_C1; break;
@@ -74,35 +81,43 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             case VKA_KIND_MESH_AUX: r.what = VKA_R_MESH_AUX; r.bank = (int16_t)reg; break;
             case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR: {
                 const vka_range *u = noslot || reg >= 16 ? NULL : b->kind == DMSH_VK_KIND_SBUF ? &s->ssbo[st][reg] : &s->ubo[st][reg];
+                if (u) dep_add(dp, b->kind == DMSH_VK_KIND_SBUF ? VKA_DEP_SSBO : VKA_DEP_UBO, (unsigned)reg);
                 if (u && u->addr) { r.what = VKA_R_BUF; r.addr = u->addr; r.size = u->size; }
                 break; }
             case DMSH_VK_KIND_SBUF_UBO: {
+                if (!noslot) dep_ubo(dp, reg);
                 uint64_t a = noslot ? 0 : ubo_word(s, st, reg, b->off, 8, rd, ctx);
                 if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk
                 break; }
             case VKA_KIND_SBUF_IND: case VKA_KIND_SBUF_UBO_IND: case VKA_KIND_UBO_PTR_IND: {   // Lichii: the address is the word at the pointer + soff, read as the CPU sees it now
+                if (!noslot) { if (b->kind == VKA_KIND_SBUF_IND) { if (reg < 16) dep_add(dp, VKA_DEP_SSBO, (unsigned)reg); } else if (b->kind == VKA_KIND_UBO_PTR_IND) { if (reg < 16) dep_add(dp, VKA_DEP_UBO, (unsigned)reg); }
+                               else dep_ubo(dp, reg);
+                               dp->vol = 1; }
                 uint64_t p = noslot ? 0 : b->kind == VKA_KIND_SBUF_IND ? (reg < 16 ? s->ssbo[st][reg].addr : 0) : b->kind == VKA_KIND_UBO_PTR_IND ? (reg < 16 ? s->ubo[st][reg].addr : 0)
                            : ubo_word(s, st, reg, b->off, 8, rd, ctx), a = 0;
                 if (p && rd && rd(ctx, p + b->soff, &a, 8) && a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk
                 break; }
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {
+                if (b->kind == DMSH_VK_KIND_TEX_C2A) dep_add(dp, VKA_DEP_C2, 0); else if (!noslot) { if (b->kind == DMSH_VK_KIND_TEX_UBO) dep_ubo(dp, reg); else dep_tex(dp, (unsigned)reg); }
                 int tid = b->kind == DMSH_VK_KIND_TEX_UBO ? (noslot ? 0 : ubo_tex_id(s, (uint32_t)ubo_word(s, st, reg, b->off, 4, rd, ctx)))
                         : b->kind == DMSH_VK_KIND_TEX_C2A ? (int)(vka_c2_handle(s, st, b->off + 8u * k) & 0xfffff)
                         : noslot ? 0 : (int)(vka_tex_slot(s, st, (unsigned)reg) & 0xfffff);
-                int sid = b->skind ? samp_of(s, st, b, k, rd, ctx) : 0;
+                int sid = b->skind ? samp_of(s, st, b, k, rd, ctx, dp) : 0;
                 if (tid) { r.what = VKA_R_TEX; r.tid = tid; r.sid = sid; }
                 break; }
             case DMSH_VK_KIND_TBUF: case VKA_KIND_TBUF_UBO: {
+                if (!noslot) { if (b->kind == VKA_KIND_TBUF_UBO) dep_ubo(dp, reg); else dep_tex(dp, (unsigned)reg); }
                 int tid = noslot ? 0 : b->kind == VKA_KIND_TBUF_UBO ? ubo_tex_id(s, (uint32_t)ubo_word(s, st, reg, b->off, 4, rd, ctx)) : (int)(vka_tex_slot(s, st, (unsigned)reg) & 0xfffff);
                 if (tid) { r.what = VKA_R_TBUF; r.tid = tid; }
                 break; }
             case DMSH_VK_KIND_IMG: case VKA_KIND_IMG_UBO: {
+                if (!noslot) { if (b->kind == VKA_KIND_IMG_UBO) dep_ubo(dp, reg); else if (reg < 32) dep_add(dp, VKA_DEP_IMG, (unsigned)reg); }
                 int tid = noslot ? 0 : b->kind == VKA_KIND_IMG_UBO ? ubo_tex_id(s, (uint32_t)ubo_word(s, st, reg, b->off, 4, rd, ctx)) : reg >= 32 ? 0 : (int)(s->img[st][reg] & 0xfffff);
                 if (tid) { r.what = b->desc == 5 /* STORAGE_TEXEL_BUFFER */ ? VKA_R_TBUF : VKA_R_IMG; r.tid = tid; }   // (Lichii: an image buffer is a texel buffer)
                 break; }
             case DMSH_VK_KIND_SAMP: case DMSH_VK_KIND_SAMP_TEX: case DMSH_VK_KIND_SAMP_ID: case DMSH_VK_KIND_SAMP_UBO: case DMSH_VK_KIND_SAMP_C2A: {
                 dmsh_vk_bind sb = *b; sb.skind = b->kind; sb.sreg = b->reg; sb.soff = b->kind == DMSH_VK_KIND_SAMP_C2A ? b->soff : b->off;   // a sampler on its own: its own fields name it
-                int sid = noslot && b->kind != DMSH_VK_KIND_SAMP_C2A ? 0 : samp_of(s, st, &sb, k, rd, ctx);
+                int sid = noslot && b->kind != DMSH_VK_KIND_SAMP_C2A ? 0 : samp_of(s, st, &sb, k, rd, ctx, dp);
                 if (sid) { r.what = VKA_R_TEX; r.sid = sid; }
                 break; }
             case DMSH_VK_KIND_GMEM_MAP: r.what = VKA_R_GMEM_MAP; break;
@@ -117,10 +132,33 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 else if (dev_align && (r.addr & (dev_align - 1)))
                     return refuse(why, whyn, "storage buffer (binding %u, slot %d) at %#llx is not %llu-byte aligned (a library built before ssbo_align)", b->binding, reg, (unsigned long long)r.addr, (unsigned long long)dev_align);
             }
-            out[n++] = r;
+            *out = r;
+        }
+    }
+    return 1;
+}
+
+int vka_walk_ex(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_bind *bs, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *ctx,
+                vka_res *out, vka_wix *ix, int max, int *uses_pool, char *why, size_t whyn) {
+    int n = 0;
+    if (st < 0 || st >= VKA_NSTAGE) return refuse(why, whyn, "NVN stage %d", st);
+    for (unsigned i = 0; i < e->bind_count; i++) {
+        const dmsh_vk_bind *b = &bs[i];
+        if (b->kind == DMSH_VK_KIND_UNKNOWN) return refuse(why, whyn, "binding %u has no placed kind", b->binding);
+        if (b->set == DMSH_VK_SET_POOL || b->kind == DMSH_VK_KIND_TEX_POOL || b->kind == DMSH_VK_KIND_SAMP_POOL) { if (uses_pool) *uses_pool = 1; continue; }
+        unsigned cnt = b->count ? b->count : 1;
+        for (unsigned k = 0; k < cnt; k++) {
+            if (n >= max) return refuse(why, whyn, "more than %d descriptors", max);
+            if (vka_walk_rec(s, st, b, k, ssbo_align, dev_align, rd, ctx, &out[n], ix ? &ix[n].dep : NULL, why, whyn) < 0) return VKA_WALK_REFUSE;
+            if (ix) { ix[n].bi = (uint16_t)i; ix[n].k = (uint16_t)k; }
+            n++;
         }
     }
     return n;
+}
+int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_bind *bs, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *ctx,
+             vka_res *out, int max, int *uses_pool, char *why, size_t whyn) {
+    return vka_walk_ex(s, st, e, bs, ssbo_align, dev_align, rd, ctx, out, NULL, max, uses_pool, why, whyn);
 }
 
 static int c0_ssbo_base(int st) { return st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : st == 2 ? DMSH_C0_SSBO_GS : st == 5 ? DMSH_C0_SSBO_CS : st == 6 ? DMSH_C0_SSBO_TS : st == 7 ? DMSH_C0_SSBO_MS : -1; }

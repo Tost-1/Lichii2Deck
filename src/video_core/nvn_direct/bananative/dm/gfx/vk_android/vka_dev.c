@@ -326,6 +326,7 @@ int vka_ok(void) { return __atomic_load_n(&g_state, __ATOMIC_ACQUIRE) > 0; }
 // Fence n's queue and value on its timeline (multi): the completion thread waits for that, then signals V.tl = n. q < 0: no GPU work signals it (the host takes it as reached)
 enum { FQ_RING = 4096 };
 static struct { uint64_t fence, qv; int q; } g_fq[FQ_RING];
+static pthread_mutex_t g_fqmu = PTHREAD_MUTEX_INITIALIZER;   // Lichii: g_fq (the coalescer fills it before the queue submission is made; under the queue lock in sub_ex, which takes this one inside)
 static uint64_t sub_ex(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages,
                        uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals, VkSemaphore bin_signal, VkResult *res);
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal) {
@@ -339,6 +340,7 @@ static uint64_t sub_ex(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t 
                        uint32_t nsig, const VkSemaphore *sig_sems, const uint64_t *sig_vals, VkSemaphore bin_signal, VkResult *res) {
     int host = q < 0 || !V.multi; if (q < 0 || q >= V.nq - 1 || !V.multi) q = 0;   // (host: the host queue V.q; with signal, its fences are recorded under queue 0's slot... none signal: the replay's go through queues 0..nq-2)
     VkSemaphore sig[24]; uint64_t sv[24]; uint32_t ns = 0;
+    vka_subq_flush();   // (Lichii: a group held from a merged submission goes first, in order)
     vka_qlock();
     uint64_t qv = 0;
     if (signal && !V.multi) { sig[ns] = V.tl; sv[ns++] = signal; }
@@ -355,10 +357,11 @@ static uint64_t sub_ex(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t 
     VkCommandBuffer cbs[2]; uint32_t ncb = 0; if (pre) cbs[ncb++] = pre; if (cb) cbs[ncb++] = cb;
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nwait, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
                        .commandBufferCount = ncb, .pCommandBuffers = cbs, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
-    const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0; const long ff = vka_fph_begin();
+    const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0, ta = now_ns(); const long ff = vka_fph_begin();
     VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(host ? V.q : V.qs[q], 1, &si, VK_NULL_HANDLE);
     vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);   // (Lichii: the slow-frame line)
-    if (signal) { if (r && V.multi) V.qseq[q]--; g_fq[signal % FQ_RING].fence = signal; g_fq[signal % FQ_RING].q = r ? -1 : q; g_fq[signal % FQ_RING].qv = qv; }   // (Lichii: one queue too, for vka_fence_signal)
+    vka_sub_all(1, ncb, now_ns() - ta);
+    if (signal) { pthread_mutex_lock(&g_fqmu); if (r && V.multi) V.qseq[q]--; g_fq[signal % FQ_RING].fence = signal; g_fq[signal % FQ_RING].q = r ? -1 : q; g_fq[signal % FQ_RING].qv = qv; pthread_mutex_unlock(&g_fqmu); }   // (Lichii: one queue too, for vka_fence_signal)
     if (!r && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
     vka_qunlock();
     *res = r;
@@ -368,6 +371,7 @@ static uint64_t sub_ex(int q, VkCommandBuffer pre, VkCommandBuffer cb, uint64_t 
 // for no more), upload batches and sparse binds. Lichii: no vkQueueWaitIdle, which nothing bounds and which held the queue lock
 int vka_queue_idle(void) {
     if (vka_hung()) return 0;
+    vka_subq_flush();   // (Lichii: what a merged submission still holds is handed over first)
     vka_qlock();
     const uint64_t f = vka_fence_queued(), u = vka_up_last(); const VkSemaphore ut = vka_up_timeline(); uint64_t sp = 0; const VkSemaphore st = vks_timeline(&sp);
     vka_qunlock();
@@ -386,18 +390,18 @@ uint64_t vka_fence_queued(void) { return __atomic_load_n(&V.tl_queued, __ATOMIC_
 // the fence. 0: no queue submission signals it (it ran on the CPU, or vkQueueSubmit failed and the host signals it), or it is more than FQ_RING fences ago
 int vka_fence_signal(uint64_t fence, VkSemaphore *sem, uint64_t *val) {
     if (!fence) return 0;
-    vka_qlock();
+    pthread_mutex_lock(&g_fqmu);   // (Lichii: not the queue lock: a merged submission's fence is entered before its queue submission is made, and the present need not wait for Lichii's own)
     const int ok = g_fq[fence % FQ_RING].fence == fence && g_fq[fence % FQ_RING].q >= 0;
     if (ok) { *sem = V.multi ? V.qtl[g_fq[fence % FQ_RING].q] : V.tl; *val = V.multi ? g_fq[fence % FQ_RING].qv : fence; }
-    vka_qunlock();
+    pthread_mutex_unlock(&g_fqmu);
     return ok;
 }
 int vka_fence_queue(uint64_t fence, int *q, VkSemaphore *sem, uint64_t *val) {   // (the slot holds the fence until FQ_RING later ones: an older one is not known)
     if (!V.multi || !fence) return 0;
-    vka_qlock();
+    pthread_mutex_lock(&g_fqmu);
     const int ok = g_fq[fence % FQ_RING].fence == fence && g_fq[fence % FQ_RING].q >= 0;
     if (ok) { *q = g_fq[fence % FQ_RING].q; *sem = V.qtl[*q]; *val = g_fq[fence % FQ_RING].qv; }
-    vka_qunlock();
+    pthread_mutex_unlock(&g_fqmu);
     return ok;
 }
 
@@ -438,6 +442,7 @@ uint64_t vka_done(void) { return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
 // queues may be before an earlier fence of another queue (a sync the game fenced on one queue)
 static int wait_fence(uint64_t fence, uint64_t timeout_ns, int own) {
     if (vka_done() >= fence || vka_stopping()) return 1;   // (Lichii: vka_stop)
+    vka_subq_want(fence);   // (Lichii: a fence in a group a merged submission still holds: the group goes now)
     if (!timeout_ns) { if (!own) return 0; pthread_mutex_lock(&g_fmu); int d = g_fdone[fence % FQ_RING] == fence; pthread_mutex_unlock(&g_fmu); return d; }
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
@@ -720,11 +725,174 @@ static VkCommandPool g_upool; static uint64_t g_uval; static int g_ui = -1; stat
 static uint64_t g_n_ubatch, g_n_uwait;
 static int up_wait(uint64_t v) {   // 1 = the upload timeline reached v
     if (up_done() >= v) return 1;
+    vka_subq_request();   // (Lichii: the batch may be in a group a merged submission still holds)
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_utl, .pValues = &v};
     uint64_t t0 = now_ns(); VkResult r = vk.vkWaitSemaphores(V.dev, &wi, vka_hang_ns());
     g_n_uwait++; g_uwait_ns += now_ns() - t0; VKA_SC_ADD(VS_WAIT_N, 1); VKA_SC_ADD(VS_WAIT_NS, now_ns() - t0);
     if (r && !vka_hung()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("upload batch %llu not done in %.1f s (%d)", (unsigned long long)v, vka_hang_ns() / 1e9, r); }
     return !r || vka_hung();
+}
+
+// ---------- Lichii: the submit coalescer ----------
+// A bad-spot frame made 17-20 vkQueueSubmit calls on the replay thread: each part (every 600 draws, every pass with emulated mesh draws), each submission's last part and each
+// upload batch. With the encoder thread on and one Vulkan queue they are added to a group (the replay thread's part: a mutex and a few stores) and the group goes to the queue in
+// one vkQueueSubmit made on the encoder thread:
+// - the command buffers go in the order they were added, in one VkSubmitInfo: a command buffer's barriers cover the ones before it in submission order, in a batch as in
+//   separate submissions. A part that waits on a semaphore starts a VkSubmitInfo of its own (the wait holds back that part and the ones after it, as in a queue)
+// - the signals of a VkSubmitInfo's parts go with it, one a semaphore at the highest value: the fence's V.tl value is the highest fence in it (the fences below it are reached
+//   with it: the completion thread runs the effects of every fence up to the value it sees), the upload timeline's the highest batch. A fence in a group completes with
+//   the group's last command buffer, so what a group holds is bounded (below)
+// - the group goes out when its draws reach SQ_DRAWS (700; the first group of a frame: SQ_FIRST_DRAWS, 500, one part, so the GPU starts after ~6 ms of recording, not ~12),
+//   when its oldest command buffer was added SQ_US ago (8 ms: a safety net), at a present job and
+//   when the replay worker has nothing queued (vka_worker.c), when a thread waits for a fence in it (wait_fence) or for an upload batch, and at once for a part whose signals the
+//   replay thread waits for (urgent: cooperative-vector conversion)
+// - order: every other vkQueueSubmit of the replay hands the group over first (sub_ex, vka_up_flush unmerged, the capture copy, vka_queue_idle), and so does a sparse bind queued
+//   behind a held part (vks_tile): the flush puts the bind batch ahead of the group, so it must hold only binds queued before the group's parts
+// - the fence's g_fq entry is made when its last part is added, not when the queue gets it (the present takes the semaphore and value at its fill, a frame ahead of its composite,
+//   which waits for the fence on the CPU first)
+enum { SQ_CB = 512, SQ_INFO = 8, SQ_FEN = 32, SQ_SW = 16, SQ_SS = 24, SQ_SOFT = 192, SQ_DRAWS = 700, SQ_FIRST_DRAWS = 500, SQ_US = 8000 };
+typedef struct { uint32_t cb0, ncb, nw, ns; VkSemaphore ws[SQ_SW], ss[SQ_SS]; uint64_t wv[SQ_SW], sv[SQ_SS]; } sq_info;
+typedef struct { VkCommandBuffer cb[SQ_CB]; uint64_t at[SQ_CB]; sq_info info[SQ_INFO]; uint64_t fence[SQ_FEN], fence_hi, ub_hi; uint32_t ncb, ni, nf, draws; } sq_t;
+static sq_t g_sqa, g_sqb; static sq_t *g_sq = &g_sqa, *g_sql = &g_sqb;   // the group being filled (g_pmu), the buffer the next one is handed over in (the queue lock)
+static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
+_Atomic int vka_merge_on, vka_sq_req;   // a merged submission is being replayed; a group is wanted now
+static _Atomic int g_sq_held, g_sq_early = 1; static _Atomic uint64_t g_sq_hi, g_sq_due;   // a group is held; the next group with draws is the frame's first; the highest fence in it; when it is due (now_ns)
+static void sq_sig(sq_info *in, VkSemaphore s, uint64_t v) {   // (sq_fits made room: only one part with more than SQ_SS signals of its own loses any)
+    for (uint32_t i = 0; i < in->ns; i++) if (in->ss[i] == s) { if (in->sv[i] < v) in->sv[i] = v; return; }
+    if (in->ns < SQ_SS) { in->ss[in->ns] = s; in->sv[in->ns++] = v; }
+    else VRED_ONCE("submit group: a part signals more than %d semaphores: the rest are not signalled", (int)SQ_SS);
+}
+static int sq_fits(const sq_t *g, uint32_t nw, uint32_t ns, const VkSemaphore *ss, VkSemaphore extra) {   // (g_pmu) 0 = the signals do not fit in the VkSubmitInfo they go to: the group goes first
+    const sq_info *in = g->ni && !nw ? &g->info[g->ni - 1] : NULL; uint32_t n = in ? in->ns : 0;
+    for (uint32_t i = 0; i <= ns; i++) {
+        const VkSemaphore s = i < ns ? ss[i] : extra; int have = 0;
+        if (!s) continue;
+        if (in) for (uint32_t j = 0; j < in->ns; j++) have |= in->ss[j] == s;
+        for (uint32_t j = 0; j < i; j++) have |= ss[j] == s;
+        n += !have;
+    }
+    return n <= SQ_SS;
+}
+static sq_info *sq_info_for(sq_t *g, uint32_t nw, const VkSemaphore *ws, const uint64_t *wv) {   // (g_pmu) the VkSubmitInfo the next command buffers go in
+    if (g->ni && !nw) return &g->info[g->ni - 1];
+    sq_info *in = &g->info[g->ni++]; memset(in, 0, sizeof *in); in->cb0 = g->ncb; in->nw = nw;
+    for (uint32_t i = 0; i < nw; i++) { in->ws[i] = ws[i]; in->wv[i] = wv[i]; }
+    return in;
+}
+static int sq_first(uint64_t now) {   // (g_pmu) 1 = the group was empty: it is due SQ_US from now
+    if (atomic_exchange(&g_sq_held, 1)) return 0;
+    atomic_store(&vka_sq_req, 0); atomic_store(&g_sq_due, now + (uint64_t)SQ_US * 1000);
+    return 1;
+}
+void vka_subq_add(VkCommandBuffer pre, VkCommandBuffer cb, uint64_t fence, uint32_t nw, const VkSemaphore *ws, const uint64_t *wv, uint32_t ns, const VkSemaphore *ss, const uint64_t *sv, uint32_t draws, int urgent) {
+    if (nw > SQ_SW) nw = SQ_SW;
+    pthread_mutex_lock(&g_pmu);
+    while (g_sq->ncb + 2 > SQ_CB || (nw && g_sq->ni == SQ_INFO) || (fence && g_sq->nf == SQ_FEN)
+           || (g_sq->ni && !sq_fits(g_sq, nw, ns, ss, fence ? V.tl : VK_NULL_HANDLE))) { pthread_mutex_unlock(&g_pmu); vka_subq_flush(); pthread_mutex_lock(&g_pmu); }   // (full: rare)
+    sq_t *g = g_sq; const uint64_t now = now_ns();
+    sq_info *in = sq_info_for(g, nw, ws, wv);
+    if (pre) { g->cb[g->ncb] = pre; g->at[g->ncb++] = now; in->ncb++; }
+    g->cb[g->ncb] = cb; g->at[g->ncb++] = now; in->ncb++;
+    for (uint32_t i = 0; i < ns; i++) sq_sig(in, ss[i], sv[i]);
+    if (fence) {
+        sq_sig(in, V.tl, fence); g->fence[g->nf++] = fence; g->fence_hi = fence; atomic_store(&g_sq_hi, fence);
+        pthread_mutex_lock(&g_fqmu); g_fq[fence % FQ_RING].fence = fence; g_fq[fence % FQ_RING].q = 0; g_fq[fence % FQ_RING].qv = 0; pthread_mutex_unlock(&g_fqmu);
+    }
+    g->draws += draws;
+    const int first = sq_first(now);
+    const int req = urgent || g->ncb >= SQ_SOFT
+        || g->draws >= (uint32_t)(atomic_load_explicit(&g_sq_early, memory_order_relaxed) ? SQ_FIRST_DRAWS : SQ_DRAWS);
+    pthread_mutex_unlock(&g_pmu);
+    if (req) vka_subq_request(); else if (first) vka_enc_poke();   // (the encoder thread sleeping deep wakes for the group's deadline)
+}
+void vka_subq_add_batch(VkCommandBuffer cb, uint64_t v) {   // an upload batch: before the parts added after it, after those before
+    pthread_mutex_lock(&g_pmu);
+    while (g_sq->ncb + 1 > SQ_CB || (g_sq->ni && !sq_fits(g_sq, 0, 0, NULL, g_utl))) { pthread_mutex_unlock(&g_pmu); vka_subq_flush(); pthread_mutex_lock(&g_pmu); }
+    sq_t *g = g_sq; const uint64_t now = now_ns();
+    sq_info *in = sq_info_for(g, 0, NULL, NULL);
+    g->cb[g->ncb] = cb; g->at[g->ncb++] = now; in->ncb++; sq_sig(in, g_utl, v); g->ub_hi = v;
+    const int first = sq_first(now);
+    pthread_mutex_unlock(&g_pmu);
+    if (first) vka_enc_poke();
+}
+void vka_subq_request(void) {   // the group goes now, made by the encoder thread (by the caller without one)
+    if (!atomic_load_explicit(&g_sq_held, memory_order_acquire) || atomic_exchange(&vka_sq_req, 1)) return;   // (asked for already: the encoder thread is on its way)
+    if (!vka_enc_kick()) vka_subq_flush();
+}
+void vka_subq_frame(void) {   // a present job: the frame's work goes now, and the next group with draws is the next frame's first (it goes out early)
+    // (2: a group is held, and it is this frame's tail; the flag is armed once that group is out)
+    atomic_store_explicit(&g_sq_early, atomic_load_explicit(&g_sq_held, memory_order_acquire) ? 2 : 1, memory_order_relaxed);
+    vka_subq_request();
+}
+void vka_subq_want(uint64_t fence) {   // a wait for fence: a group holding it goes now (a fence not in a group is not held back by one)
+    const uint64_t hi = atomic_load_explicit(&g_sq_hi, memory_order_relaxed);
+    if (hi && fence <= hi && fence > vka_fence_queued()) vka_subq_request();
+}
+int vka_subq_service(uint64_t *left) {   // the encoder thread: the group goes when wanted or due; 1 = one is held still
+    *left = 0;
+    if (!atomic_load_explicit(&g_sq_held, memory_order_acquire)) return 0;
+    const uint64_t now = now_ns();
+    if (atomic_load(&vka_sq_req) || now >= atomic_load(&g_sq_due)) { vka_subq_flush(); if (!atomic_load(&g_sq_held)) return 0; }
+    const uint64_t due = atomic_load(&g_sq_due);
+    *left = due > now ? due - now : 0;
+    return 1;
+}
+static void sq_failed(const sq_t *L, VkResult r) {   // (under the queue lock) the vkQueueSubmit failed: the host signals what it should have
+    static _Atomic int n; if (!vka_stopping() && atomic_fetch_add(&n, 1) < 8) VRED("queue submission of %u command buffers in %u batches (fences up to %llu): %d (the host signals them)", L->ncb, L->ni, (unsigned long long)L->fence_hi, r);
+    pthread_mutex_lock(&g_fqmu);
+    for (uint32_t i = 0; i < L->nf; i++) if (g_fq[L->fence[i] % FQ_RING].fence == L->fence[i]) g_fq[L->fence[i] % FQ_RING].q = -1;
+    pthread_mutex_unlock(&g_fqmu);
+    for (uint32_t i = 0; i < L->ni && !vka_hung(); i++) for (uint32_t j = 0; j < L->info[i].ns; j++) {
+        const VkSemaphore s = L->info[i].ss[j]; const uint64_t v = L->info[i].sv[j];
+        if (s == V.tl) {
+            VkSemaphoreSignalInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = V.tl, .value = v};
+            if (vk.vkSignalSemaphore(V.dev, &si)) vka_hang("a failed queue submission, and the host cannot signal its fence either");
+            else if (v > V.tl_queued) __atomic_store_n(&V.tl_queued, v, __ATOMIC_RELEASE);
+        } else if (s == g_utl && (v == 1 || up_done() >= v - 1)) {   // (a host signal must be below every value still pending on the queue; not waited for under the lock)
+            VkSemaphoreSignalInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = g_utl, .value = v};
+            vk.vkSignalSemaphore(V.dev, &si);
+        }
+    }
+}
+void vka_subq_flush(void) {   // the group held goes to the queue, in one vkQueueSubmit made here
+    if (!atomic_load_explicit(&g_sq_held, memory_order_acquire)) return;
+    vka_qlock();
+    pthread_mutex_lock(&g_pmu);
+    sq_t *L = g_sq; g_sq = g_sql; g_sql = L;
+    g_sq->ncb = g_sq->ni = g_sq->nf = g_sq->draws = 0; g_sq->fence_hi = g_sq->ub_hi = 0;
+    atomic_store(&g_sq_held, 0); atomic_store(&vka_sq_req, 0); atomic_store(&g_sq_hi, 0);
+    pthread_mutex_unlock(&g_pmu);
+    if (!L->ncb) { vka_qunlock(); return; }   // (another thread's flush took it while this one waited for the lock)
+    if (L->draws) atomic_store_explicit(&g_sq_early, atomic_load_explicit(&g_sq_early, memory_order_relaxed) == 2, memory_order_relaxed);   // (the frame's first group is out; a frame's tail arms the next one)
+    VkSemaphore xws[1]; uint64_t xwv[1]; VkPipelineStageFlags xwst[1]; uint32_t xnw = 0;
+    vks_queue_locked(&xnw, xws, xwv, xwst);   // (the sparse binds queued: every VkSubmitInfo waits for them)
+    VkSubmitInfo si[SQ_INFO]; VkTimelineSemaphoreSubmitInfo ti[SQ_INFO];
+    VkSemaphore ws[SQ_INFO][SQ_SW + 1]; uint64_t wv[SQ_INFO][SQ_SW + 1]; VkPipelineStageFlags wst[SQ_INFO][SQ_SW + 1];
+    for (uint32_t i = 0; i < L->ni; i++) {
+        const sq_info *in = &L->info[i]; uint32_t nw = 0;
+        for (uint32_t j = 0; j < in->nw; j++) { ws[i][nw] = in->ws[j]; wv[i][nw] = in->wv[j]; wst[i][nw++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT; }
+        if (xnw) { ws[i][nw] = xws[0]; wv[i][nw] = xwv[0]; wst[i][nw++] = xwst[0]; }
+        ti[i] = (VkTimelineSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nw, .pWaitSemaphoreValues = wv[i], .signalSemaphoreValueCount = in->ns, .pSignalSemaphoreValues = in->sv};
+        si[i] = (VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti[i], .waitSemaphoreCount = nw, .pWaitSemaphores = ws[i], .pWaitDstStageMask = wst[i],
+                               .commandBufferCount = in->ncb, .pCommandBuffers = L->cb + in->cb0, .signalSemaphoreCount = in->ns, .pSignalSemaphores = in->ss};
+    }
+    const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0, ta = now_ns(); const long ff = vka_fph_begin();
+    VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, L->ni, si, VK_NULL_HANDLE);
+    const uint64_t te = now_ns();
+    vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);
+    vka_sub_all(L->ni, L->ncb, te - ta);
+    { uint64_t hold = 0; for (uint32_t i = 0; i < L->ncb; i++) if (ta > L->at[i]) hold += ta - L->at[i]; VKA_SC_ADD(VS_SUBQ_HELD_N, L->ncb); VKA_SC_ADD(VS_SUBQ_HOLD_NS, hold); }
+    if (!r) {
+        if (L->ub_hi) g_uval_pub = L->ub_hi;
+        if (L->fence_hi > V.tl_queued) __atomic_store_n(&V.tl_queued, L->fence_hi, __ATOMIC_RELEASE);
+    } else sq_failed(L, r);
+    vka_qunlock();
+}
+static void subq_reset(void) {   // (the teardown) nothing of the game that ended goes to the next one's device
+    pthread_mutex_lock(&g_pmu);
+    g_sq->ncb = g_sq->ni = g_sq->nf = g_sq->draws = 0; g_sq->fence_hi = g_sq->ub_hi = 0;
+    atomic_store(&g_sq_held, 0); atomic_store(&vka_sq_req, 0); atomic_store(&g_sq_hi, 0); atomic_store(&vka_merge_on, 0); atomic_store(&g_sq_early, 1);
+    pthread_mutex_unlock(&g_pmu);
 }
 int vka_up_on(void) { return VKA_ENV("DM_VK_UPLOAD_BATCH", 1) != 0; }
 VkCommandBuffer vka_up_begin(void) {
@@ -939,16 +1107,22 @@ void vka_up_flush(void) {
     VkSemaphore ws[1]; uint64_t wv[1]; VkPipelineStageFlags wst[1]; uint32_t nw = 0;   // the sparse binds queued before it (vks_queue_locked)
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &v};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .commandBufferCount = 1, .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &g_utl};
-    vka_qlock();
-    if (!r) {
-        vks_queue_locked(&nw, ws, wv, wst);
-        ti.waitSemaphoreValueCount = nw; ti.pWaitSemaphoreValues = wv; si.waitSemaphoreCount = nw; si.pWaitSemaphores = ws; si.pWaitDstStageMask = wst;
-        const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0; const long ff = vka_fph_begin();
-        r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, VK_NULL_HANDLE);
-        vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);
-        g_uval_pub = v;
+    const int merged = !r && vka_on_replay && atomic_load_explicit(&vka_merge_on, memory_order_relaxed);
+    if (merged) vka_subq_add_batch(cb, v);   // (Lichii: it goes to the queue with the group, made by the encoder thread)
+    else {
+        vka_subq_flush();   // (Lichii: a group still held, batch v - 1 in it perhaps, goes first: the batches reach the queue in order)
+        vka_qlock();
+        if (!r) {
+            vks_queue_locked(&nw, ws, wv, wst);
+            ti.waitSemaphoreValueCount = nw; ti.pWaitSemaphoreValues = wv; si.waitSemaphoreCount = nw; si.pWaitSemaphores = ws; si.pWaitDstStageMask = wst;
+            const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0, ta = now_ns(); const long ff = vka_fph_begin();
+            r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, VK_NULL_HANDLE);
+            vka_fph_end(ff, VS_MAJF_SUB); if (s0) vka_sub_note(s0, sm);
+            vka_sub_all(1, 1, now_ns() - ta);
+            g_uval_pub = v;
+        }
+        vka_qunlock();
     }
-    vka_qunlock();
     // Nothing on the GPU will signal it: the host does, so later batches and the slot are not held; only once the batch before it is done (a host signal must be below
     // every value still pending on the queue)
     if (r && !vka_hung() && (v == 1 || up_wait(v - 1))) { VkSemaphoreSignalInfo ss = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = g_utl, .value = v}; vk.vkSignalSemaphore(V.dev, &ss); }
@@ -983,6 +1157,7 @@ void vka_tex_destroy(void); void vka_imem_destroy(void); void vks_destroy(void);
 void vka_exec_destroy(void); void vka_draw_destroy(void); void vka_enc_destroy(void); void vka_mem_destroy(void); void vka_capture_destroy(void); void vka_ctl_destroy(void);
 void vka_dlss_destroy(void); void vka_nan_destroy(void); void vka_gprof_destroy(void); void nvn_present_destroy(void); void vka_census_line(void);
 void vka_destroy(void) {
+    subq_reset();
     atomic_store(&g_hung, 0);   // (the GPU is idle: what a hang or the stop kept from being freed goes now, and what is deferred from now on runs at once)
     pthread_mutex_lock(&g_fmu); g_device_idle = 1; after_rec *run = g_after; g_after = NULL; __atomic_store_n(&g_done, g_fence, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_fmu);
     while (run) { after_rec *a = run; run = a->next; a->fn(a->arg); free(a); }

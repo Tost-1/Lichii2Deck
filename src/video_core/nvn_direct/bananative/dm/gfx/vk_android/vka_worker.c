@@ -100,6 +100,7 @@ void vka_flt_end(const vka_flt *f, int k) {
 static void *worker_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-replay"); vka_on_replay = 1;
     for (;;) {
+        if (g_qout == g_qin) vka_subq_request();   // (Lichii: nothing queued: what the merged submissions hold goes to the queue before the worker waits)
         uint64_t t0 = wns();
         pthread_mutex_lock(&g_mu);
         while (g_qout == g_qin && !vka_leaving()) pthread_cond_wait(&g_cv, &g_mu);
@@ -120,7 +121,7 @@ static void *worker_main(void *arg) {
             for (int i = 0; i < j.nh; i++) vka_rp_exec(j.h[i], j.fence);
             vka_rp_sub_commit(j.fence);
             free(j.h);
-        } else if (j.kind == J_PRESENT) vka_present_fill(j.ticket, &j.t, j.period, j.has_crop ? j.crop : NULL);
+        } else if (j.kind == J_PRESENT) { vka_subq_frame(); vka_present_fill(j.ticket, &j.t, j.period, j.has_crop ? j.crop : NULL); }   // (Lichii: the frame's work goes to the queue)
         else if (j.kind == J_FORGET) vka_rp_queue_forget(j.serial);
         else if (j.kind == J_EVENT) vka_rp_event(j.ev, j.ev_mode, j.ev_v);
         uint64_t t2 = wns(); g_busy_ns += t2 - t1;

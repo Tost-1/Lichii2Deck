@@ -499,8 +499,9 @@ static int own(void) {   // the encoder thread takes the ring (the replay thread
     return 1;
 }
 void vka_perf_thread(int nice);
+_Thread_local int vka_on_enc;   // (Lichii: the encoder thread: what only it adds to the submit counters, vka_sub_all)
 static void *enc_main(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "vk-enc");
+    (void)arg; pthread_setname_np(pthread_self(), "vk-enc"); vka_on_enc = 1;
     vka_perf_thread(-8);   // the ADPF session and the replay thread's priority
 #if !defined(_WIN32)
     { clockid_t c; if (!pthread_getcpuclockid(pthread_self(), &c)) { g_enc_clk = c; atomic_store(&g_enc_clk_ok, 1); } }
@@ -508,9 +509,12 @@ static void *enc_main(void *arg) {
 #endif
     if (!own()) return NULL;
     uint64_t t = atomic_load(&g_tail), last = mono_ns(); int quiet = 0;   // (last: the end of its last calls; quiet: woken from a nap that found nothing)
+    uint32_t nrec = 0;
     for (;;) {
         uint64_t h = atomic_load_explicit(&g_head, memory_order_acquire);
+        uint64_t left = 0; int held = 0;   // (Lichii: a group of command buffers the merged submissions hold, vka_dev.c: it goes out when wanted or due, here and after each call)
         if (t == h) {
+            held = vka_subq_service(&left);
             // Empty: spin while the replay thread is recording (its next call comes within microseconds), then nap or sleep until a call comes
             const uint64_t spin = quiet ? 0 : atomic_load_explicit(&g_spin_ns, memory_order_relaxed);
             uint64_t t0 = 0; int i = 0;
@@ -524,11 +528,14 @@ static void *enc_main(void *arg) {
                 const uint64_t nap = atomic_load_explicit(&g_nap_ns, memory_order_relaxed);
                 const int deep = !nap || mono_ns() - last > NAP_WINDOW_NS;
                 uint32_t s = atomic_load(&g_cseq);   // (an event count, as wait_tail's)
+                held = vka_subq_service(&left);   // (after the count: a group wanted from here on bumps it and ends the wait)
                 atomic_store(&g_own, 0);   // (the replay thread may make the calls itself meanwhile: try_drain)
                 if (deep) atomic_store(&g_csleep, 1);
                 atomic_thread_fence(memory_order_seq_cst);
+                if (deep) held = vka_subq_service(&left);   // (a group first added before the flag was set got no poke: seen here; one added after sees the flag)
                 if (atomic_load(&g_head) == t) {
                     if (!deep) { atomic_fetch_add_explicit(&g_n_nap, 1, memory_order_relaxed); fwait_ns(&g_cseq, s, nap); }
+                    else if (held) { atomic_fetch_add_explicit(&g_n_sleep, 1, memory_order_relaxed); fwait_ns(&g_cseq, s, left > 1000 ? left : 1000); }   // (until the held group is due)
                     else { atomic_fetch_add_explicit(&g_n_sleep, 1, memory_order_relaxed);
                         if (fwait(&g_cseq, s) && errno == ETIMEDOUT && atomic_load(&g_head) != atomic_load(&g_tail)) {
                             static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("command encoder: woke by its timeout with calls waiting (head %llu, tail %llu, sleep flag %d)", (unsigned long long)atomic_load(&g_head), (unsigned long long)atomic_load(&g_tail), atomic_load(&g_csleep)); } }
@@ -546,6 +553,7 @@ static void *enc_main(void *arg) {
             const hdr *r = (const hdr *)(g_ring + t % RING);
             if (r->id != E_WRAP) { atomic_store_explicit(&g_running, (int)r->id, memory_order_relaxed); run(r); atomic_store_explicit(&g_running, -1, memory_order_relaxed); }
             t += r->size;
+            if (atomic_load_explicit(&vka_sq_req, memory_order_relaxed) || (++nrec & 63) == 0) { uint64_t l; vka_subq_service(&l); }   // (Lichii: before the tail: a wait for the ring sees the group made)
             atomic_store(&g_tail, t);
             atomic_thread_fence(memory_order_seq_cst);   // the tail before the replay thread's wait flag is read
             if (atomic_load(&g_pwait) && t >= atomic_load(&g_pwant)) { atomic_fetch_add(&g_pseq, 1); fwake(&g_pseq); }
@@ -625,9 +633,16 @@ int vka_enc_call(void (*fn)(const void *), const void *arg, size_t n) {
 // (Lichii: or made here at once when the encoder thread naps or sleeps, so the part goes to the GPU without waiting for it to wake)
 void vka_enc_switch(VkCommandBuffer cb) {
     atomic_store(&g_ecb, cb);
-    if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire) && try_drain()) return;
+    // (Lichii: not with merged submissions: the part is added to the group on whichever thread makes its call, but the group's vkQueueSubmit is the encoder thread's)
+    if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire) && !atomic_load_explicit(&vka_merge_on, memory_order_relaxed) && try_drain()) return;
     flush_pub(); wake_check();
 }
+int vka_enc_kick(void) {   // Lichii: the encoder thread is wanted (a group of command buffers goes now): its sleep or nap ends; 0 = no thread
+    if (g_up <= 0) return 0;
+    atomic_fetch_add(&g_cseq, 1); fwake(&g_cseq);
+    return 1;
+}
+void vka_enc_poke(void) { wake_check(); }   // Lichii: wakes it when it sleeps deep (a group is held now: it wakes for its deadline)
 void vka_enc_stats(char *b, size_t n, double frames) {   // per frame
     if (!g_n_calls || frames <= 0) { if (n) b[0] = 0; return; }
     // (Lichii: and the encoder thread's CPU time against its busy time, its naps and sleeps, the replay thread's wakes of it and the calls it made itself)

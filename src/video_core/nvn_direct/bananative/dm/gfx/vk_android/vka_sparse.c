@@ -202,6 +202,8 @@ vks_img *vks_new(VkImage img, uint32_t type, uint32_t w, uint32_t h, uint32_t le
 int vks_tile(vks_img *s, uint32_t lv, uint32_t ly, uint32_t tx, uint32_t ty, int want) {
     if (lv >= s->tiled) return 1;
     if (ly >= s->layers || tx >= s->ntx[lv] || ty >= s->nty[lv]) return 0;
+    // Lichii: a bind queued now goes to the queue ahead of a group of merged submissions the flush makes later (vka_dev.c "The submit coalescer"): the parts added before it go first
+    if ((__atomic_load_n(tile_at(s, lv, ly, tx, ty), __ATOMIC_RELAXED) != 0) != (want != 0)) vka_subq_flush();
     pthread_mutex_lock(&g_ks);
     uint32_t *t = tile_at(s, lv, ly, tx, ty); int r;
     if (want) r = bind_tile(s, lv, ly, tx, ty);
@@ -279,7 +281,10 @@ void vks_queue_locked(uint32_t *nw, VkSemaphore *ws, uint64_t *wv, VkPipelineSta
                                                  .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &pre};
             VkSubmitInfo psi = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &pti, .waitSemaphoreCount = g_sig ? 1 : 0, .pWaitSemaphores = &g_stl, .pWaitDstStageMask = &pst,
                                 .signalSemaphoreCount = 1, .pSignalSemaphores = &g_stl};
+            const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0, ta = now_ns();
             VkResult r = vk.vkQueueSubmit(V.q, 1, &psi, VK_NULL_HANDLE);
+            if (s0) vka_sub_note(s0, sm);
+            vka_sub_all(1, 0, now_ns() - ta);   // (Lichii: counted with the replay's other vkQueueSubmit calls, VS_SUB_* on the replay thread as theirs)
             if (!r) {
                 g_sig = pre;
                 ni = 0; for (uint32_t i = 0; i < g_npi; i++) { ib[i] = g_pi[i].b; if (!i || g_pi[i].s != g_pi[i - 1].s) { ii[ni].image = g_pi[i].s->img; ii[ni].pBinds = &ib[i]; ni++; } ii[ni - 1].bindCount++; }

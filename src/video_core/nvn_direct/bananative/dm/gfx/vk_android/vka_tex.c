@@ -1733,12 +1733,13 @@ int vka_stream_line(const uint64_t *a, const uint64_t *b, char *o, size_t n) {
     if (m > 0) k += m;
     if ((size_t)k >= n) return 1;
     snprintf(o + k, n - (size_t)k, "%sreplay thread: CPU %.1f of %.1f ms (kernel %.1f ms; blocked %.1f ms; %llu voluntary, %llu involuntary switches); pipelines made %.1f ms, waited for %.1f ms; encoder waits %.1f ms; "
-                                   "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms); GPU waits %llu in %.1f ms (the mesh ring %llu in %.1f ms); texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
+                                   "queue lock %.1f ms; vkQueueSubmit %llu in %.1f ms (beside an image memory allocation %llu in %.1f ms; all threads: %llu in %.1f ms, %llu VkSubmitInfo, %llu command buffers, %llu on vk-enc in %.1f ms, held %.2f ms a command buffer); GPU waits %llu in %.1f ms (the mesh ring %llu in %.1f ms); texture lock waits %.1f ms; descriptor pools made %llu in %.1f ms; pools placed %llu in %.1f ms; "
                                    "page faults %llu major (textures %llu, pipelines %llu, submits %llu, placements %llu, elsewhere %llu), %llu minor (storage checks %llu, uploads %llu, "
                                    "images made %llu; kernel time in them %.1f, %.1f, %.1f ms); programs' shaders resolved %llu in %.1f ms",
              k ? "; " : "", d[VS_CPU_NS] / 1e6, d[VS_WALL_NS] / 1e6, d[VS_SYS_NS] / 1e6, d[VS_WALL_NS] > d[VS_CPU_NS] ? (d[VS_WALL_NS] - d[VS_CPU_NS]) / 1e6 : 0.0, (unsigned long long)d[VS_VCSW],
              (unsigned long long)d[VS_IVCSW], d[VS_PSO_NS] / 1e6, d[VS_PSOW_NS] / 1e6, d[VS_ENC_NS] / 1e6, d[VS_QLOCK_NS] / 1e6, (unsigned long long)d[VS_SUB_N], d[VS_SUB_NS] / 1e6,
-             (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, (unsigned long long)d[VS_MRW_N], d[VS_MRW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
+             (unsigned long long)d[VS_SUBA_N], d[VS_SUBA_NS] / 1e6, (unsigned long long)d[VS_SUBQ_N], d[VS_SUBQ_NS] / 1e6, (unsigned long long)d[VS_SUBQ_INFO], (unsigned long long)d[VS_SUBQ_CB],
+             (unsigned long long)d[VS_SUBQ_ENC_N], d[VS_SUBQ_ENC_NS] / 1e6, d[VS_SUBQ_HELD_N] ? d[VS_SUBQ_HOLD_NS] / 1e6 / (double)d[VS_SUBQ_HELD_N] : 0.0, (unsigned long long)d[VS_GPUW_N], d[VS_GPUW_NS] / 1e6, (unsigned long long)d[VS_MRW_N], d[VS_MRW_NS] / 1e6, d[VS_LOCK_NS] / 1e6, (unsigned long long)d[VS_DPOOL_N], d[VS_DPOOL_NS] / 1e6, (unsigned long long)d[VS_PLACE_N],
              d[VS_PLACE_NS] / 1e6, (unsigned long long)d[VS_MAJF], (unsigned long long)d[VS_MAJF_TEX], (unsigned long long)d[VS_MAJF_PSO], (unsigned long long)d[VS_MAJF_SUB],
              (unsigned long long)d[VS_MAJF_PLACE], (unsigned long long)(d[VS_MAJF] > ph ? d[VS_MAJF] - ph : 0), (unsigned long long)d[VS_MINF], (unsigned long long)d[VS_CHK_MINF],
              (unsigned long long)d[VS_UPL_MINF], (unsigned long long)d[VS_IMC_MINF], d[VS_CHK_SYS] / 1e6, d[VS_UPL_SYS] / 1e6, d[VS_IMC_SYS] / 1e6,
@@ -2655,8 +2656,8 @@ static VkComponentSwizzle swz1(int n) { return n >= 0 && n <= 5 ? (VkComponentSw
 // levels below (nvn_mtl.m fb_prepare, "Mip-chain pass sampling the level it renders" in docs/reference/rendering.md). DKB fills its environment cube's mip chain level by level,
 // each drawn from the one above through a view of the whole chain; sampling the attached level is a feedback loop Vulkan leaves undefined (on Adreno: NaN texels, which bloom
 // spread into white blotches and black speckles over the whole level)
-static vka_img *g_fb_im[9]; static uint32_t g_fb_lv[9]; static int g_nfb;
-void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) { g_nfb = n > 9 ? 9 : n; for (int i = 0; i < g_nfb; i++) { g_fb_im[i] = ims[i]; g_fb_lv[i] = levels[i]; } }
+static vka_img *g_fb_im[9]; static uint32_t g_fb_lv[9]; static int g_nfb; static uint32_t g_fb_seq;   // g_fb_seq: how often the set was given (vka_tex_stamp)
+void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) { g_fb_seq++; g_nfb = n > 9 ? 9 : n; for (int i = 0; i < g_nfb; i++) { g_fb_im[i] = ims[i]; g_fb_lv[i] = levels[i]; } }
 VkImageView vka_white3d;   // Fritchii: vka_draw.c makes it
 static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int storage) {
     vka_fmt f; const view_t *v = e->has_v ? &e->v : NULL;
@@ -3008,6 +3009,16 @@ VkSampler vka_samp_id_rec(int id) {
     m->id = id; m->ver = ver; m->s = sp;
     return sp;
 }
+// Lichii: what the memo's view of texture ID id and the sampler of sampler ID sid hold under (vka_draw.c's bind-time cache): a descriptor made from them stays right while the
+// stamp is the same (the budget's tick too: the view's image is marked used when it is looked up). vka_tex_memo_has: the memo holds a valid entry for (id, dim), so the
+// lookup was not made the long way (an image of the open pass, a tag redirect, DM_VK_TEX_MEMO=0)
+void vka_tex_stamp_get(int id, int sid, vka_tex_stamp *o) {
+    o->tick = g_tick; o->gen = atomic_load_explicit(&g_tgen, memory_order_acquire); o->fb = g_fb_seq;
+    o->ver = id > 0 && id < (1 << 20) && g_tver ? atomic_load_explicit(&g_tver[id], memory_order_acquire) : 0;
+    // (a sampler ID from 4096 * 4 on is never registered, mtl_reg_samp: its sampler is the same null one always, so version 0 is exact)
+    o->sver = sid > 0 && sid < 4096 * 4 && g_sver ? atomic_load_explicit(&g_sver[sid], memory_order_acquire) : 0;
+}
+int vka_tex_memo_has(int id, uint8_t dim) { return id > 0 && id < (1 << 20) && VKA_ENV("DM_VK_TEX_MEMO", 1) && vm_find(id, dim) != NULL; }
 static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo) {
     vka_mutex_lock(&g_tmu);
     if (id <= 0 || id >= g_ntreg || !g_treg[id].t.serial) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }

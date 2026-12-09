@@ -108,6 +108,27 @@ int main(void) {
     int uses_pool = 0;
     CHECK(vka_walk(&s, 5, &e, &pool, ALIGN, 0, rd, NULL, &r, 1, &uses_pool, why, sizeof why) == 0 && uses_pool);
 
+    // What a result is read from (vka_dep), for the replay's bind-time cache: slots by class, and vol for words read from memory
+    {
+        vka_dep dep; vka_res o;
+        dmsh_vk_bind b = {.kind = DMSH_VK_KIND_CBUF, .desc = 6 /* UNIFORM_BUFFER */, .count = 1, .reg = 2};
+        CHECK(vka_walk_rec(&s, 1, &b, 0, ALIGN, 0, rd, NULL, &o, &dep, why, sizeof why) == 1 && dep.n == 1 && dep.d[0] == VKA_DEP(VKA_DEP_UBO, 2) && !dep.vol);
+        b = (dmsh_vk_bind){.kind = VKA_KIND_SBUF_UBO_IND, .desc = 7, .count = 1, .reg = 2, .off = 0x40, .soff = entry};
+        CHECK(vka_walk_rec(&s, 1, &b, 0, ALIGN, 0, rd, NULL, &o, &dep, why, sizeof why) == 1 && dep.n == 1 && dep.d[0] == VKA_DEP(VKA_DEP_UBO, 2) && dep.vol);
+        b = (dmsh_vk_bind){.kind = DMSH_VK_KIND_TEX, .desc = 1 /* COMBINED_IMAGE_SAMPLER */, .count = 1, .reg = 33, .skind = DMSH_VK_KIND_SAMP, .sreg = 4};   // a slot an image slot shares its word with
+        CHECK(vka_walk_rec(&s, 1, &b, 0, ALIGN, 0, rd, NULL, &o, &dep, why, sizeof why) == 1 && dep.n == 3 && !dep.vol
+              && dep.d[0] == VKA_DEP(VKA_DEP_IMG, 1) && dep.d[1] == VKA_DEP(VKA_DEP_TEX, 33) && dep.d[2] == VKA_DEP(VKA_DEP_SAMP, 4));
+        b = (dmsh_vk_bind){.kind = DMSH_VK_KIND_TEX_UBO, .desc = 1, .count = 1, .reg = 2, .off = 0x20};
+        CHECK(vka_walk_rec(&s, 1, &b, 0, ALIGN, 0, rd, NULL, &o, &dep, why, sizeof why) == 1 && dep.n == 1 && dep.d[0] == VKA_DEP(VKA_DEP_UBO, 2) && dep.vol);
+        b = (dmsh_vk_bind){.kind = DMSH_VK_KIND_C1, .desc = 6, .count = 1};
+        CHECK(vka_walk_rec(&s, 1, &b, 0, ALIGN, 0, rd, NULL, &o, &dep, why, sizeof why) == 1 && dep.n == 0 && !dep.vol);
+        // vka_walk_ex: the results of vka_walk, each with its record and element
+        dmsh_vk_bind two[2] = {{.kind = DMSH_VK_KIND_CBUF, .desc = 6, .count = 3, .reg = 2, .binding = 5}, {.kind = DMSH_VK_KIND_C1, .desc = 6, .count = 1, .binding = 9}};
+        dmsh_vk_entry e2 = {.bind_count = 2}; vka_res out[4]; vka_wix ix[4];
+        CHECK(vka_walk_ex(&s, 1, &e2, two, ALIGN, 0, rd, NULL, out, ix, 4, NULL, why, sizeof why) == 4);
+        CHECK(ix[2].bi == 0 && ix[2].k == 2 && ix[3].bi == 1 && ix[3].k == 0 && out[2].binding == 5 && out[2].elem == 2 && out[3].binding == 9);
+    }
+
     puts("nvn_bind_tests: ok");
     return 0;
 }

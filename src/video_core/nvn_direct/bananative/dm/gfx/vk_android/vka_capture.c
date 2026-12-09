@@ -69,7 +69,13 @@ int vcap_cb_run(VkCommandBuffer cb, vcap_hbuf *h, vka_img *im) {
     int ok = 0; VkFence f = VK_NULL_HANDLE; VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (!vk.vkEndCommandBuffer(cb) && !vk.vkCreateFence(V.dev, &fi, NULL, &f)) {
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-        vka_qlock(); VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, f); vka_qunlock();
+        vka_subq_flush();   // (Lichii: "after everything submitted before it": a group the merged submissions hold goes first)
+        vka_qlock();
+        const uint64_t s0 = vka_on_replay ? now_ns() : 0, sm = s0 ? vka_sub_mark() : 0, ta = now_ns();
+        VkResult r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, f);
+        if (s0) vka_sub_note(s0, sm);   // (Lichii: counted with the replay's other vkQueueSubmit calls)
+        vka_sub_all(1, 1, now_ns() - ta);
+        vka_qunlock();
         ok = !r && !vk.vkWaitForFences(V.dev, 1, &f, VK_TRUE, 30000000000ull);
         if (!ok) LOG("[RED] vk: capture / replay copy: submit %d, fence not reached in 30 s", r);
         if (ok || r) vk.vkDestroyFence(V.dev, f, NULL);

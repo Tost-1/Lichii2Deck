@@ -210,6 +210,19 @@ VkCommandBuffer vka_up_point(VkCommandBuffer cb);
 VkCommandBuffer vka_up_cur(VkCommandBuffer cb);
 int vka_up_is(VkCommandBuffer cb);   // cb is an upload batch's
 void vka_up_flush(void);
+// Lichii: the submit coalescer (vka_dev.c): with the encoder thread on and one Vulkan queue, a submission's parts and last part, and the upload batches, are
+// held in a group and go to the queue in one vkQueueSubmit made on the encoder thread. vka_subq_add: a part (pre: its pre command buffer, run before it; fence: the submission's
+// last part, signalling the fence; draws: what it drew; urgent: a host wait for its signals follows, so the group goes now). vka_subq_request: the group goes as soon as the encoder
+// thread can (the end of a frame, the worker idle, a wait for a fence in it); vka_subq_flush: made on the calling thread; vka_subq_service: the encoder thread's loop (1: a group
+// is still held, left: ns to its deadline)
+extern _Atomic int vka_merge_on, vka_sq_req;
+void vka_subq_add(VkCommandBuffer pre, VkCommandBuffer cb, uint64_t fence, uint32_t nw, const VkSemaphore *ws, const uint64_t *wv, uint32_t ns, const VkSemaphore *ss, const uint64_t *sv, uint32_t draws, int urgent);
+void vka_subq_add_batch(VkCommandBuffer cb, uint64_t value);
+void vka_subq_request(void);
+void vka_subq_frame(void);   // a present job: vka_subq_request, and the next group with draws is the next frame's first (it goes out early)
+void vka_subq_flush(void);
+int vka_subq_service(uint64_t *left);
+void vka_subq_want(uint64_t fence);
 void vka_up_throttle(void);                         // waits while more than DM_VK_UPLOAD_INFLIGHT_MB of batch staging is in flight (no lock held)
 void vka_up_stats(uint64_t *batches, uint64_t *waits, double *wait_ms);
 // Lichii: what bringing textures in cost, cumulative (the FRITCHII_SLOW_FRAME and heavy-submission lines take differences): images made (n, ns), image memory allocated
@@ -240,6 +253,9 @@ enum { VS_IMG_N, VS_IMG_NS, VS_MEM_N, VS_MEM_NS, VS_SCR_N, VS_SCR_NS, VS_UP_N, V
        // Lichii: pool placements (vka_mem.c "Placing off the game's threads"): asks on the game's threads that placed or waited for a placement (n, ns), asks queued for the
        // placer thread, its placements (n, ns), and waits for them on any thread (n, ns)
        VS_GPL_N, VS_GPL_NS, VS_APQ_N, VS_APL_N, VS_APL_NS, VS_APW_N, VS_APW_NS,
+       // Lichii: every vkQueueSubmit of the replay on any thread (calls, time, VkSubmitInfos and command buffers in them), those made on the encoder thread (calls, time), and the
+       // time the command buffers of merged submissions were held before their call (vka_dev.c "The submit coalescer": count, summed)
+       VS_SUBQ_N, VS_SUBQ_NS, VS_SUBQ_INFO, VS_SUBQ_CB, VS_SUBQ_ENC_N, VS_SUBQ_ENC_NS, VS_SUBQ_HELD_N, VS_SUBQ_HOLD_NS,
        VS_N };
 extern _Atomic uint64_t vka_stream_ctr[VS_N];
 #define VKA_SC_ADD(k, v) atomic_fetch_add_explicit(&vka_stream_ctr[k], (uint64_t)(v), memory_order_relaxed)
@@ -258,6 +274,11 @@ static inline uint64_t vka_sub_mark(void) {
 static inline void vka_sub_note(uint64_t s0, uint64_t mark) {
     const uint64_t dt = now_ns() - s0; VKA_SC_ADD(VS_SUB_N, 1); VKA_SC_ADD(VS_SUB_NS, dt);
     if ((mark & 1) || atomic_load_explicit(&vka_imem_allocs[0], memory_order_relaxed) != mark >> 1) { VKA_SC_ADD(VS_SUBA_N, 1); VKA_SC_ADD(VS_SUBA_NS, dt); }
+}
+extern _Thread_local int vka_on_enc;   // vka_enc.c: this is the encoder thread
+static inline void vka_sub_all(uint32_t infos, uint32_t cbs, uint64_t dt) {   // one vkQueueSubmit of the replay, made on any thread
+    VKA_SC_ADD(VS_SUBQ_N, 1); VKA_SC_ADD(VS_SUBQ_NS, dt); VKA_SC_ADD(VS_SUBQ_INFO, infos); VKA_SC_ADD(VS_SUBQ_CB, cbs);
+    if (vka_on_enc) { VKA_SC_ADD(VS_SUBQ_ENC_N, 1); VKA_SC_ADD(VS_SUBQ_ENC_NS, dt); }
 }
 static inline void vka_mutex_lock(pthread_mutex_t *m) {   // pthread_mutex_lock, the replay thread's wait counted when it was taken (VS_LOCK_NS)
     if (!pthread_mutex_trylock(m)) return;
@@ -474,7 +495,10 @@ extern _Thread_local int vka_tex_nowait;   // Lichii: the textures bound now are
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled);   // the same on the recording thread, through a memo (DM_VK_TEX_MEMO); *scaled: its image is (vka_img.scaled)
 VkImageView vka_tex_id_view_rec_h(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled, const void *hint);   // Lichii: hint, the memo entry vka_tex_id_pending_rec found (checked again)
 int vka_tex_id_pending_rec(int id, uint8_t dim, const void **hint);
-void vka_tex_memo_counts(uint64_t n[3]);           // Lichii: the recording thread's view lookups so far: hits, of them through a hint, misses
+typedef struct { uint64_t tick; uint32_t gen, fb, ver, sver; } vka_tex_stamp;   // Lichii: what a texture ID's memo view and its sampler hold under (vka_draw.c's bind-time cache)
+void vka_tex_stamp_get(int id, int sid, vka_tex_stamp *o);
+int vka_tex_memo_has(int id, uint8_t dim);
+void vka_tex_memo_counts(uint64_t n[3]);          // Lichii: the recording thread's view lookups so far: hits, of them through a hint, misses
 int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
 VkFormat vka_tex_id_buffer(int id, int storage, uint64_t *addr, uint64_t *bytes, uint32_t *texel);   // Lichii: texture ID id's storage as a texel buffer and its Vulkan format (VK_FORMAT_UNDEFINED = none)
 void vka_tbuf_retire(uint64_t fence);               // Lichii: the texel buffer views made since the last call belong to fence (vka_draw.c tbuf_view)
@@ -587,8 +611,17 @@ double vka_gpu_span_ms(uint64_t f);   // frame f's submissions from first part's
 
 // ---------- Draws and dispatches (vka_draw.c) ----------
 // The NVN state a queue keeps between submissions, as nvn_mtl.m's S (state_reset gives NVN's defaults)
+// Lichii: when each binding of vka_bstate last changed in value (vka_draw.c vka_state_op; the stamps count up from one counter): the dirty masks of the bind-time cache, which
+// reads a binding again only when a slot its result depends on is stamped after the cache's last look (vka_dep). uid: the state's identity, new at each reset and kept by copies
+typedef struct {
+    uint64_t uid, reset, pools;       // reset: the stamp of the reset; pools: of the last change of a pool base
+    uint64_t any[VKA_NSTAGE];         // a stage's last change of any binding
+    uint64_t ubo[VKA_NSTAGE][16], ssbo[VKA_NSTAGE][16], img[VKA_NSTAGE][32], tex[VKA_NSTAGE][VKA_NTEX], samp[VKA_NSTAGE][128];
+    uint64_t c2[VKA_NSTAGE];          // a stage's last change of a texture, sampler or image slot (what the driver's handle tables hold)
+} vka_bdirty;
 typedef struct vka_dstate {   // (named: nvn_recompile.c declares it ahead)
     vka_bstate b;
+    vka_bdirty bd;
     const prog_t *bst[VKA_NSTAGE], *cprog;   // the program bound per graphics stage (NVN stage bits; [5] unused, [6] / [7] NVN2's task and mesh bits), the compute program
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
     va_st attr[32]; int nattr; uint64_t vin_types; vs_st stream[16]; int nstream; NVNbufferRange vbuf[16];   // vin_types: DMSH_VK_TYPE_* by location
@@ -640,6 +673,8 @@ int vka_enc_on(void);
 int vka_enc_call(void (*fn)(const void *), const void *arg, size_t n);   // fn on the encoder thread in order (1), or 0: encoder off
 
 void vka_enc_switch(VkCommandBuffer cb);    // recording goes on in cb (queued reset / begin)
+int vka_enc_kick(void);                     // Lichii: wake the encoder thread (a submit group is wanted): 0 = there is none
+void vka_enc_poke(void);                    // Lichii: wake it when it sleeps deep
 void vka_enc_stats(char *b, size_t n, double frames);   // the replay statistics' line (empty when unused)
 int vka_nan_split(vka_img *const *ims, int n);
 int vka_nan_probe(uint64_t fs);

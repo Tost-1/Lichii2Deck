@@ -54,7 +54,7 @@ uint64_t vka_frame_start_ns(uint64_t f) { unsigned k = f % 64; return atomic_loa
 void mtl_set_frame(uint64_t f) {
     g_frame = f; vka_ctl_frame(f);
     { if (atomic_load_explicit(&vka_synclog_n, memory_order_relaxed) > 0) VLOG("sync frame %llu begins at %.2f ms", (unsigned long long)f, (now_ns() % 1000000000000ull) / 1e6); }
-    static uint64_t f0, d0, rp0, b0, ub0, s0, r0, o0, pc0, ch0;
+    static uint64_t f0, d0, rp0, b0, ub0, s0, r0, o0, pc0, ch0, q0, qr0, qe0, qi0, hn0, ho0;
     int on = VKA_ENV("DM_VK_STATS", 1) != 0;
     if (on && f - f0 >= 300) {
         double n = (double)(f - f0);
@@ -68,6 +68,12 @@ void mtl_set_frame(uint64_t f) {
                      g_stat_draws > d0 ? (g_rec_ns - r0) / 1e3 / (double)(g_stat_draws - d0) : 0.0,
                      vmn / n, vmn > 0 ? 100.0 * (vm[0] - vm0[0]) / vmn : 0.0, vmn > 0 ? 100.0 * (vm[1] - vm0[1]) / vmn : 0.0, (vm[2] - vm0[2]) / n);
         memcpy(vm0, vm, sizeof vm);
+        {   // Lichii: the replay's vkQueueSubmit calls a frame (all threads, the replay thread's, the encoder thread's), their VkSubmitInfo, and how long a merged submission's command buffers waited in a group
+            const uint64_t q = atomic_load(&vka_stream_ctr[VS_SUBQ_N]), qr = atomic_load(&vka_stream_ctr[VS_SUB_N]), qe = atomic_load(&vka_stream_ctr[VS_SUBQ_ENC_N]), qi = atomic_load(&vka_stream_ctr[VS_SUBQ_INFO]);
+            const uint64_t hn = atomic_load(&vka_stream_ctr[VS_SUBQ_HELD_N]), ho = atomic_load(&vka_stream_ctr[VS_SUBQ_HOLD_NS]);
+            if (f0) VLOG("vkQueueSubmit per frame: %.1f (%.1f on the replay thread, %.1f on vk-enc), %.1f VkSubmitInfo; merged submissions %s: %.1f command buffers a frame held %.2f ms each before their call",
+                         (q - q0) / n, (qr - qr0) / n, (qe - qe0) / n, (qi - qi0) / n, atomic_load(&vka_merge_on) ? "on" : "off", (hn - hn0) / n, hn > hn0 ? (ho - ho0) / 1e6 / (double)(hn - hn0) : 0.0);
+            q0 = q; qr0 = qr; qe0 = qe; qi0 = qi; hn0 = hn; ho0 = ho; }
         { char pb[400]; void vka_draw_prof(char *b, size_t n, double draws); vka_draw_prof(pb, sizeof pb, (double)(g_stat_draws - d0)); if (pb[0]) VLOG("draw path per draw (us): %s", pb);
           vka_enc_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_floor_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb);
@@ -389,8 +395,9 @@ static void crumb_report(uint64_t fence) {
 // The part's queue event waits and signals (the NVN queues as Vulkan queues, V.multi): timeline values of the events' semaphores, taken by the part's vkQueueSubmit
 enum { PWS = 16 };
 typedef struct { uint32_t nw, ns; VkSemaphore ws[PWS], ss[PWS]; uint64_t wv[PWS], sv[PWS]; } part_sync;
-typedef struct { VkCommandBuffer cb; uint32_t q; int queue; part_sync sy; VkCommandBuffer pre; } part_arg;   // q: the part's bottom (part_submit) or top (part_begin) timestamp query, UINT32_MAX = none; queue: its Vulkan queue; pre: its ended pre command buffer (0: none)
+typedef struct { VkCommandBuffer cb; uint32_t q; int queue; part_sync sy; VkCommandBuffer pre; uint32_t draws; int merge, urgent; } part_arg;   // q: the part's bottom (part_submit) or top (part_begin) timestamp query, UINT32_MAX = none; queue: its Vulkan queue; pre: its ended pre command buffer (0: none); draws, merge, urgent: for the submit coalescer (vka_dev.c): what it drew, 1 = it goes in a group, 1 = the group goes now
 static part_sync g_psy;   // the part being recorded
+static int g_merge, g_urgent;   // Lichii: the submission's parts go in groups (read at its start); the part ending now is waited for by the replay thread
 static int g_qi;          // the submission's Vulkan queue (vka_rp_sub_begin: its NVN queue's)
 // The Vulkan queue of an NVN queue (V.multi), given at its first submission. Lichii: the one the fewest live NVN queues use (one of its own while the family has enough), and
 // of those one whose last submission is done (g_qtail: work of a finalized NVN queue may still be on it, a gate wait among it); given back when the NVN queue is finalized
@@ -485,6 +492,11 @@ void vka_rp_sub_begin(void) {
     }
     vka_gp_sub_begin(g_cb, g_frame);
     vka_enc_start(g_cb);
+    // Lichii: with the encoder thread on (off with the profiler and the NaN scan) and one Vulkan queue the submission's parts, its last part and its upload batches go to the queue in
+    // groups, made by the encoder thread (vka_dev.c "The submit coalescer"). Read here: a submission is merged whole or not at all; one that is not hands a held group over first
+    g_merge = !V.multi && vka_enc_on(); g_urgent = 0;
+    atomic_store_explicit(&vka_merge_on, g_merge, memory_order_relaxed);
+    if (!g_merge) vka_subq_request();
     vka_barrier(g_cb);   // the host's writes to guest memory before this submission (made available by the submit), and earlier submissions' writes
     vka_tex_prepare(g_cb);
     vka_barrier(g_cb);   // the re-uploads of CPU-written textures before the submission's draws read them
@@ -517,7 +529,8 @@ static void part_submit(const void *a) {   // the part ends and goes to the queu
     part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;
     if (pa.q != UINT32_MAX) qf.write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qp, pa.q);
     VkResult r = vk.vkEndCommandBuffer(cb);
-    if (!r) r = submit_part(pa.queue, pa.pre, cb, 0, &pa.sy);
+    if (!r && pa.merge) vka_subq_add(pa.pre, cb, 0, pa.sy.nw, pa.sy.ws, pa.sy.wv, pa.sy.ns, pa.sy.ss, pa.sy.sv, pa.draws, pa.urgent);
+    else if (!r) r = submit_part(pa.queue, pa.pre, cb, 0, &pa.sy);
     if (r && !vka_stopping()) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("part of a submission: %d", r); }   // (Lichii: refused after vka_stop)
 }
 static void part_begin(const void *a) {
@@ -602,6 +615,7 @@ static int chunk(void) {   // 1 = the part was ended and submitted
     // The part's bottom and the next part's top timestamps (the slot's queries were reset at the submission's start, in its first part)
     uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1;
     part_arg pe = {g_cb, ts ? k * QPS + 2 * (part - 1) + 1 : UINT32_MAX, g_qi, g_psy}, pb = {next, ts ? k * QPS + 2 * part : UINT32_MAX, g_qi, {0}};
+    pe.draws = (uint32_t)(g_stat_draws - g_chunk_d0); pe.merge = g_merge; pe.urgent = g_urgent; g_urgent = 0;
     memset(&g_psy, 0, sizeof g_psy);
     if (ts) g_slot_parts[k] = part + 1;
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
@@ -692,7 +706,8 @@ uint64_t vka_rp_sub_commit(uint64_t reserved) {
     vka_floor_commit(tail);
     vka_up_flush(); vka_up_throttle();   // before the submission that may use what it made
     VkCommandBuffer pre = pre_take();   // (Fritchii: the last part's pre command buffer)
-    if (!r) r = submit_part(g_qi, pre, g_cb, fence, &g_psy);
+    if (!r && g_merge) vka_subq_add(pre, g_cb, fence, g_psy.nw, g_psy.ws, g_psy.wv, g_psy.ns, g_psy.ss, g_psy.sv, (uint32_t)(g_stat_draws - g_chunk_d0), 0);   // (Lichii: it goes in the group; the encoder thread makes its vkQueueSubmit)
+    else if (!r) r = submit_part(g_qi, pre, g_cb, fence, &g_psy);
     memset(&g_psy, 0, sizeof g_psy);
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence; g_crumb_fence[(g_slot_i - 1) % NSLOT] = fence;
     if (vka_nan_on()) vka_nan_commit(fence);
@@ -1125,14 +1140,14 @@ static void coopvec_convert(const p_coopvec_convert *c) {
     if (g_cb && g_coop_sem) {
         vka_rp_end();
         int signalled = g_psy.ns < PWS;
-        if (signalled) { g_psy.ss[g_psy.ns] = g_coop_sem; g_psy.sv[g_psy.ns++] = ++val; }
+        if (signalled) { g_psy.ss[g_psy.ns] = g_coop_sem; g_psy.sv[g_psy.ns++] = ++val; g_urgent = 1; }
         if (signalled && chunk()) {
             vka_enc_sync();   // (the part is submitted on the encoder thread when it is on)
             VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_coop_sem, .pValues = &val};
             VkResult r = vk.vkWaitSemaphores(V.dev, &wi, vka_hang_ns());
             if (r) VRED("cooperative-vector conversion: the submission's work before it not done in %.1f s (%d): converted anyway", vka_hang_ns() / 1e9, r);
         } else {
-            if (signalled) g_psy.ns--, val--;
+            if (signalled) g_psy.ns--, val--, g_urgent = 0;
             VRED_ONCE("cooperative-vector conversion in a submission of more than %d parts: converted without waiting for the GPU", NCHUNK);
         }
     }
